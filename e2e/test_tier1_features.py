@@ -34,7 +34,6 @@ from helpers import (
     parse_percent,
     select_member_filter,
     set_one_off_toggle,
-    switch_base_currency,
     update_fx_rate,
     wait_for_drawer,
     wait_for_modal,
@@ -641,22 +640,23 @@ def test_t1_18_llm_routing_and_safe_batch_rerun(app_page: Page) -> None:
 
 
 def test_t1_19_base_currency_and_fx_rates_editor(app_page: Page) -> None:
-    """Feature #19: Base currency switcher and editable cached FX rates recalculating totals."""
-    switch_base_currency(app_page, "EUR")
-    expect(app_page.get_by_role("complementary", name="Primary navigation")).to_contain_text("EUR")
+    """Feature #19: Fixed USD reporting currency (no switcher) and editable cached FX rates recalculating totals."""
+    navigate_to(app_page, "settings")
+    expect(app_page.get_by_role("complementary", name="Primary navigation")).to_contain_text("USD")
+    expect(app_page.get_by_role("heading", name="Household Reporting Currency")).to_have_count(0)
 
-    navigate_to(app_page, "overview")
-    nw_text_eur = get_kpi_text(app_page, "Household Net Worth")
-    assert extract_currency_symbol(nw_text_eur) == "€"
-    assert parse_money(nw_text_eur) == pytest.approx(660_681, rel=0.01)
+    fx_card = app_page.locator(".card").filter(
+        has=app_page.get_by_role("heading", name="Cached FX Rates (vs. USD Pivot)")
+    )
+    expect(fx_card.locator(".segmented")).to_have_count(0)
 
-    switch_base_currency(app_page, "USD")
     eur_row = update_fx_rate(app_page, "1 EUR → USD", "1.25", expect_success=True)
     expect(eur_row).to_contain_text(re.compile(r"manual", re.I))
 
     navigate_to(app_page, "overview")
-    nw_after = get_kpi_value(app_page, "Household Net Worth")
-    assert nw_after == pytest.approx(722_150, abs=10)
+    nw_text = get_kpi_text(app_page, "Household Net Worth")
+    assert extract_currency_symbol(nw_text) == "$"
+    assert parse_money(nw_text) == pytest.approx(722_150, abs=10)
 
 
 def test_t1_20_statement_reconciliation_provenance_log(app_page: Page) -> None:

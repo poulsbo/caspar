@@ -68,7 +68,6 @@ export interface FinanceContextValue {
   toggleMemoryRule: (ruleId: string) => void;
   deleteMemoryRule: (ruleId: string) => void;
   addMemoryRule: (rule: AddMemoryRuleInput) => void;
-  updateBaseCurrency: (currency: CurrencyCode) => void;
   updateFxRate: (fromCurrency: CurrencyCode, toCurrency: CurrencyCode, rate: number) => void;
   updateLlmConfig: (llm: LlmConfig) => void;
   rerunLatestBatchWithCurrentModel: (overrideModel?: string) => number;
@@ -186,12 +185,6 @@ export const FinanceProvider: React.FC<FinanceProviderProps> = ({
     if (res.toast) showToast(res.toast);
   };
 
-  const updateBaseCurrency: FinanceContextValue['updateBaseCurrency'] = (currency) => {
-    const res = client.updateBaseCurrency(currency);
-    setSnapshot(res.snapshot);
-    if (res.toast) showToast(res.toast);
-  };
-
   const updateFxRate: FinanceContextValue['updateFxRate'] = (
     fromCurrency,
     toCurrency,
@@ -253,7 +246,6 @@ export const FinanceProvider: React.FC<FinanceProviderProps> = ({
         toggleMemoryRule,
         deleteMemoryRule,
         addMemoryRule,
-        updateBaseCurrency,
         updateFxRate,
         updateLlmConfig,
         rerunLatestBatchWithCurrentModel,

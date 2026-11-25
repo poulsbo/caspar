@@ -103,7 +103,6 @@ export interface FinanceApiClient {
     snapshot: FinanceSnapshot;
     toast: string;
   };
-  updateBaseCurrency(currency: CurrencyCode): { snapshot: FinanceSnapshot; toast: string };
   updateFxRate(
     from: CurrencyCode,
     to: CurrencyCode,

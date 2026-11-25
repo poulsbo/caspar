@@ -25,7 +25,6 @@ from helpers import (
     select_member_filter,
     set_native_currency_toggle,
     set_one_off_toggle,
-    switch_base_currency,
     update_fx_rate,
     wait_for_drawer,
     wait_for_modal,
@@ -39,39 +38,35 @@ pytestmark = pytest.mark.tier3
 
 
 def test_t3_01_member_filter_x_base_currency_x_fx_edit(app_page: Page) -> None:
-    """Pairwise: Member Filter (Alex) x Base Currency (EUR) x Bidirectional FX Edit (1.09 -> 1.25)."""
+    """Pairwise: Member Filter (Alex) x Native EUR Preservation x FX Edit (1.09 -> 1.25)."""
     navigate_to(app_page, "net-worth")
     select_member_filter(app_page, "Alex")
     set_native_currency_toggle(app_page, True)
 
-    assert get_kpi_value(app_page, re.compile(r"^Net Worth")) == pytest.approx(395_883, abs=5)
+    nw_alex_before = get_kpi_value(app_page, re.compile(r"^Net Worth"))
+    assert nw_alex_before == pytest.approx(395_883, abs=5)
     accounts_card = app_page.locator(".card").filter(
         has=app_page.get_by_role("heading", name="Accounts & Balance Sheet")
     )
     expect(accounts_card.locator("tbody tr", has_text="Euro Reserve & Travel")).to_contain_text("€6,200")
 
-    # Switch base currency to EUR and check Alex's EUR Net Worth
-    switch_base_currency(app_page, "EUR")
-    navigate_to(app_page, "net-worth")
-    nw_alex_eur_before = get_kpi_value(app_page, re.compile(r"^Net Worth"))
-    assert nw_alex_eur_before == pytest.approx(363_183, rel=0.015)
-
-    # Edit 1 EUR -> USD from 1.09 to 1.25 (syncs inverse USD -> EUR = 0.80)
+    # Edit 1 EUR -> USD from 1.09 to 1.25 (+$992 for Alex's 50% share of €12,400)
     update_fx_rate(app_page, "1 EUR → USD", "1.25", expect_success=True)
 
     navigate_to(app_page, "net-worth")
     set_native_currency_toggle(app_page, True)
-    nw_alex_eur_after = get_kpi_value(app_page, re.compile(r"^Net Worth"))
-    assert nw_alex_eur_after == pytest.approx(317_500, rel=0.005)
-    assert nw_alex_eur_after < nw_alex_eur_before * 0.90
+    nw_alex_after = get_kpi_value(app_page, re.compile(r"^Net Worth"))
+    assert nw_alex_after == pytest.approx(396_875, abs=5)
+    assert nw_alex_after > nw_alex_before + 900
 
-    # Native currency values remain untouched while USD base-converted value reflects 0.80 rate
+    # Native currency values remain untouched while USD converted column reflects 1.25 rate
     wise_row = accounts_card.locator("tbody tr", has_text="Euro Reserve & Travel")
     expect(wise_row).to_contain_text("€6,200")
+    assert parse_money(wise_row.locator("td").last.inner_text()) == pytest.approx(7_750, abs=5)
 
     alex_401k_row = accounts_card.locator("tbody tr", has_text="Alex's 401(k)")
     expect(alex_401k_row).to_contain_text("$164,200")
-    assert parse_money(alex_401k_row.locator("td").last.inner_text()) == pytest.approx(131_360, rel=0.015)
+    assert parse_money(alex_401k_row.locator("td").last.inner_text()) == pytest.approx(164_200, abs=5)
 
 
 def test_t3_02_queue_confirm_to_memory_to_compiled_prompt_json(app_page: Page) -> None:

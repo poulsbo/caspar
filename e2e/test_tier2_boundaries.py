@@ -31,7 +31,6 @@ from helpers import (
     parse_money,
     parse_percent,
     select_member_filter,
-    switch_base_currency,
     update_fx_rate,
     wait_for_modal,
     wait_for_toast,
@@ -40,7 +39,6 @@ from helpers import (
 if TYPE_CHECKING:
     from playwright.sync_api import Page
 
-    from helpers import CurrencyCode
 
 pytestmark = pytest.mark.tier2
 
@@ -52,7 +50,7 @@ def test_t2_01_invalid_zero_negative_fx_rejection(app_page: Page) -> None:
 
     navigate_to(app_page, "settings")
     fx_card = app_page.locator(".card").filter(
-        has=app_page.get_by_role("heading", name="Household Reporting Currency")
+        has=app_page.get_by_role("heading", name="Cached FX Rates (vs. USD Pivot)")
     )
     eur_row = fx_card.locator("tbody tr", has_text="1 EUR → USD")
     expect(eur_row).to_contain_text(re.compile(r"auto", re.I))
@@ -193,56 +191,36 @@ def test_t2_03_maya_member_boundary(app_page: Page) -> None:
 
 
 def test_t2_04_all_currencies_and_bidirectional_fx(app_page: Page) -> None:
-    """All 4 currencies render accurate symbols/totals, bidirectional FX updates EUR base, and modal syncs currency."""
-    expected_totals: dict[CurrencyCode, int] = {
-        "USD": 720_166,
-        "EUR": 660_681,
-        "GBP": 567_059,
-        "CAD": 1_000_239,
-    }
-
-    for currency, expected_nw in expected_totals.items():
-        switch_base_currency(app_page, currency)
-        navigate_to(app_page, "overview")
-        val_text = get_kpi_text(app_page, "Household Net Worth")
-        assert extract_currency_symbol(val_text) == currency_symbol(currency)
-        assert CURRENCY_SYMBOL_MAP[currency] == currency_symbol(currency)
-        assert parse_money(val_text) == pytest.approx(expected_nw, rel=0.01)
-
-        # Native Wise EUR balance must never mutate when switching base currency
-        navigate_to(app_page, "net-worth")
-        accounts_card = app_page.locator(".card").filter(
-            has=app_page.get_by_role("heading", name="Accounts & Balance Sheet")
-        )
-        expect(accounts_card.locator("tbody tr", has_text="Euro Reserve & Travel")).to_contain_text("€12,400")
-
-    # Switch to EUR base, then edit 1 EUR -> USD from 1.09 to 1.25 (must sync inverse USD -> EUR!)
-    switch_base_currency(app_page, "EUR")
+    """Fixed USD reporting preserves native EUR figures, recalculates on FX edits, and defaults modal to USD."""
+    assert CURRENCY_SYMBOL_MAP["USD"] == currency_symbol("USD")
     navigate_to(app_page, "overview")
-    nw_eur_before = get_kpi_value(app_page, "Household Net Worth")
-    assert nw_eur_before == pytest.approx(660_681, rel=0.01)
+    val_text = get_kpi_text(app_page, "Household Net Worth")
+    assert extract_currency_symbol(val_text) == "$"
+    nw_usd_before = parse_money(val_text)
+    assert nw_usd_before == pytest.approx(720_166, rel=0.01)
 
-    # Feature #4: Calm AI Monthly Digest bullet 3 must reflect active EUR baseCurrency (no hardcoded USD "$2,399")
-    digest_card = app_page.locator(".card").filter(
-        has=app_page.get_by_role("heading", name=re.compile(r"Summary$"))
+    # Native Wise EUR balance is shown intact on Net Worth
+    navigate_to(app_page, "net-worth")
+    accounts_card = app_page.locator(".card").filter(
+        has=app_page.get_by_role("heading", name="Accounts & Balance Sheet")
     )
-    expect(digest_card).to_be_visible()
-    bullet3_text = digest_card.locator("li").nth(2).inner_text()
-    assert "$2,399" not in bullet3_text
-    assert "$" not in bullet3_text
-    if any(sym in bullet3_text for sym in CURRENCY_SYMBOL_MAP.values()):
-        assert extract_currency_symbol(bullet3_text) == "€"
+    expect(accounts_card.locator("tbody tr", has_text="Euro Reserve & Travel")).to_contain_text("€12,400")
 
+    # Edit 1 EUR -> USD from 1.09 to 1.25 -> USD Net Worth increases by €12,400 * 0.16 (+$1,984)
     update_fx_rate(app_page, "1 EUR → USD", "1.25", expect_success=True)
     navigate_to(app_page, "overview")
-    nw_eur_after = get_kpi_value(app_page, "Household Net Worth")
-    assert nw_eur_after == pytest.approx(577_720, rel=0.015)
-    assert nw_eur_after < nw_eur_before * 0.92
+    nw_usd_after = get_kpi_value(app_page, "Household Net Worth")
+    assert nw_usd_after == pytest.approx(722_150, abs=10)
+    assert nw_usd_after > nw_usd_before + 1_900
 
-    # Open AddLifeEventModal while base currency is EUR and verify default currency synced to EUR
+    # Native Wise EUR balance remains untouched after FX edit
+    navigate_to(app_page, "net-worth")
+    expect(accounts_card.locator("tbody tr", has_text="Euro Reserve & Travel")).to_contain_text("€12,400")
+
+    # Open AddLifeEventModal and verify default currency is USD
     app_page.locator("#btn-add-life-event").click()
     dialog = wait_for_modal(app_page, "Record One-Off Life Event")
-    expect(dialog.get_by_label("Currency")).to_have_value("EUR")
+    expect(dialog.get_by_label("Currency")).to_have_value("USD")
     close_modal(dialog)
 
 

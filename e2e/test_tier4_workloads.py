@@ -32,7 +32,6 @@ from helpers import (
     select_member_filter,
     set_native_currency_toggle,
     set_one_off_toggle,
-    switch_base_currency,
     update_fx_rate,
     wait_for_drawer,
     wait_for_modal,
@@ -139,14 +138,7 @@ def test_t4_02_multi_currency_european_trip_and_fx_edit(app_page: Page) -> None:
     expect(log_card.locator("tbody tr").first).to_contain_text("Wise_EUR_2026-11_Update.csv")
     expect(log_card.locator("tbody tr").first).to_contain_text("csv-parser")
 
-    # Switch base currency to EUR and check Overview + Wise native €12,780
-    switch_base_currency(app_page, "EUR")
-    navigate_to(app_page, "overview")
-    nw_eur_text = get_kpi_text(app_page, "Household Net Worth")
-    assert extract_currency_symbol(nw_eur_text) == "€"
-    nw_eur_before = parse_money(nw_eur_text)
-    assert nw_eur_before == pytest.approx(661_061, rel=0.015)
-
+    # Verify Wise native €12,780 balance is intact on Net Worth
     navigate_to(app_page, "net-worth")
     set_native_currency_toggle(app_page, True)
     accounts_card = app_page.locator(".card").filter(
@@ -154,12 +146,12 @@ def test_t4_02_multi_currency_european_trip_and_fx_edit(app_page: Page) -> None:
     )
     expect(accounts_card.locator("tbody tr", has_text="Euro Reserve & Travel")).to_contain_text("€12,780")
 
-    # Edit 1 EUR -> USD from 1.09 to 1.20 -> EUR Net Worth drops while Wise native €12,780 stays intact
+    # Edit 1 EUR -> USD (1.09 -> 1.20): USD Net Worth rises by €12,780 * 0.11 (+$1,405.80); native €12,780 stays intact
     update_fx_rate(app_page, "1 EUR → USD", "1.20", expect_success=True)
     navigate_to(app_page, "overview")
-    nw_eur_after = get_kpi_value(app_page, "Household Net Worth")
-    assert nw_eur_after == pytest.approx(601_655, rel=0.005)
-    assert nw_eur_after < nw_eur_before * 0.93
+    nw_usd_text = get_kpi_text(app_page, "Household Net Worth")
+    assert extract_currency_symbol(nw_usd_text) == "$"
+    assert parse_money(nw_usd_text) == pytest.approx(721_986, abs=10)
 
     navigate_to(app_page, "net-worth")
     expect(accounts_card.locator("tbody tr", has_text="Euro Reserve & Travel")).to_contain_text("€12,780")

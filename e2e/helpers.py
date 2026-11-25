@@ -822,19 +822,6 @@ def find_evidence_card(drawer: Locator, merchant: str) -> Locator:
     )
 
 
-def switch_base_currency(page: Page, currency: CurrencyCode) -> None:
-    """Switch reporting base currency on Models & Settings and confirm the toast."""
-    assert_type(currency_symbol(currency), str)
-    if page.get_by_role("heading", level=1).inner_text().strip() != tab_title("settings"):
-        navigate_to(page, "settings")
-    fx_card = page.locator(".card").filter(
-        has=page.get_by_role("heading", name="Household Reporting Currency")
-    )
-    btn = fx_card.locator(".segmented").get_by_role("button", name=currency, exact=True)
-    btn.click()
-    wait_for_toast(page, f"switched to {currency}")
-
-
 def update_fx_rate(
     page: Page,
     pair_label: str,
@@ -845,7 +832,7 @@ def update_fx_rate(
     if page.get_by_role("heading", level=1).inner_text().strip() != tab_title("settings"):
         navigate_to(page, "settings")
     fx_card = page.locator(".card").filter(
-        has=page.get_by_role("heading", name="Household Reporting Currency")
+        has=page.get_by_role("heading", name="Cached FX Rates (vs. USD Pivot)")
     )
     row = fx_card.locator("tbody tr", has_text=pair_label)
     expect(row).to_be_visible()

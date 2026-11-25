@@ -3,7 +3,6 @@ import { RefreshCw, Save, CheckCircle2, Cpu, AlertTriangle, Info } from 'lucide-
 import { MAX_FX_RATE, MIN_FX_RATE } from '../api/mockApiClient';
 import { useFinance } from '../state/FinanceContext';
 import type {
-  CurrencyCode,
   LlmConfig,
   LlmModelSpec,
   ReconciliationStatus,
@@ -49,7 +48,6 @@ export const SettingsPage: React.FC = () => {
     fxRates,
     statements,
     accounts,
-    updateBaseCurrency,
     updateFxRate,
     updateLlmConfig,
     rerunLatestBatchWithCurrentModel,
@@ -217,33 +215,14 @@ export const SettingsPage: React.FC = () => {
         <div className="card">
           <div className="card-header">
             <div>
-              <h2 className="card-title">Household Reporting Currency</h2>
+              <h2 className="card-title">Cached FX Rates (vs. {config.baseCurrency} Pivot)</h2>
               <p className="card-subtitle">
-                Switching base currency recalculates every dashboard live while keeping native
-                statement figures intact.
+                Foreign-currency statements convert into {config.baseCurrency} using cached FX rates
+                while keeping native statement figures intact.
               </p>
             </div>
           </div>
 
-          <div className="segmented">
-            {(['USD', 'EUR', 'GBP', 'CAD'] as CurrencyCode[]).map((cur) => (
-              <button
-                key={cur}
-                type="button"
-                className={`segmented-btn ${config.baseCurrency === cur ? 'active' : ''}`}
-                aria-pressed={config.baseCurrency === cur}
-                onClick={() => updateBaseCurrency(cur)}
-              >
-                {cur}
-              </button>
-            ))}
-          </div>
-
-          <div className="divider" style={{ margin: '18px 0 14px' }} />
-
-          <div style={{ fontWeight: 600, fontSize: 13.5, marginBottom: 10 }}>
-            Cached FX Rates (vs. USD Pivot)
-          </div>
           <div className="table-wrap">
             <table className="data-table">
               <thead>

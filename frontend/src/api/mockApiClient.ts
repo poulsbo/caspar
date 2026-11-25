@@ -789,14 +789,6 @@ export class MockApiClient implements FinanceApiClient {
     };
   }
 
-  updateBaseCurrency(currency: CurrencyCode): { snapshot: FinanceSnapshot; toast: string } {
-    this.state.config = { ...this.state.config, baseCurrency: currency };
-    return {
-      snapshot: this.getSnapshot(),
-      toast: `Reporting base currency switched to ${currency}. All views recalculated.`,
-    };
-  }
-
   updateFxRate(
     fromCurrency: CurrencyCode,
     toCurrency: CurrencyCode,

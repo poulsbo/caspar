@@ -34,12 +34,13 @@ describe('MockApiClient — seed integrity, isolation & immutability', () => {
     const clientA = new MockApiClient();
     const clientB = new MockApiClient();
 
-    clientA.updateBaseCurrency('EUR');
+    clientA.updateFxRate('EUR', 'USD', 1.25);
     clientA.deleteMemoryRule('mr-1');
     clientA.applyItemOverride('tx-nov-apple', { isOneOffException: true });
 
     const snapB = clientB.getSnapshot();
     expect(snapB.config.baseCurrency).toBe('USD');
+    expect(snapB.fxRates[0].rate).toBe(INITIAL_FX_RATES[0].rate);
     expect(snapB.memoryRules).toHaveLength(8);
     expect(snapB.transactions.find((t) => t.id === 'tx-nov-apple')!.isOneOffException).toBe(
       false,
@@ -61,7 +62,7 @@ describe('MockApiClient — seed integrity, isolation & immutability', () => {
 });
 
 describe('MockApiClient — bidirectional FX sync', () => {
-  it('syncs both forward and inverse FX pairs so EUR base currency reflects manual edits immediately', () => {
+  it('syncs both forward and inverse FX pairs and recalculates USD rollups immediately', () => {
     const client = new MockApiClient();
     const { snapshot } = client.updateFxRate('EUR', 'USD', 1.25);
 
@@ -77,20 +78,19 @@ describe('MockApiClient — bidirectional FX sync', () => {
     expect(usdToEur?.source).toBe('manual');
     expect(getFxRate('USD', 'EUR', snapshot.fxRates)).toBe(0.8);
 
-    const { snapshot: eurSnap } = client.updateBaseCurrency('EUR');
     const nwUsd = computeNetWorthForMonth(
       '2026-11',
-      eurSnap.accounts,
-      eurSnap.balanceSnapshots,
+      snapshot.accounts,
+      snapshot.balanceSnapshots,
       'USD',
-      eurSnap.fxRates,
+      snapshot.fxRates,
     );
     const nwEur = computeNetWorthForMonth(
       '2026-11',
-      eurSnap.accounts,
-      eurSnap.balanceSnapshots,
+      snapshot.accounts,
+      snapshot.balanceSnapshots,
       'EUR',
-      eurSnap.fxRates,
+      snapshot.fxRates,
     );
     expect(nwUsd.total).toBeCloseTo(722150, 2);
     expect(nwEur.total).toBeCloseTo(577720, 2);

@@ -33,7 +33,6 @@ from helpers import (
     parse_percent,
     select_member_filter,
     set_one_off_toggle,
-    switch_base_currency,
     wait_for_drawer,
     wait_for_modal,
     wait_for_toast,
@@ -44,7 +43,7 @@ if TYPE_CHECKING:
 
     from playwright.sync_api import Dialog, Page
 
-    from helpers import CurrencyCode, TabId
+    from helpers import TabId
 
 pytestmark = pytest.mark.tier5
 
@@ -170,7 +169,7 @@ def test_t5_02_extreme_fx_and_valuation_overflow_rejection(app_page: Page) -> No
     # 1. Extreme FX rates rejected cleanly on Settings
     navigate_to(app_page, "settings")
     fx_card = app_page.locator(".card").filter(
-        has=app_page.get_by_role("heading", name="Household Reporting Currency")
+        has=app_page.get_by_role("heading", name="Cached FX Rates (vs. USD Pivot)")
     )
     eur_row = fx_card.locator("tbody tr", has_text="1 EUR → USD")
     rate_input = eur_row.get_by_role("spinbutton")
@@ -199,17 +198,14 @@ def test_t5_02_extreme_fx_and_valuation_overflow_rejection(app_page: Page) -> No
     dialog.get_by_role("button", name="Cancel").click()
     expect(dialog).to_be_hidden()
 
-    # 3. Verify Overview, Net Worth, and Cash Flow across USD, EUR, CAD have zero NaN/Infinity/SVG issues
-    currencies: tuple[CurrencyCode, ...] = ("EUR", "CAD", "USD")
+    # 3. Verify Overview, Net Worth, and Cash Flow have zero NaN/Infinity/SVG issues
     tabs: tuple[TabId, ...] = ("overview", "net-worth", "cash-flow")
-    for currency in currencies:
-        switch_base_currency(app_page, currency)
-        for tab in tabs:
-            navigate_to(app_page, tab)
-            main_text = app_page.locator("main").inner_text()
-            for forbidden in ("NaN", "Infinity", "∞"):
-                assert forbidden not in main_text, f"Found {forbidden!r} on {tab} ({currency})"
-            _assert_all_svgs_finite(app_page, f"{tab} ({currency})")
+    for tab in tabs:
+        navigate_to(app_page, tab)
+        main_text = app_page.locator("main").inner_text()
+        for forbidden in ("NaN", "Infinity", "∞"):
+            assert forbidden not in main_text, f"Found {forbidden!r} on {tab}"
+        _assert_all_svgs_finite(app_page, tab)
 
     # 4. Verify Maya's all-$0 Net Worth chart renders clean whole-dollar Y-axis ticks (no $0.33/$0.66)
     navigate_to(app_page, "net-worth")
@@ -804,23 +800,12 @@ def test_t5_10_queue_all_secondary_actions_and_edit_cancel(app_page: Page) -> No
 
 @pytest.mark.tier5
 def test_t5_11_net_worth_holdings_currency_and_historical_month_consistency(app_page: Page) -> None:
-    """Holdings reconciliation badge uses active baseCurrency and reports truthfully for Maya & past months."""
-    expected_badges: dict[CurrencyCode, str] = {
-        "EUR": "Holdings Reconciled · €0.00 Delta",
-        "GBP": "Holdings Reconciled · £0.00 Delta",
-        "CAD": "Holdings Reconciled · CA$0.00 Delta",
-        "USD": "Holdings Reconciled · $0.00 Delta",
-    }
-
-    for currency, expected_badge in expected_badges.items():
-        switch_base_currency(app_page, currency)
-        navigate_to(app_page, "net-worth")
-        holdings_card = app_page.locator(".card").filter(
-            has=app_page.get_by_role("heading", name=re.compile(r"Individual Equity & ETF Holdings"))
-        )
-        expect(holdings_card).to_contain_text(expected_badge)
-        if currency != "USD":
-            assert "· $0.00 Delta" not in holdings_card.inner_text()
+    """Holdings reconciliation badge reports truthfully in USD, for Maya, and for past months."""
+    navigate_to(app_page, "net-worth")
+    holdings_card = app_page.locator(".card").filter(
+        has=app_page.get_by_role("heading", name=re.compile(r"Individual Equity & ETF Holdings"))
+    )
+    expect(holdings_card).to_contain_text("Holdings Reconciled · $0.00 Delta")
 
     # Maya (zero holdings) shows neutral badge and clean empty state (0 tbody rows)
     select_member_filter(app_page, "Maya")
@@ -919,20 +904,17 @@ def test_t5_12_responsive_zero_overflow_and_keyboard_aria_modal_focus(app_page: 
     prompt_btn.click()
     expect(prompt_btn).to_have_attribute("aria-expanded", "true")
 
-    # Settings currency buttons aria-pressed
+    # Settings: base currency switcher is removed; .select controls use custom chevron with >= 30px right padding
     navigate_to(app_page, "settings")
     fx_card = app_page.locator(".card").filter(
-        has=app_page.get_by_role("heading", name="Household Reporting Currency")
+        has=app_page.get_by_role("heading", name="Cached FX Rates (vs. USD Pivot)")
     )
-    usd_btn = fx_card.locator(".segmented").get_by_role("button", name="USD", exact=True)
-    eur_btn = fx_card.locator(".segmented").get_by_role("button", name="EUR", exact=True)
-    expect(usd_btn).to_have_attribute("aria-pressed", "true")
-    expect(eur_btn).to_have_attribute("aria-pressed", "false")
-    eur_btn.click()
-    expect(eur_btn).to_have_attribute("aria-pressed", "true")
-    expect(usd_btn).to_have_attribute("aria-pressed", "false")
-    usd_btn.click()
-    expect(usd_btn).to_have_attribute("aria-pressed", "true")
+    expect(fx_card.locator(".segmented")).to_have_count(0)
+    has_generous_select_pad = eval_bool(
+        app_page,
+        "() => parseFloat(getComputedStyle(document.querySelector('select.select')).paddingRight) >= 30",
+    )
+    assert has_generous_select_pad, "Expected generous .select right padding >= 30px"
 
     # Modal accessible names (aria-labelledby), initial focus inside, Shift+Tab/Tab focus trap,
     # and focus restore on Escape
