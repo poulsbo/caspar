@@ -1,0 +1,21 @@
+# Dependencies & build output
+node_modules/
+frontend/dist/
+.venv/
+__pycache__/
+*.pyc
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+
+# Local secrets & financial data
+.env
+.env.local
+*.db
+*.db-wal
+*.db-shm
+statements/
+
+# OS / Editor
+.DS_Store
+*.log
