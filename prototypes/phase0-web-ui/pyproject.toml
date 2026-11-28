@@ -1,0 +1,89 @@
+[project]
+name = "caspar"
+version = "0.1.0"
+description = "Local-first personal finance application for multi-person households"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "mypy>=2.4.1",
+  "playwright>=1.50.0",
+  "pytest>=9.0.0",
+  "ruff>=0.17.5",
+]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["e2e"]
+mypy_path = ["e2e"]
+explicit_package_bases = true
+strict = true
+disallow_any_explicit = true
+warn_unreachable = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_return_any = true
+strict_equality = true
+strict_equality_for_none = true
+show_error_codes = true
+pretty = true
+enable_error_code = [
+  "ignore-without-code",
+  "redundant-expr",
+  "truthy-bool",
+  "possibly-undefined",
+  "explicit-override",
+  "mutable-override",
+  "unused-awaitable",
+]
+
+# When pytest is bridged via MYPYPATH on split pipx/pyenv environments,
+# suppress internal diagnostics from third-party packages while preserving their PEP 561 types.
+[[tool.mypy.overrides]]
+module = ["pygments.*", "pluggy.*", "iniconfig.*", "packaging.*", "_pytest.*", "pytest.*"]
+ignore_errors = true
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["e2e"]
+
+[tool.ruff.lint]
+select = [
+  "E",    # pycodestyle errors
+  "F",    # Pyflakes
+  "W",    # pycodestyle warnings
+  "I",    # isort
+  "UP",   # pyupgrade (PEP 585/604/695 modern syntax)
+  "B",    # flake8-bugbear
+  "ANN",  # flake8-annotations (complete annotations + ANN401 bans Any)
+  "FA",   # flake8-future-annotations
+  "TC",   # flake8-type-checking (TYPE_CHECKING blocks)
+  "PYI",  # flake8-pyi typing style
+  "PT",   # flake8-pytest-style
+  "SIM",  # flake8-simplify
+  "RUF",  # Ruff-specific (incl. RUF100 unused noqa)
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["helpers"]
+
+[tool.ruff.lint.flake8-type-checking]
+strict = true
+
+[tool.pytest.ini_options]
+testpaths = ["e2e"]
+pythonpath = ["e2e"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+cache_dir = "/tmp/caspar_pytest_cache"
+addopts = "--strict-markers -ra"
+markers = [
+  "tier1: Tier 1 - Individual Phase 0 feature verification (all 23 features + README launch)",
+  "tier2: Tier 2 - Boundary, corner case, error handling, accessibility, and responsive layout tests",
+  "tier3: Tier 3 - Cross-feature pairwise interaction tests",
+  "tier4: Tier 4 - Realistic multi-step household end-to-end workloads",
+  "tier5: Tier 5 - White-box adversarial hardening tests (Final Milestone Phase 2)",
+]

@@ -1,0 +1,510 @@
+"""Deterministic FX conversion, statement reconciliation, diagnostics, transfers, and precedence."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from dataclasses import dataclass
+from datetime import date, timedelta
+from decimal import ROUND_HALF_EVEN, Decimal
+from typing import TYPE_CHECKING, Final, Literal, assert_never, assert_type
+
+from caspar.models import (
+    USD,
+    Account,
+    AssetClass,
+    CasparError,
+    ClassificationOrigin,
+    FxRate,
+    MemoryRule,
+    ParsedHolding,
+    ParsedStatement,
+    ParsedTransaction,
+    PriceSource,
+    ReconciliationStatus,
+    RuleType,
+    TransactionOverride,
+    TransactionRecord,
+    WorkspaceConfig,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+BANK_RECON_TOLERANCE: Final[Decimal] = Decimal("0.01")
+BROKERAGE_RECON_TOLERANCE: Final[Decimal] = Decimal("0.05")
+BROKERAGE_CASH_TOLERANCE: Final[Decimal] = Decimal("0.01")
+HOLDING_VALUE_ABS_TOLERANCE: Final[Decimal] = Decimal("0.05")
+HOLDING_VALUE_REL_TOLERANCE: Final[Decimal] = Decimal("0.001")
+USD_QUANT: Final[Decimal] = Decimal("0.01")
+TRANSFER_MAX_DAYS: Final[int] = 5
+
+
+@dataclass(frozen=True, slots=True)
+class ReconciliationResult:
+    status: ReconciliationStatus
+    delta: Decimal
+    diagnostics: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class EffectiveClassification:
+    category_id: str
+    member_ids: Literal["shared"] | tuple[str, ...]
+    origin: ClassificationOrigin
+    rule_id: str | None
+    is_one_off: bool
+    life_event_id: str | None
+    is_internal_transfer: bool
+
+
+def quantize_usd(amount: Decimal) -> Decimal:
+    """Round a Decimal to 2 decimal places using ROUND_HALF_EVEN."""
+    return amount.quantize(USD_QUANT, rounding=ROUND_HALF_EVEN)
+
+
+def normalize_merchant(raw_description: str) -> str:
+    """Normalize a raw statement description into a clean merchant key."""
+    cleaned = re.sub(r"\s+", " ", raw_description.strip())
+    cleaned = re.sub(r"\s+#\d+\b", "", cleaned)
+    cleaned = re.sub(r"\s+\*{2,}\d+\b", "", cleaned)
+    return cleaned.strip() or raw_description.strip()
+
+
+def compute_file_sha256(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def build_dedup_fingerprints(
+    account_id: str,
+    txns: Sequence[ParsedTransaction],
+) -> list[str]:
+    """Build deterministic per-transaction fingerprints with occurrence index within a statement."""
+    occurrence_counts: dict[tuple[str, str, str, str], int] = {}
+    fingerprints: list[str] = []
+    for txn in txns:
+        merchant = normalize_merchant(txn.normalized_merchant or txn.raw_description).lower()
+        amt_str = format(txn.amount.normalize(), "f") if txn.amount != Decimal("0") else "0"
+        key = (account_id, txn.posted_date.isoformat(), amt_str, merchant)
+        occ = occurrence_counts.get(key, 0) + 1
+        occurrence_counts[key] = occ
+        raw = f"{key[0]}|{key[1]}|{key[2]}|{key[3]}|{occ}"
+        fingerprints.append(hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24])
+    return fingerprints
+
+
+def get_fx_rate_to_usd(
+    currency: str,
+    as_of_date: date,
+    fx_rates: Sequence[FxRate],
+) -> Decimal:
+    """Resolve exact Decimal rate for 1 <currency> -> USD on or before as_of_date."""
+    code = currency.upper()
+    if code == USD:
+        return Decimal("1")
+
+    direct_candidates = [
+        r for r in fx_rates if r.from_currency == code and r.to_currency == USD and r.rate_date <= as_of_date
+    ]
+    if direct_candidates:
+        best = max(direct_candidates, key=lambda r: r.rate_date)
+        return assert_type(best.rate, Decimal)
+
+    inverse_candidates = [
+        r for r in fx_rates if r.from_currency == USD and r.to_currency == code and r.rate_date <= as_of_date
+    ]
+    if inverse_candidates:
+        best_inv = max(inverse_candidates, key=lambda r: r.rate_date)
+        return Decimal("1") / best_inv.rate
+
+    raise CasparError(
+        f"Missing cached FX rate for {code} -> USD on or before {as_of_date.isoformat()}. "
+        f"Add one via `caspar fx set --from {code} --to USD --date {as_of_date.isoformat()} --rate <rate>`."
+    )
+
+
+def convert_to_usd(
+    amount: Decimal,
+    currency: str,
+    as_of_date: date,
+    fx_rates: Sequence[FxRate],
+    *,
+    settled_usd_amount: Decimal | None = None,
+) -> Decimal:
+    """Convert an exact Decimal amount into USD retaining full precision."""
+    if settled_usd_amount is not None:
+        return settled_usd_amount
+    rate = get_fx_rate_to_usd(currency, as_of_date, fx_rates)
+    return amount * rate
+
+
+def resolve_holding_unit_price(holding: ParsedHolding) -> tuple[Decimal, PriceSource]:
+    """Return statement-authoritative unit price or derive market_value / quantity when omitted."""
+    if holding.unit_price is not None:
+        return holding.unit_price, PriceSource.STATEMENT
+    if holding.asset_class == AssetClass.CASH:
+        return Decimal("1"), PriceSource.DERIVED_FROM_STATEMENT
+    if holding.quantity > Decimal("0"):
+        return holding.market_value / holding.quantity, PriceSource.DERIVED_FROM_STATEMENT
+    return Decimal("0"), PriceSource.DERIVED_FROM_STATEMENT
+
+
+def reconcile_statement(statement: ParsedStatement) -> ReconciliationResult:
+    """Run deterministic statement reconciliation and automated mismatch diagnostics."""
+    diagnostics: list[str] = []
+
+    # 1. Brokerage holdings reconciliation when holdings are present
+    if statement.holdings:
+        holding_errors = _check_holdings_math(statement.holdings)
+        diagnostics.extend(holding_errors)
+
+        holdings_sum = sum((h.market_value for h in statement.holdings), Decimal("0"))
+        if statement.closing_balance is None:
+            status = ReconciliationStatus.MISMATCH if holding_errors else ReconciliationStatus.UNVERIFIED_NO_BALANCE
+            return ReconciliationResult(
+                status=status,
+                delta=Decimal("0"),
+                diagnostics=tuple(diagnostics),
+            )
+
+        delta = statement.closing_balance - holdings_sum
+        has_cash = any(h.asset_class == AssetClass.CASH or h.symbol.upper() == "CASH" for h in statement.holdings)
+        tolerance = BROKERAGE_CASH_TOLERANCE if has_cash else BROKERAGE_RECON_TOLERANCE
+
+        if abs(delta) > tolerance:
+            diagnostics.append(
+                f"Portfolio total mismatch: closing_balance ({statement.closing_balance}) - "
+                f"sum(holdings) ({holdings_sum}) = {delta} {statement.currency}."
+            )
+            if not has_cash and delta > Decimal("0"):
+                diagnostics.append(f"Possible omitted cash sweep position equal to {delta} {statement.currency}.")
+
+        is_ok = abs(delta) <= tolerance and not holding_errors
+        result = ReconciliationResult(
+            status=ReconciliationStatus.VERIFIED if is_ok else ReconciliationStatus.MISMATCH,
+            delta=Decimal("0.00") if is_ok else delta,
+            diagnostics=tuple(diagnostics),
+        )
+        return assert_type(result, ReconciliationResult)
+
+    # 2. Banking / credit card reconciliation when opening & closing balances exist
+    if statement.opening_balance is None or statement.closing_balance is None:
+        return ReconciliationResult(
+            status=ReconciliationStatus.UNVERIFIED_NO_BALANCE,
+            delta=Decimal("0.00"),
+            diagnostics=(),
+        )
+
+    txn_sum = sum((t.amount for t in statement.transactions), Decimal("0"))
+    expected_closing = statement.opening_balance + txn_sum
+    delta = statement.closing_balance - expected_closing
+
+    if abs(delta) <= BANK_RECON_TOLERANCE:
+        return ReconciliationResult(
+            status=ReconciliationStatus.VERIFIED,
+            delta=Decimal("0.00"),
+            diagnostics=(),
+        )
+
+    # Run all deterministic diagnostics on mismatch
+    diagnostics.extend(_diagnose_bank_mismatch(statement, delta, txn_sum))
+    return ReconciliationResult(
+        status=ReconciliationStatus.MISMATCH,
+        delta=delta,
+        diagnostics=tuple(diagnostics),
+    )
+
+
+def _check_holdings_math(holdings: Sequence[ParsedHolding]) -> list[str]:
+    issues: list[str] = []
+    for idx, hold in enumerate(holdings, start=1):
+        unit_price, _ = resolve_holding_unit_price(hold)
+        if hold.asset_class == AssetClass.CASH:
+            if abs(hold.quantity - hold.market_value) > HOLDING_VALUE_ABS_TOLERANCE or (
+                hold.unit_price is not None and hold.unit_price != Decimal("1")
+            ):
+                issues.append(
+                    f"Holding #{idx} ({hold.symbol}): CASH holding must have quantity == market_value "
+                    f"and unit_price == 1 (got qty={hold.quantity}, price={unit_price}, mv={hold.market_value})."
+                )
+            continue
+        expected_mv = hold.quantity * unit_price
+        row_delta = hold.market_value - expected_mv
+        tol = max(HOLDING_VALUE_ABS_TOLERANCE, HOLDING_VALUE_REL_TOLERANCE * hold.market_value)
+        if abs(row_delta) > tol:
+            issues.append(
+                f"Holding #{idx} ({hold.symbol}): qty ({hold.quantity}) * unit_price ({unit_price}) = "
+                f"{expected_mv:.4f}, differs from market_value ({hold.market_value}) by {row_delta:.4f}."
+            )
+    return issues
+
+
+def _diagnose_bank_mismatch(
+    statement: ParsedStatement,
+    delta: Decimal,
+    txn_sum: Decimal,
+) -> list[str]:
+    findings: list[str] = [
+        f"Balance mismatch: opening ({statement.opening_balance}) + sum(txns) ({txn_sum}) = "
+        f"{(statement.opening_balance or Decimal('0')) + txn_sum}, vs closing ({statement.closing_balance}); "
+        f"delta = {delta} {statement.currency}."
+    ]
+    opening = statement.opening_balance
+    closing = statement.closing_balance
+    if opening is None or closing is None:
+        return findings
+
+    # Diagnostic 1: Global sign inversion
+    if abs(closing - (opening - txn_sum)) <= BANK_RECON_TOLERANCE:
+        findings.append(
+            "Global sign inversion detected: negating ALL transaction amounts reconciles exactly "
+            "(check `negate_amount` in CSV profile)."
+        )
+
+    # Diagnostic 1b: Single-row sign inversion (|2 * txn.amount + delta| <= tol or |delta - 2*amt| <= tol)
+    half_delta = delta / Decimal("2")
+    for idx, txn in enumerate(statement.transactions, start=1):
+        if abs(txn.amount + half_delta) <= BANK_RECON_TOLERANCE:
+            findings.append(
+                f"Single-row sign inversion candidate (row #{idx}, {txn.posted_date}, "
+                f"{txn.raw_description!r}, amount={txn.amount}): flipping sign resolves delta."
+            )
+
+    # Diagnostic 2: Single missing / duplicate / subtotal row matching |delta|
+    for idx, txn in enumerate(statement.transactions, start=1):
+        if abs(abs(txn.amount) - abs(delta)) <= BANK_RECON_TOLERANCE:
+            findings.append(
+                f"Row #{idx} ({txn.posted_date}, {txn.raw_description!r}, amount={txn.amount}) "
+                f"matches |delta| ({abs(delta)}) — check for duplicate or spurious subtotal row."
+            )
+
+    # Diagnostic 3: Date-boundary cutoff check (period_start - 1 or period_end + 1)
+    before_start = statement.period_start - timedelta(days=1)
+    after_end = statement.period_end + timedelta(days=1)
+    boundary_txns = [t for t in statement.transactions if t.posted_date in (before_start, after_end)]
+    if boundary_txns:
+        boundary_sum = sum((t.amount for t in boundary_txns), Decimal("0"))
+        if abs(boundary_sum + delta) <= BANK_RECON_TOLERANCE or abs(boundary_sum - delta) <= BANK_RECON_TOLERANCE:
+            findings.append(
+                f"Date-boundary cutoff candidate: {len(boundary_txns)} transaction(s) on "
+                f"{before_start}/{after_end} sum to {boundary_sum}, matching delta {delta}."
+            )
+
+    # Diagnostic 4: Running-balance localization
+    prev_bal = opening
+    for idx, txn in enumerate(statement.transactions, start=1):
+        if txn.running_balance is not None:
+            expected_running = prev_bal + txn.amount
+            if abs(expected_running - txn.running_balance) > BANK_RECON_TOLERANCE:
+                findings.append(
+                    f"Running balance first diverges at row #{idx} ({txn.posted_date}, "
+                    f"{txn.raw_description!r}): expected {expected_running}, statement printed "
+                    f"{txn.running_balance}."
+                )
+                break
+            prev_bal = txn.running_balance
+
+    return findings
+
+
+def match_rule_for_transaction(
+    txn: TransactionRecord,
+    account: Account,
+    rules: Sequence[MemoryRule],
+) -> tuple[str | None, str | None, Literal["shared"] | list[str] | None]:
+    """Evaluate active deterministic rules in specificity order.
+
+    Returns (rule_id, category_id, member_ids).
+    """
+    active_rules = [r for r in rules if r.active]
+    haystack = f"{txn.normalized_merchant} {txn.raw_description}".lower()
+
+    # 1. merchant_map / recurring_series (longest pattern, then most recently updated)
+    merchant_matches: list[MemoryRule] = []
+    for rule in active_rules:
+        if rule.rule_type in (RuleType.MERCHANT_MAP, RuleType.RECURRING_SERIES) and rule.pattern.lower() in haystack:
+            merchant_matches.append(rule)
+    best_merchant: MemoryRule | None = None
+    if merchant_matches:
+        merchant_matches.sort(key=lambda r: (len(r.pattern), r.updated_at), reverse=True)
+        best_merchant = merchant_matches[0]
+
+    # 2. card_member_hint (for member attribution)
+    best_card: MemoryRule | None = None
+    if txn.card_member_hint:
+        hint_lower = txn.card_member_hint.lower()
+        card_matches = [
+            r for r in active_rules if r.rule_type == RuleType.CARD_MEMBER_HINT and r.pattern.lower() in hint_lower
+        ]
+        if card_matches:
+            card_matches.sort(key=lambda r: (len(r.pattern), r.updated_at), reverse=True)
+            best_card = card_matches[0]
+
+    # 3. account_default
+    acct_matches = [
+        r
+        for r in active_rules
+        if r.rule_type == RuleType.ACCOUNT_DEFAULT and r.pattern.lower() == account.account_id.lower()
+    ]
+    best_acct: MemoryRule | None = None
+    if acct_matches:
+        acct_matches.sort(key=lambda r: r.updated_at, reverse=True)
+        best_acct = acct_matches[0]
+
+    chosen_rule_id: str | None = None
+    category_id: str | None = None
+    member_ids: Literal["shared"] | list[str] | None = None
+
+    if best_merchant is not None:
+        chosen_rule_id = best_merchant.rule_id
+        category_id = best_merchant.category_id
+        member_ids = best_merchant.member_ids
+    if member_ids is None and best_card is not None:
+        member_ids = best_card.member_ids
+        if chosen_rule_id is None:
+            chosen_rule_id = best_card.rule_id
+    if best_acct is not None:
+        if category_id is None and best_acct.category_id is not None:
+            category_id = best_acct.category_id
+            if chosen_rule_id is None:
+                chosen_rule_id = best_acct.rule_id
+        if member_ids is None and best_acct.member_ids is not None:
+            member_ids = best_acct.member_ids
+            if chosen_rule_id is None:
+                chosen_rule_id = best_acct.rule_id
+
+    return chosen_rule_id, category_id, member_ids
+
+
+def resolve_effective_classification(
+    txn: TransactionRecord,
+    config: WorkspaceConfig,
+    overrides_by_txn: dict[str, TransactionOverride],
+    life_event_by_txn: dict[str, str],
+) -> EffectiveClassification:
+    """Resolve effective category/member/flags under strict Override > Rule > AI > Fallback order."""
+    account_map = {a.account_id: a for a in config.accounts.accounts}
+    account = account_map[txn.account_id]
+    override = overrides_by_txn.get(txn.txn_id)
+
+    rule_id, rule_cat, rule_members = match_rule_for_transaction(txn, account, config.rules.rules)
+
+    # Category & origin resolution
+    if override is not None and override.override_category_id is not None:
+        category_id = override.override_category_id
+        origin = ClassificationOrigin.OVERRIDE
+    elif rule_cat is not None:
+        category_id = rule_cat
+        origin = ClassificationOrigin.RULE
+    elif txn.ai_category_id is not None:
+        category_id = txn.ai_category_id
+        origin = ClassificationOrigin.AI
+    else:
+        category_id = "uncategorized"
+        origin = ClassificationOrigin.UNCATEGORIZED
+
+    # Member attribution resolution
+    resolved_members: Literal["shared"] | tuple[str, ...]
+    if override is not None and override.override_member_ids is not None:
+        resolved_members = "shared" if override.override_member_ids == "shared" else tuple(override.override_member_ids)
+    elif rule_members is not None:
+        resolved_members = "shared" if rule_members == "shared" else tuple(rule_members)
+    elif txn.ai_member_ids is not None:
+        resolved_members = "shared" if txn.ai_member_ids == "shared" else tuple(txn.ai_member_ids)
+    elif account.default_member_attribution == "shared":
+        resolved_members = "shared"
+    else:
+        resolved_members = (account.default_member_attribution,)
+
+    life_event_id = (
+        override.override_life_event_id
+        if override is not None and override.override_life_event_id is not None
+        else life_event_by_txn.get(txn.txn_id) or txn.life_event_id
+    )
+    is_one_off = (override is not None and override.is_one_off_exception) or (life_event_id is not None)
+    is_transfer = txn.is_internal_transfer or category_id == "internal_transfer"
+
+    # Exhaustiveness check on ClassificationOrigin
+    match origin:
+        case (
+            ClassificationOrigin.OVERRIDE
+            | ClassificationOrigin.RULE
+            | ClassificationOrigin.AI
+            | ClassificationOrigin.UNCATEGORIZED
+        ):
+            pass
+        case _ as unreachable:
+            assert_never(unreachable)
+
+    return EffectiveClassification(
+        category_id=category_id,
+        member_ids=resolved_members,
+        origin=origin,
+        rule_id=rule_id,
+        is_one_off=is_one_off,
+        life_event_id=life_event_id,
+        is_internal_transfer=is_transfer,
+    )
+
+
+def find_transfer_pairs(
+    transactions: Sequence[TransactionRecord],
+    config: WorkspaceConfig,
+) -> list[tuple[str, str]]:
+    """Find new internal transfer pairs across different household accounts."""
+    overrides_by_txn = {o.txn_id: o for o in config.overrides.overrides}
+    life_event_by_txn = build_life_event_txn_index(config)
+    category_kinds = {c.category_id: c.kind for c in config.categories.categories}
+
+    unpaired: list[tuple[TransactionRecord, Decimal]] = []
+    for txn in transactions:
+        if txn.transfer_pair_id is not None:
+            continue
+        eff = resolve_effective_classification(txn, config, overrides_by_txn, life_event_by_txn)
+        if eff.origin in (ClassificationOrigin.OVERRIDE, ClassificationOrigin.RULE) and (
+            category_kinds.get(eff.category_id) is not None and eff.category_id != "internal_transfer"
+        ):
+            continue
+        usd_amt = convert_to_usd(
+            txn.amount,
+            txn.currency,
+            txn.posted_date,
+            config.fx_rates.fx_rates,
+            settled_usd_amount=txn.settled_usd_amount,
+        )
+        unpaired.append((txn, usd_amt))
+
+    paired_ids: set[str] = set()
+    pairs: list[tuple[str, str]] = []
+
+    for i, (txn_a, usd_a) in enumerate(unpaired):
+        if txn_a.txn_id in paired_ids or usd_a == Decimal("0"):
+            continue
+        for txn_b, usd_b in unpaired[i + 1 :]:
+            if txn_b.txn_id in paired_ids or usd_b == Decimal("0"):
+                continue
+            if txn_a.account_id == txn_b.account_id:
+                continue
+            if usd_a * usd_b >= Decimal("0"):
+                continue
+            day_diff = abs((txn_a.posted_date - txn_b.posted_date).days)
+            if day_diff > TRANSFER_MAX_DAYS:
+                continue
+            same_usd = txn_a.currency == USD and txn_b.currency == USD
+            tol = Decimal("0.01") if same_usd else max(Decimal("0.05"), Decimal("0.005") * abs(usd_a))
+            if abs(usd_a + usd_b) <= tol:
+                paired_ids.add(txn_a.txn_id)
+                paired_ids.add(txn_b.txn_id)
+                pairs.append((txn_a.txn_id, txn_b.txn_id))
+                break
+
+    return pairs
+
+
+def build_life_event_txn_index(config: WorkspaceConfig) -> dict[str, str]:
+    """Map txn_id -> event_id from config/life_events.yaml."""
+    mapping: dict[str, str] = {}
+    for event in config.life_events.life_events:
+        for txn_id in event.linked_txn_ids:
+            mapping[txn_id] = event.event_id
+    return mapping

@@ -1,0 +1,832 @@
+"""Deterministic Net Worth, Holdings Rollup, Cash Flow, and Category Behavior (Median +/- MAD)."""
+
+from __future__ import annotations
+
+import calendar
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
+from typing import TYPE_CHECKING, Final, assert_never
+
+from caspar.models import (
+    LOW_CONFIDENCE_THRESHOLD,
+    STALE_VALUATION_DAYS,
+    AccountType,
+    BalanceSnapshot,
+    BalanceSource,
+    BehaviorStatus,
+    CasparError,
+    CategoryKind,
+    ClassificationOrigin,
+    HoldingSnapshot,
+    ReconciliationStatus,
+    StatementRecord,
+    TransactionRecord,
+    WorkspaceConfig,
+)
+from caspar.reconcile import (
+    build_life_event_txn_index,
+    convert_to_usd,
+    resolve_effective_classification,
+)
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+MAD_MIN_HALF_BAND: Final[Decimal] = Decimal("25.00")
+MAD_REL_FLOOR: Final[Decimal] = Decimal("0.15")
+MAD_MULTIPLIER: Final[Decimal] = Decimal("2")
+MIN_HISTORY_MONTHS: Final[int] = 3
+MAX_HISTORY_MONTHS: Final[int] = 6
+
+
+@dataclass(frozen=True, slots=True)
+class AccountBalanceRow:
+    account_id: str
+    name: str
+    institution: str
+    account_type: AccountType
+    ownership_label: str
+    weight: Decimal
+    native_balance: Decimal
+    currency: str
+    usd_balance: Decimal
+    as_of_date: date | None
+    is_stale: bool
+    status_label: str
+
+
+@dataclass(frozen=True, slots=True)
+class VirtualEntryRow:
+    virtual_account: str  # "Assets" | "Liabilities"
+    entry_id: str
+    name: str
+    category: str
+    ownership_label: str
+    weight: Decimal
+    native_value: Decimal
+    currency: str
+    usd_value: Decimal
+    as_of_date: date | None
+    is_stale: bool
+
+
+@dataclass(frozen=True, slots=True)
+class NetWorthSummary:
+    month: str
+    liquid_cash: Decimal
+    taxable_investments: Decimal
+    retirement: Decimal
+    real_manual_assets: Decimal
+    liabilities: Decimal
+    gross_assets: Decimal
+    net_worth: Decimal
+    prior_net_worth: Decimal | None
+    mom_delta: Decimal | None
+    mom_pct: Decimal | None
+    financial_accounts: tuple[AccountBalanceRow, ...]
+    virtual_entries: tuple[VirtualEntryRow, ...]
+    virtual_assets_total: Decimal
+    virtual_liabilities_total: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class HoldingRollupRow:
+    symbol: str
+    name: str
+    asset_class: str
+    quantity: Decimal
+    usd_value: Decimal
+    portfolio_pct: Decimal
+    accounts: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HoldingsRollupSummary:
+    rows: tuple[HoldingRollupRow, ...]
+    total_usd: Decimal
+    invested_balance_usd: Decimal
+    reconciliation_delta_usd: Decimal | None
+    latest_as_of_date: date | None
+    is_historical_mismatch: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryEvidenceItem:
+    txn_id: str
+    posted_date: date
+    merchant: str
+    account_name: str
+    native_amount: Decimal
+    currency: str
+    usd_amount: Decimal
+    origin: ClassificationOrigin
+    ai_confidence: Decimal | None
+
+
+@dataclass(frozen=True, slots=True)
+class CategoryBehaviorRow:
+    category_id: str
+    category_name: str
+    current_spend: Decimal
+    median: Decimal | None
+    band_low: Decimal | None
+    band_high: Decimal | None
+    status: BehaviorStatus
+    excluded_one_off_total: Decimal
+    evidence: tuple[CategoryEvidenceItem, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class MonthlyCashFlowPoint:
+    month: str
+    inflows: Decimal
+    outflows: Decimal
+    savings_contributions: Decimal
+    net_cash_flow: Decimal
+    savings_rate: Decimal | None
+    excluded_one_offs: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class CashFlowSummary:
+    month: str
+    current: MonthlyCashFlowPoint
+    trend: tuple[MonthlyCashFlowPoint, ...]
+    categories: tuple[CategoryBehaviorRow, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class NeedsAttentionSummary:
+    unverified_statements: tuple[StatementRecord, ...]
+    low_confidence_txns: tuple[CategoryEvidenceItem, ...]
+    uncategorized_txns: tuple[CategoryEvidenceItem, ...]
+
+
+def end_of_month(month: str) -> date:
+    year_str, mon_str = month.split("-")
+    year = int(year_str)
+    mon = int(mon_str)
+    last_day = calendar.monthrange(year, mon)[1]
+    return date(year, mon, last_day)
+
+
+def shift_month(month: str, delta_months: int) -> str:
+    year_str, mon_str = month.split("-")
+    total = int(year_str) * 12 + (int(mon_str) - 1) + delta_months
+    new_year, zero_mon = divmod(total, 12)
+    return f"{new_year:04d}-{zero_mon + 1:02d}"
+
+
+def resolve_latest_month(
+    config: WorkspaceConfig,
+    balances: Sequence[BalanceSnapshot],
+    transactions: Sequence[TransactionRecord],
+) -> str:
+    months: list[str] = []
+    for bal in balances:
+        months.append(bal.as_of_date.strftime("%Y-%m"))
+    for txn in transactions:
+        months.append(txn.posted_date.strftime("%Y-%m"))
+    for asset in config.assets_liabilities.assets:
+        for val in asset.valuations:
+            months.append(val.as_of_date.strftime("%Y-%m"))
+    for liab in config.assets_liabilities.liabilities:
+        for val in liab.valuations:
+            months.append(val.as_of_date.strftime("%Y-%m"))
+    if not months:
+        return date.today().strftime("%Y-%m")
+    return max(months)
+
+
+def _scope_weight(ownership: Mapping[str, Decimal], scope: str) -> Decimal:
+    if scope == "everyone":
+        return Decimal("1")
+    if scope == "shared":
+        return Decimal("1") if len(ownership) > 1 else Decimal("0")
+    return ownership.get(scope, Decimal("0"))
+
+
+def _format_ownership(ownership: Mapping[str, Decimal], member_names: Mapping[str, str]) -> str:
+    if len(ownership) == 1:
+        only_id = next(iter(ownership))
+        return member_names.get(only_id, only_id)
+    parts = [
+        f"{member_names.get(mid, mid)} {int((w * Decimal('100')).to_integral_value())}%"
+        for mid, w in sorted(ownership.items())
+    ]
+    return "Shared (" + ", ".join(parts) + ")"
+
+
+def _compute_net_worth_for_month_core(
+    month: str,
+    scope: str,
+    config: WorkspaceConfig,
+    balances: Sequence[BalanceSnapshot],
+    statements_by_id: Mapping[str, StatementRecord],
+) -> tuple[
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    Decimal,
+    list[AccountBalanceRow],
+    list[VirtualEntryRow],
+    Decimal,
+    Decimal,
+]:
+    cutoff = end_of_month(month)
+    member_names = {m.member_id: m.name for m in config.household.members}
+
+    liquid_cash = Decimal("0")
+    taxable_investments = Decimal("0")
+    retirement = Decimal("0")
+    real_manual_assets = Decimal("0")
+    liabilities = Decimal("0")
+
+    account_rows: list[AccountBalanceRow] = []
+    for acct in sorted(config.accounts.accounts, key=lambda a: a.account_id):
+        if not acct.active:
+            continue
+        weight = _scope_weight(acct.ownership, scope)
+        if weight == Decimal("0"):
+            continue
+        snaps = [b for b in balances if b.account_id == acct.account_id and b.as_of_date <= cutoff]
+        if snaps:
+            latest = max(snaps, key=lambda b: (b.as_of_date, b.snapshot_id))
+            native_bal = latest.balance * weight
+            usd_bal = convert_to_usd(
+                native_bal,
+                latest.currency,
+                latest.as_of_date,
+                config.fx_rates.fx_rates,
+            )
+            as_of = latest.as_of_date
+            is_stale = (
+                latest.source == BalanceSource.MANUAL and (cutoff - latest.as_of_date).days > STALE_VALUATION_DAYS
+            )
+            if is_stale:
+                status_label = f"Stale >{STALE_VALUATION_DAYS}d"
+            elif latest.source == BalanceSource.MANUAL:
+                status_label = "Manual"
+            elif latest.statement_id is not None and latest.statement_id in statements_by_id:
+                st = statements_by_id[latest.statement_id].reconciliation_status
+                status_label = "Verified" if st == ReconciliationStatus.VERIFIED else st.value.title()
+            else:
+                status_label = "Statement"
+        else:
+            native_bal = Decimal("0")
+            usd_bal = Decimal("0")
+            as_of = None
+            is_stale = False
+            status_label = "No Snapshot"
+
+        match acct.type:
+            case AccountType.CHECKING | AccountType.SAVINGS:
+                liquid_cash += usd_bal
+            case AccountType.BROKERAGE:
+                taxable_investments += usd_bal
+            case AccountType.RETIREMENT:
+                retirement += usd_bal
+            case AccountType.CREDIT_CARD | AccountType.LOAN:
+                liabilities += usd_bal
+            case _ as unreachable:
+                assert_never(unreachable)
+
+        account_rows.append(
+            AccountBalanceRow(
+                account_id=acct.account_id,
+                name=acct.name,
+                institution=acct.institution,
+                account_type=acct.type,
+                ownership_label=_format_ownership(acct.ownership, member_names),
+                weight=weight,
+                native_balance=native_bal,
+                currency=acct.currency,
+                usd_balance=usd_bal,
+                as_of_date=as_of,
+                is_stale=is_stale,
+                status_label=status_label,
+            )
+        )
+
+    virtual_rows: list[VirtualEntryRow] = []
+    virtual_assets_total = Decimal("0")
+    virtual_liabilities_total = Decimal("0")
+
+    for asset in sorted(config.assets_liabilities.assets, key=lambda a: a.entry_id):
+        if not asset.active:
+            continue
+        weight = _scope_weight(asset.ownership, scope)
+        if weight == Decimal("0"):
+            continue
+        eligible = [v for v in asset.valuations if v.as_of_date <= cutoff]
+        if not eligible:
+            continue
+        latest_val = max(eligible, key=lambda v: v.as_of_date)
+        native_v = latest_val.value * weight
+        usd_v = convert_to_usd(
+            native_v,
+            asset.currency,
+            latest_val.as_of_date,
+            config.fx_rates.fx_rates,
+        )
+        is_stale = (cutoff - latest_val.as_of_date).days > STALE_VALUATION_DAYS
+        real_manual_assets += usd_v
+        virtual_assets_total += usd_v
+        virtual_rows.append(
+            VirtualEntryRow(
+                virtual_account="Assets",
+                entry_id=asset.entry_id,
+                name=asset.name,
+                category=asset.category.value,
+                ownership_label=_format_ownership(asset.ownership, member_names),
+                weight=weight,
+                native_value=native_v,
+                currency=asset.currency,
+                usd_value=usd_v,
+                as_of_date=latest_val.as_of_date,
+                is_stale=is_stale,
+            )
+        )
+
+    for liab in sorted(config.assets_liabilities.liabilities, key=lambda x: x.entry_id):
+        if not liab.active:
+            continue
+        weight = _scope_weight(liab.ownership, scope)
+        if weight == Decimal("0"):
+            continue
+        eligible = [v for v in liab.valuations if v.as_of_date <= cutoff]
+        if not eligible:
+            continue
+        latest_val = max(eligible, key=lambda v: v.as_of_date)
+        native_v = latest_val.value * weight
+        usd_v = convert_to_usd(
+            native_v,
+            liab.currency,
+            latest_val.as_of_date,
+            config.fx_rates.fx_rates,
+        )
+        is_stale = (cutoff - latest_val.as_of_date).days > STALE_VALUATION_DAYS
+        liabilities += usd_v
+        virtual_liabilities_total += usd_v
+        virtual_rows.append(
+            VirtualEntryRow(
+                virtual_account="Liabilities",
+                entry_id=liab.entry_id,
+                name=liab.name,
+                category=liab.category.value,
+                ownership_label=_format_ownership(liab.ownership, member_names),
+                weight=weight,
+                native_value=native_v,
+                currency=liab.currency,
+                usd_value=usd_v,
+                as_of_date=latest_val.as_of_date,
+                is_stale=is_stale,
+            )
+        )
+
+    gross_assets = liquid_cash + taxable_investments + retirement + real_manual_assets
+    net_worth = gross_assets + liabilities
+    return (
+        liquid_cash,
+        taxable_investments,
+        retirement,
+        real_manual_assets,
+        liabilities,
+        gross_assets,
+        net_worth,
+        account_rows,
+        virtual_rows,
+        virtual_assets_total,
+        virtual_liabilities_total,
+    )
+
+
+def compute_net_worth(
+    month: str,
+    scope: str,
+    config: WorkspaceConfig,
+    balances: Sequence[BalanceSnapshot],
+    statements: Sequence[StatementRecord],
+) -> NetWorthSummary:
+    """Compute Net Worth, liquidity tiers, virtual Assets/Liabilities, and MoM deltas."""
+    _validate_scope(scope, config)
+    statements_by_id = {s.statement_id: s for s in statements}
+    (
+        liquid_cash,
+        taxable_investments,
+        retirement,
+        real_manual_assets,
+        liabilities,
+        gross_assets,
+        net_worth,
+        account_rows,
+        virtual_rows,
+        virtual_assets_total,
+        virtual_liabilities_total,
+    ) = _compute_net_worth_for_month_core(month, scope, config, balances, statements_by_id)
+
+    prev_month = shift_month(month, -1)
+    prev_cutoff = end_of_month(prev_month)
+    has_prior_data = (
+        any(b.as_of_date <= prev_cutoff for b in balances)
+        or any(v.as_of_date <= prev_cutoff for a in config.assets_liabilities.assets for v in a.valuations)
+        or any(v.as_of_date <= prev_cutoff for x in config.assets_liabilities.liabilities for v in x.valuations)
+    )
+
+    prior_nw: Decimal | None = None
+    mom_delta: Decimal | None = None
+    mom_pct: Decimal | None = None
+    if has_prior_data:
+        prev_res = _compute_net_worth_for_month_core(prev_month, scope, config, balances, statements_by_id)
+        prior_nw = prev_res[6]
+        mom_delta = net_worth - prior_nw
+        if prior_nw != Decimal("0"):
+            mom_pct = (mom_delta / abs(prior_nw)) * Decimal("100")
+
+    return NetWorthSummary(
+        month=month,
+        liquid_cash=liquid_cash,
+        taxable_investments=taxable_investments,
+        retirement=retirement,
+        real_manual_assets=real_manual_assets,
+        liabilities=liabilities,
+        gross_assets=gross_assets,
+        net_worth=net_worth,
+        prior_net_worth=prior_nw,
+        mom_delta=mom_delta,
+        mom_pct=mom_pct,
+        financial_accounts=tuple(account_rows),
+        virtual_entries=tuple(virtual_rows),
+        virtual_assets_total=virtual_assets_total,
+        virtual_liabilities_total=virtual_liabilities_total,
+    )
+
+
+def compute_holdings_rollup(
+    month: str,
+    scope: str,
+    config: WorkspaceConfig,
+    holdings: Sequence[HoldingSnapshot],
+    net_worth: NetWorthSummary,
+) -> HoldingsRollupSummary:
+    """Roll up cross-brokerage holdings by symbol using statement-authoritative market values."""
+    _validate_scope(scope, config)
+    cutoff = end_of_month(month)
+    invested_balance = net_worth.taxable_investments + net_worth.retirement
+
+    grouped_qty: dict[str, Decimal] = {}
+    grouped_val: dict[str, Decimal] = {}
+    grouped_name: dict[str, str] = {}
+    grouped_class: dict[str, str] = {}
+    grouped_accts: dict[str, set[str]] = {}
+    snapshot_dates: list[date] = []
+
+    for acct in config.accounts.accounts:
+        if not acct.active or acct.type not in (AccountType.BROKERAGE, AccountType.RETIREMENT):
+            continue
+        weight = _scope_weight(acct.ownership, scope)
+        if weight == Decimal("0"):
+            continue
+        acct_holdings = [h for h in holdings if h.account_id == acct.account_id and h.as_of_date <= cutoff]
+        if not acct_holdings:
+            continue
+        latest_date = max(h.as_of_date for h in acct_holdings)
+        snapshot_dates.append(latest_date)
+        for hold in acct_holdings:
+            if hold.as_of_date != latest_date:
+                continue
+            sym = hold.symbol.upper()
+            w_qty = hold.quantity * weight
+            w_mv_usd = convert_to_usd(
+                hold.market_value * weight,
+                hold.currency,
+                hold.as_of_date,
+                config.fx_rates.fx_rates,
+            )
+            grouped_qty[sym] = grouped_qty.get(sym, Decimal("0")) + w_qty
+            grouped_val[sym] = grouped_val.get(sym, Decimal("0")) + w_mv_usd
+            grouped_name.setdefault(sym, hold.name)
+            grouped_class.setdefault(sym, hold.asset_class.value)
+            grouped_accts.setdefault(sym, set()).add(acct.name)
+
+    total_usd = sum(grouped_val.values(), Decimal("0"))
+    rows: list[HoldingRollupRow] = []
+    for sym in sorted(grouped_val.keys(), key=lambda s: (-grouped_val[s], s)):
+        val = grouped_val[sym]
+        pct = (val / total_usd * Decimal("100")) if total_usd > Decimal("0") else Decimal("0")
+        rows.append(
+            HoldingRollupRow(
+                symbol=sym,
+                name=grouped_name[sym],
+                asset_class=grouped_class[sym],
+                quantity=grouped_qty[sym],
+                usd_value=val,
+                portfolio_pct=pct,
+                accounts=tuple(sorted(grouped_accts[sym])),
+            )
+        )
+
+    latest_as_of = max(snapshot_dates) if snapshot_dates else None
+    all_in_target_month = bool(snapshot_dates) and all(d.strftime("%Y-%m") == month for d in snapshot_dates)
+    recon_delta = (total_usd - invested_balance) if all_in_target_month else None
+    is_hist_mismatch = bool(snapshot_dates) and not all_in_target_month
+
+    return HoldingsRollupSummary(
+        rows=tuple(rows),
+        total_usd=total_usd,
+        invested_balance_usd=invested_balance,
+        reconciliation_delta_usd=recon_delta,
+        latest_as_of_date=latest_as_of,
+        is_historical_mismatch=is_hist_mismatch,
+    )
+
+
+def _txn_member_weight(
+    member_ids: str | tuple[str, ...],
+    scope: str,
+) -> Decimal:
+    if scope == "everyone":
+        return Decimal("1")
+    if scope == "shared":
+        return Decimal("1") if member_ids == "shared" else Decimal("0")
+    if member_ids == "shared":
+        return Decimal("0")
+    if isinstance(member_ids, str):
+        return Decimal("1") if member_ids == scope else Decimal("0")
+    if scope in member_ids:
+        return Decimal("1") / Decimal(len(member_ids))
+    return Decimal("0")
+
+
+def _median_decimal(values: Sequence[Decimal]) -> Decimal:
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2 == 1:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / Decimal("2")
+
+
+def compute_cash_flow(
+    month: str,
+    scope: str,
+    include_one_offs: bool,
+    config: WorkspaceConfig,
+    transactions: Sequence[TransactionRecord],
+) -> CashFlowSummary:
+    """Compute monthly cash flow, trend table, and anomalies-first Category Behavior (Median +/- MAD)."""
+    _validate_scope(scope, config)
+    overrides_by_txn = {o.txn_id: o for o in config.overrides.overrides}
+    life_event_by_txn = build_life_event_txn_index(config)
+    categories_by_id = {c.category_id: c for c in config.categories.categories}
+    accounts_by_id = {a.account_id: a for a in config.accounts.accounts}
+
+    # Pre-resolve every transaction once
+    resolved_by_month: dict[str, list[tuple[TransactionRecord, Decimal, str, ClassificationOrigin, bool]]] = {}
+    excluded_by_month_cat: dict[tuple[str, str], Decimal] = {}
+    excluded_total_by_month: dict[str, Decimal] = {}
+    evidence_by_cat: dict[str, list[CategoryEvidenceItem]] = {}
+
+    for txn in transactions:
+        eff = resolve_effective_classification(txn, config, overrides_by_txn, life_event_by_txn)
+        if eff.is_internal_transfer:
+            continue
+        weight = _txn_member_weight(eff.member_ids, scope)
+        if weight == Decimal("0"):
+            continue
+        m_key = txn.posted_date.strftime("%Y-%m")
+        usd_amt = (
+            convert_to_usd(
+                txn.amount,
+                txn.currency,
+                txn.posted_date,
+                config.fx_rates.fx_rates,
+                settled_usd_amount=txn.settled_usd_amount,
+            )
+            * weight
+        )
+        if eff.is_one_off and not include_one_offs:
+            excluded_total_by_month[m_key] = excluded_total_by_month.get(m_key, Decimal("0")) + abs(usd_amt)
+            if usd_amt < Decimal("0"):
+                excluded_by_month_cat[(m_key, eff.category_id)] = excluded_by_month_cat.get(
+                    (m_key, eff.category_id), Decimal("0")
+                ) + abs(usd_amt)
+            continue
+
+        resolved_by_month.setdefault(m_key, []).append((txn, usd_amt, eff.category_id, eff.origin, eff.is_one_off))
+        if m_key == month:
+            acct_name = accounts_by_id[txn.account_id].name
+            evidence_by_cat.setdefault(eff.category_id, []).append(
+                CategoryEvidenceItem(
+                    txn_id=txn.txn_id,
+                    posted_date=txn.posted_date,
+                    merchant=txn.normalized_merchant,
+                    account_name=acct_name,
+                    native_amount=txn.amount * weight,
+                    currency=txn.currency,
+                    usd_amount=usd_amt,
+                    origin=eff.origin,
+                    ai_confidence=txn.ai_confidence,
+                )
+            )
+
+    def _point_for_month(m_key: str) -> MonthlyCashFlowPoint:
+        inflows = Decimal("0")
+        outflows = Decimal("0")
+        savings_contrib = Decimal("0")
+        for _, usd_amt, cat_id, _, _ in resolved_by_month.get(m_key, []):
+            cat = categories_by_id.get(cat_id)
+            kind = cat.kind if cat is not None else CategoryKind.EXPENSE
+            if kind == CategoryKind.INCOME:
+                inflows += usd_amt
+            elif kind == CategoryKind.EXPENSE:
+                outflows += -usd_amt  # outflows negative -> positive spend; refunds reduce spend
+            elif kind == CategoryKind.SAVINGS_INVESTMENT:
+                savings_contrib += -usd_amt
+        net_cf = inflows - outflows
+        rate = (net_cf / inflows * Decimal("100")) if inflows > Decimal("0") else None
+        return MonthlyCashFlowPoint(
+            month=m_key,
+            inflows=inflows,
+            outflows=outflows,
+            savings_contributions=savings_contrib,
+            net_cash_flow=net_cf,
+            savings_rate=rate,
+            excluded_one_offs=excluded_total_by_month.get(m_key, Decimal("0")),
+        )
+
+    current_point = _point_for_month(month)
+    # Build up to 8 months trend ending at target month (only months with data or target month)
+    candidate_months = [shift_month(month, -offset) for offset in range(7, -1, -1)]
+    active_months = [m for m in candidate_months if m in resolved_by_month or m == month]
+    trend_points = tuple(_point_for_month(m) for m in active_months)
+
+    # Prior 3..6 completed months for Median +/- MAD baselines (always excluding one-offs)
+    prior_months_all = [shift_month(month, -offset) for offset in range(MAX_HISTORY_MONTHS, 0, -1)]
+    prior_months_with_data = [m for m in prior_months_all if m in resolved_by_month]
+
+    # Precompute clean historical spend (excluding one-offs even if --include-one-offs was passed)
+    hist_spend: dict[tuple[str, str], Decimal] = {}
+    for m_key in prior_months_with_data:
+        for _, usd_amt, cat_id, _, is_one_off in resolved_by_month.get(m_key, []):
+            if is_one_off:
+                continue
+            cat = categories_by_id.get(cat_id)
+            if cat is not None and cat.kind == CategoryKind.EXPENSE:
+                hist_spend[(m_key, cat_id)] = hist_spend.get((m_key, cat_id), Decimal("0")) + (-usd_amt)
+
+    current_spend_by_cat: dict[str, Decimal] = {}
+    for _, usd_amt, cat_id, _, _ in resolved_by_month.get(month, []):
+        cat = categories_by_id.get(cat_id)
+        if cat is not None and cat.kind == CategoryKind.EXPENSE:
+            current_spend_by_cat[cat_id] = current_spend_by_cat.get(cat_id, Decimal("0")) + (-usd_amt)
+
+    cat_rows: list[CategoryBehaviorRow] = []
+    for cat in config.categories.categories:
+        if cat.kind != CategoryKind.EXPENSE:
+            continue
+        cur_spend = current_spend_by_cat.get(cat.category_id, Decimal("0"))
+        excl_one_off = excluded_by_month_cat.get((month, cat.category_id), Decimal("0"))
+        if (
+            cur_spend == Decimal("0")
+            and excl_one_off == Decimal("0")
+            and not any(
+                hist_spend.get((m, cat.category_id), Decimal("0")) != Decimal("0") for m in prior_months_with_data
+            )
+        ):
+            continue
+
+        if len(prior_months_with_data) < MIN_HISTORY_MONTHS:
+            status = BehaviorStatus.INSUFFICIENT_HISTORY
+            median_val: Decimal | None = None
+            band_low: Decimal | None = None
+            band_high: Decimal | None = None
+        else:
+            series = [hist_spend.get((m, cat.category_id), Decimal("0")) for m in prior_months_with_data]
+            median_val = _median_decimal(series)
+            abs_devs = [abs(x - median_val) for x in series]
+            mad_val = _median_decimal(abs_devs)
+            half_band = max(
+                MAD_MULTIPLIER * mad_val,
+                MAD_REL_FLOOR * abs(median_val),
+                MAD_MIN_HALF_BAND,
+            )
+            band_low = max(Decimal("0"), median_val - half_band)
+            band_high = median_val + half_band
+            if cur_spend > band_high:
+                status = BehaviorStatus.ABOVE_BAND
+            elif cur_spend < band_low:
+                status = BehaviorStatus.BELOW_BAND
+            else:
+                status = BehaviorStatus.TYPICAL
+
+        ev_list = sorted(
+            evidence_by_cat.get(cat.category_id, []),
+            key=lambda e: (e.posted_date, e.txn_id),
+        )
+        cat_rows.append(
+            CategoryBehaviorRow(
+                category_id=cat.category_id,
+                category_name=cat.name,
+                current_spend=cur_spend,
+                median=median_val,
+                band_low=band_low,
+                band_high=band_high,
+                status=status,
+                excluded_one_off_total=excl_one_off,
+                evidence=tuple(ev_list),
+            )
+        )
+
+    def _cat_sort_key(row: CategoryBehaviorRow) -> tuple[int, Decimal, Decimal, str]:
+        match row.status:
+            case BehaviorStatus.ABOVE_BAND:
+                excess = row.current_spend - (row.band_high or Decimal("0"))
+                return (0, -excess, -row.current_spend, row.category_name)
+            case BehaviorStatus.BELOW_BAND:
+                deficit = (row.band_low or Decimal("0")) - row.current_spend
+                return (1, -deficit, -row.current_spend, row.category_name)
+            case BehaviorStatus.TYPICAL:
+                return (2, Decimal("0"), -row.current_spend, row.category_name)
+            case BehaviorStatus.INSUFFICIENT_HISTORY:
+                return (3, Decimal("0"), -row.current_spend, row.category_name)
+            case _ as unreachable:
+                assert_never(unreachable)
+
+    cat_rows.sort(key=_cat_sort_key)
+
+    return CashFlowSummary(
+        month=month,
+        current=current_point,
+        trend=trend_points,
+        categories=tuple(cat_rows),
+    )
+
+
+def compute_needs_attention(
+    month: str,
+    config: WorkspaceConfig,
+    statements: Sequence[StatementRecord],
+    transactions: Sequence[TransactionRecord],
+) -> NeedsAttentionSummary:
+    """Compute stateless Needs Attention items directly from current ledger state."""
+    overrides_by_txn = {o.txn_id: o for o in config.overrides.overrides}
+    life_event_by_txn = build_life_event_txn_index(config)
+    accounts_by_id = {a.account_id: a for a in config.accounts.accounts}
+
+    unverified = tuple(s for s in statements if s.reconciliation_status != ReconciliationStatus.VERIFIED)
+    low_conf: list[CategoryEvidenceItem] = []
+    uncategorized: list[CategoryEvidenceItem] = []
+
+    for txn in transactions:
+        if txn.posted_date.strftime("%Y-%m") != month:
+            continue
+        eff = resolve_effective_classification(txn, config, overrides_by_txn, life_event_by_txn)
+        if eff.is_internal_transfer:
+            continue
+        usd_amt = convert_to_usd(
+            txn.amount,
+            txn.currency,
+            txn.posted_date,
+            config.fx_rates.fx_rates,
+            settled_usd_amount=txn.settled_usd_amount,
+        )
+        item = CategoryEvidenceItem(
+            txn_id=txn.txn_id,
+            posted_date=txn.posted_date,
+            merchant=txn.normalized_merchant,
+            account_name=accounts_by_id[txn.account_id].name,
+            native_amount=txn.amount,
+            currency=txn.currency,
+            usd_amount=usd_amt,
+            origin=eff.origin,
+            ai_confidence=txn.ai_confidence,
+        )
+        if eff.category_id == "uncategorized":
+            uncategorized.append(item)
+        elif (
+            eff.origin == ClassificationOrigin.AI
+            and txn.ai_confidence is not None
+            and txn.ai_confidence < LOW_CONFIDENCE_THRESHOLD
+        ):
+            low_conf.append(item)
+
+    return NeedsAttentionSummary(
+        unverified_statements=unverified,
+        low_confidence_txns=tuple(low_conf),
+        uncategorized_txns=tuple(uncategorized),
+    )
+
+
+def _validate_scope(scope: str, config: WorkspaceConfig) -> None:
+    if scope in ("everyone", "shared"):
+        return
+    valid_ids = {m.member_id for m in config.household.members}
+    if scope not in valid_ids:
+        raise CasparError(
+            f"Unknown member scope {scope!r}. Use 'everyone', 'shared', or one of: {', '.join(sorted(valid_ids))}."
+        )
