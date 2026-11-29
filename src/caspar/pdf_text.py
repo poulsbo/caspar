@@ -1,0 +1,273 @@
+"""Isolated local digital PDF text-layer extraction, probing, and verbatim grounding."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from typing import TYPE_CHECKING, Final
+
+import pdfplumber
+
+from caspar.models import CasparError
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+    from pathlib import Path
+
+MIN_DIGITAL_TEXT_CHARS: Final[int] = 20
+
+_MONEY_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:(?:\(\s*)?[+\-\u2212]?\s*[\$€£]?\s*\d{1,3}(?:,\d{3})*(?:\.\d{1,6})?(?:\s*\))?-?|"
+    r"(?:\(\s*)?[+\-\u2212]?\s*[\$€£]?\s*\d+(?:\.\d{1,6})?(?:\s*\))?-?)"
+)
+
+_ISO_DATE_RE: Final[re.Pattern[str]] = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+_SLASH_DATE_RE: Final[re.Pattern[str]] = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{2,4})\b")
+_TEXT_MDY_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"\.?\s+(\d{1,2})(?:,\s*|\s+)(\d{4})\b",
+    re.IGNORECASE,
+)
+_TEXT_DMY_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(\d{1,2})\s+"
+    r"(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)"
+    r"\.?,?\s+(\d{4})\b",
+    re.IGNORECASE,
+)
+
+_MONTH_MAP: Final[dict[str, int]] = {
+    "jan": 1,
+    "january": 1,
+    "feb": 2,
+    "february": 2,
+    "mar": 3,
+    "march": 3,
+    "apr": 4,
+    "april": 4,
+    "may": 5,
+    "jun": 6,
+    "june": 6,
+    "jul": 7,
+    "july": 7,
+    "aug": 8,
+    "august": 8,
+    "sep": 9,
+    "sept": 9,
+    "september": 9,
+    "oct": 10,
+    "october": 10,
+    "nov": 11,
+    "november": 11,
+    "dec": 12,
+    "december": 12,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class PdfTextExtraction:
+    """Strictly typed result of local digital PDF text-layer extraction."""
+
+    page_count: int
+    summary_pages_used: int
+    summary_text: str
+    full_text: str
+    grounding_numbers: tuple[str, ...]
+    grounding_dates: tuple[str, ...]
+
+
+def _normalize_decimal_key(value: Decimal) -> str:
+    """Return canonical unsigned string form for verbatim numeric grounding."""
+    mag = abs(value)
+    if mag == Decimal("0"):
+        return "0"
+    return format(mag.normalize(), "f")
+
+
+def _extract_grounding_numbers(text: str) -> tuple[str, ...]:
+    """Index all numeric magnitudes appearing verbatim in extracted PDF text."""
+    keys: set[str] = set()
+    for match in _MONEY_TOKEN_RE.finditer(text):
+        raw = match.group(0).strip()
+        cleaned = (
+            raw.replace("$", "")
+            .replace("€", "")
+            .replace("£", "")
+            .replace(",", "")
+            .replace("(", "")
+            .replace(")", "")
+            .replace("\u2212", "-")
+            .replace(" ", "")
+        )
+        if cleaned.endswith("-"):
+            cleaned = "-" + cleaned[:-1]
+        if not cleaned or cleaned in ("-", "+"):
+            continue
+        try:
+            val = Decimal(cleaned)
+        except InvalidOperation:
+            continue
+        if not val.is_finite():
+            continue
+        keys.add(_normalize_decimal_key(val))
+        keys.add(f"{abs(val):.2f}")
+    return tuple(sorted(keys))
+
+
+def _safe_date(year: int, month: int, day: int) -> date | None:
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def _extract_grounding_dates(text: str) -> tuple[str, ...]:
+    """Index all calendar dates appearing verbatim in extracted PDF text as ISO YYYY-MM-DD."""
+    found: set[str] = set()
+
+    for match in _ISO_DATE_RE.finditer(text):
+        parsed = _safe_date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        if parsed is not None:
+            found.add(parsed.isoformat())
+
+    for match in _SLASH_DATE_RE.finditer(text):
+        p1, p2, y_raw = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        year = 2000 + y_raw if y_raw < 100 else y_raw
+        # Support US MM/DD/YYYY and DD/MM/YYYY if unambiguous/valid
+        d_us = _safe_date(year, p1, p2)
+        if d_us is not None:
+            found.add(d_us.isoformat())
+        d_eu = _safe_date(year, p2, p1)
+        if d_eu is not None:
+            found.add(d_eu.isoformat())
+
+    for match in _TEXT_MDY_RE.finditer(text):
+        mon = _MONTH_MAP.get(match.group(1).lower())
+        if mon is not None:
+            parsed = _safe_date(int(match.group(3)), mon, int(match.group(2)))
+            if parsed is not None:
+                found.add(parsed.isoformat())
+
+    for match in _TEXT_DMY_RE.finditer(text):
+        mon = _MONTH_MAP.get(match.group(2).lower())
+        if mon is not None:
+            parsed = _safe_date(int(match.group(3)), mon, int(match.group(1)))
+            if parsed is not None:
+                found.add(parsed.isoformat())
+
+    # Also catch hyphenated MM-DD-YYYY
+    for match in re.finditer(r"\b(\d{1,2})-(\d{1,2})-(\d{4})\b", text):
+        try:
+            d = datetime.strptime(match.group(0), "%m-%d-%Y").date()
+            found.add(d.isoformat())
+        except ValueError:
+            pass
+
+    return tuple(sorted(found))
+
+
+def _looks_encrypted_header(raw_bytes: bytes) -> bool:
+    """Fast pre-check for PDF /Encrypt dictionary so encrypted files always fail cleanly."""
+    return b"/Encrypt" in raw_bytes
+
+
+def extract_digital_pdf_text(
+    pdf_path: Path,
+    *,
+    summary_pages: int = 2,
+) -> PdfTextExtraction:
+    """Probe and extract layout-preserved text from a born-digital PDF locally."""
+    if not pdf_path.exists():
+        raise CasparError(f"PDF file not found: {pdf_path}")
+    if summary_pages < 1:
+        raise CasparError(f"summary_pages must be >= 1, got {summary_pages}")
+
+    raw_bytes = pdf_path.read_bytes()
+    if _looks_encrypted_header(raw_bytes):
+        raise CasparError(
+            f"PDF {pdf_path.name!r} is password-protected/encrypted. "
+            f"Decrypt locally first (never upload locked PDFs): qpdf --decrypt {pdf_path.name} unlocked.pdf"
+        )
+
+    page_texts: list[str] = []
+    try:
+        with pdfplumber.open(pdf_path) as pdf:
+            for page in pdf.pages:
+                extracted = page.extract_text(layout=True)
+                if not extracted or not extracted.strip():
+                    extracted = page.extract_text()
+                page_texts.append(str(extracted) if extracted else "")
+    except Exception as exc:
+        msg = str(exc).lower()
+        exc_name = type(exc).__name__.lower()
+        if "password" in msg or "encrypt" in msg or "password" in exc_name:
+            raise CasparError(
+                f"PDF {pdf_path.name!r} is password-protected/encrypted. "
+                f"Decrypt locally first (never upload locked PDFs): qpdf --decrypt {pdf_path.name} unlocked.pdf"
+            ) from exc
+        raise CasparError(f"Failed to read digital PDF {pdf_path.name!r}: {exc}") from exc
+
+    if not page_texts:
+        raise CasparError(f"PDF {pdf_path.name!r} contains zero pages.")
+
+    non_ws_chars = sum(len(re.sub(r"\s+", "", txt)) for txt in page_texts)
+    if non_ws_chars < MIN_DIGITAL_TEXT_CHARS:
+        raise CasparError(
+            f"PDF {pdf_path.name!r} appears to be scanned / image-only (embedded text layer has "
+            f"{non_ws_chars} non-whitespace chars). Run local OCR first: "
+            f"ocrmypdf --skip-text --deskew --rotate-pages --oversample 300 {pdf_path.name} ocr_{pdf_path.name}"
+        )
+
+    formatted_pages = [f"--- PAGE {idx} ---\n{txt.rstrip()}" for idx, txt in enumerate(page_texts, start=1)]
+    used = min(summary_pages, len(formatted_pages))
+    summary_text = "\n\n".join(formatted_pages[:used])
+    full_text = "\n\n".join(formatted_pages)
+
+    return PdfTextExtraction(
+        page_count=len(page_texts),
+        summary_pages_used=used,
+        summary_text=summary_text,
+        full_text=full_text,
+        grounding_numbers=_extract_grounding_numbers(full_text),
+        grounding_dates=_extract_grounding_dates(full_text),
+    )
+
+
+def verify_verbatim_grounding(
+    grounding_numbers: Sequence[str],
+    grounding_dates: Sequence[str],
+    *,
+    amounts: Sequence[tuple[str, Decimal | None]],
+    dates: Sequence[tuple[str, date | None]],
+    source_label: str,
+) -> None:
+    """Verify every AI-extracted PDF balance, total, and date appears verbatim in the PDF text layer."""
+    num_set = set(grounding_numbers)
+    date_set = set(grounding_dates)
+    failures: list[str] = []
+
+    for label, val in amounts:
+        if val is None:
+            continue
+        norm_key = _normalize_decimal_key(val)
+        fixed_2dp = f"{abs(val):.2f}"
+        if norm_key not in num_set and fixed_2dp not in num_set:
+            failures.append(f"{label}={val} not found in PDF text layer")
+
+    for label, dt in dates:
+        if dt is None:
+            continue
+        iso = dt.isoformat()
+        if iso not in date_set:
+            failures.append(f"{label}={iso} not found in PDF text layer")
+
+    if failures:
+        joined = "; ".join(failures)
+        raise CasparError(
+            f"Verbatim PDF text-layer grounding failed for {source_label}: {joined}. "
+            "Every AI-extracted balance, total, and date must appear verbatim in the source PDF "
+            "(cannot be bypassed with --accept-mismatch)."
+        )

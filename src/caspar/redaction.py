@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Final, assert_type
 
 from pydantic import Field
 
-from caspar.models import CasparError, StrictModel, WorkspaceConfig
+from caspar.models import Account, CasparError, StrictModel, WorkspaceConfig
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -45,16 +45,30 @@ class RedactionMap(StrictModel):
     emails: dict[str, str] = Field(default_factory=dict)  # EMAIL_01 -> raw email
     phones: dict[str, str] = Field(default_factory=dict)  # PHONE_01 -> raw phone
     nums: dict[str, str] = Field(default_factory=dict)  # NUM_01 -> raw numeral
-    source_files: dict[str, str] = Field(default_factory=dict)  # attachment name -> inbox path
+    source_files: dict[str, str] = Field(default_factory=dict)  # attachment/alias -> local path
+    file_hashes: dict[str, str] = Field(default_factory=dict)  # alias -> sha256
+    pdf_grounding_numbers: dict[str, list[str]] = Field(default_factory=dict)  # pair/alias -> numbers
+    pdf_grounding_dates: dict[str, list[str]] = Field(default_factory=dict)  # pair/alias -> ISO dates
+    paired_inputs: dict[str, dict[str, str | None]] = Field(default_factory=dict)  # pair_id -> paths/profiles
+    pending_new_account: Account | None = None
+    applied: bool = False
 
 
 class JobRedactor:
     """Two-pass deterministic per-job redactor (Pass 1: known entities; Pass 2: free-text PII)."""
 
-    def __init__(self, job_id: str, job_type: str, config: WorkspaceConfig) -> None:
+    def __init__(
+        self,
+        job_id: str,
+        job_type: str,
+        config: WorkspaceConfig,
+        *,
+        extra_accounts: Sequence[Account] = (),
+    ) -> None:
         self.job_id = job_id
         self.job_type = job_type
         self._config = config
+        self._extra_accounts = list(extra_accounts)
 
         self._member_to_tok: dict[str, str] = {}
         self._tok_to_member: dict[str, str] = {}
@@ -87,6 +101,11 @@ class JobRedactor:
 
         self._reconcile_items: dict[str, str] = {}
         self._source_files: dict[str, str] = {}
+        self._file_hashes: dict[str, str] = {}
+        self._pdf_grounding_numbers: dict[str, list[str]] = {}
+        self._pdf_grounding_dates: dict[str, list[str]] = {}
+        self._paired_inputs: dict[str, dict[str, str | None]] = {}
+        self._pending_new_account: Account | None = None
 
         self._email_to_tok: dict[str, str] = {}
         self._tok_to_email: dict[str, str] = {}
@@ -111,8 +130,9 @@ class JobRedactor:
             if len(member.member_id) >= 3:
                 raw_pairs.append((member.member_id, tok, True))
 
+        all_accounts = [*self._config.accounts.accounts, *self._extra_accounts]
         type_counters: dict[str, int] = {}
-        for acct in sorted(self._config.accounts.accounts, key=lambda a: a.account_id):
+        for acct in sorted(all_accounts, key=lambda a: a.account_id):
             t_key = acct.type.value.upper()
             type_counters[t_key] = type_counters.get(t_key, 0) + 1
             tok = f"ACCT_{t_key}_{type_counters[t_key]:02d}"
@@ -222,6 +242,24 @@ class JobRedactor:
     def register_source_file(self, attachment_name: str, original_path: str) -> None:
         self._source_files[attachment_name] = original_path
 
+    def register_file_hash(self, alias: str, sha256: str) -> None:
+        self._file_hashes[alias] = sha256
+
+    def register_pdf_grounding(
+        self,
+        key: str,
+        numbers: Sequence[str],
+        dates: Sequence[str],
+    ) -> None:
+        self._pdf_grounding_numbers[key] = list(numbers)
+        self._pdf_grounding_dates[key] = list(dates)
+
+    def register_paired_input(self, pair_id: str, metadata: dict[str, str | None]) -> None:
+        self._paired_inputs[pair_id] = dict(metadata)
+
+    def set_pending_new_account(self, account: Account) -> None:
+        self._pending_new_account = account
+
     def redact_text(self, text: str) -> str:
         """Apply Pass 1 (known configured entities) then Pass 2 (unrecognized PII patterns)."""
         out = text
@@ -286,6 +324,12 @@ class JobRedactor:
             phones=dict(self._tok_to_phone),
             nums=dict(self._tok_to_num),
             source_files=dict(self._source_files),
+            file_hashes=dict(self._file_hashes),
+            pdf_grounding_numbers={k: list(v) for k, v in self._pdf_grounding_numbers.items()},
+            pdf_grounding_dates={k: list(v) for k, v in self._pdf_grounding_dates.items()},
+            paired_inputs={k: dict(v) for k, v in self._paired_inputs.items()},
+            pending_new_account=self._pending_new_account,
+            applied=False,
         )
 
 
@@ -308,6 +352,19 @@ def save_redaction_map(data_dir: Path, redaction_map: RedactionMap) -> Path:
     )
     tmp.replace(path)
     return path
+
+
+def mark_redaction_map_applied(data_dir: Path, job_id: str) -> None:
+    """Atomically mark a single-use redaction map as applied (used for config-only onboard jobs)."""
+    rmap = load_redaction_map(data_dir, job_id)
+    updated = rmap.model_copy(update={"applied": True})
+    path = redaction_map_path(data_dir, job_id)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps(updated.model_dump(mode="json"), indent=2, sort_keys=True),
+        encoding="utf-8",
+    )
+    tmp.replace(path)
 
 
 def load_redaction_map(data_dir: Path, job_id: str) -> RedactionMap:

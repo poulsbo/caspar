@@ -386,7 +386,7 @@ def validate_workspace(data_dir: Path) -> list[str]:
         if profile.profile_id in profile_ids:
             errors.append(f"config/csv_profiles: duplicate profile_id {profile.profile_id!r}")
         profile_ids.add(profile.profile_id)
-        if profile.account_id not in account_ids:
+        if profile.account_id is not None and profile.account_id not in account_ids:
             errors.append(f"config/csv_profiles/{profile.profile_id}.yaml: unknown account_id {profile.account_id!r}")
 
     # Life events

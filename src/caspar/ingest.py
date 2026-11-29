@@ -1,4 +1,4 @@
-"""Statement ingestion pipeline (CSV, OFX, QFX) with ACID commits and PDF detection."""
+"""Statement ingestion pipeline (Mode 1 Paired CSV+PDF, CSV, OFX, QFX) with ACID commits."""
 
 from __future__ import annotations
 
@@ -8,19 +8,35 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from caspar.models import (
+    Account,
     BalanceSnapshot,
     BalanceSource,
     CasparError,
+    CompanionFile,
+    CsvProfile,
+    CsvProfileKind,
     HoldingSnapshot,
     ParsedStatement,
+    ParsedTransaction,
+    PdfSummaryAnchor,
     ReconciliationStatus,
+    SourceFormat,
     StatementRecord,
     TransactionRecord,
     WorkspaceConfig,
 )
-from caspar.parsers import match_csv_profile, parse_csv_statement, parse_ofx_statement
+from caspar.parsers import (
+    DiscoveredMode1Pair,
+    discover_inbox_pairs,
+    match_csv_profile,
+    parse_csv_statement,
+    parse_csv_statements,
+    parse_ofx_statement,
+)
 from caspar.reconcile import (
     build_dedup_fingerprints,
+    check_continuity_warnings,
+    compute_file_sha256,
     find_transfer_pairs,
     match_rule_for_transaction,
     normalize_merchant,
@@ -30,6 +46,7 @@ from caspar.reconcile import (
 from caspar.workspace import utc_now
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from decimal import Decimal
     from pathlib import Path
 
@@ -50,12 +67,173 @@ class StatementCommitSummary:
     rule_classified: int
     uncategorized: int
     archived_path: Path | None
+    companion_archived_paths: tuple[Path, ...] = ()
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class IngestRunSummary:
     committed: tuple[StatementCommitSummary, ...]
+    pending_pairs: tuple[DiscoveredMode1Pair, ...]
     pending_pdfs: tuple[Path, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltMode1Bundle:
+    """Result of combining deterministic CSV parse(s) with an authoritative PDF summary anchor."""
+
+    statement: ParsedStatement
+    primary_path: Path
+    companion_paths: tuple[Path, ...]
+    excluded_boundary_txns: tuple[ParsedTransaction, ...]
+    warnings: tuple[str, ...]
+
+
+def build_mode1_paired_statement(
+    *,
+    account: Account,
+    pdf_path: Path,
+    summary: PdfSummaryAnchor,
+    provenance: str,
+    csv_path: Path | None = None,
+    csv_profile: CsvProfile | None = None,
+    positions_csv_path: Path | None = None,
+    positions_profile: CsvProfile | None = None,
+    activity_csv_path: Path | None = None,
+    activity_profile: CsvProfile | None = None,
+) -> BuiltMode1Bundle:
+    """Combine deterministic CSV parse(s) with a PDF summary anchor for Mode 1 cross-reconciliation."""
+    if not pdf_path.exists():
+        raise CasparError(f"Paired PDF file not found: {pdf_path}")
+    pdf_sha = compute_file_sha256(pdf_path.read_bytes())
+    archive_prefix = f"archive/{summary.period_end.strftime('%Y-%m')}"
+
+    warnings: list[str] = []
+    excluded_txns: list[ParsedTransaction] = []
+    companion_files: list[CompanionFile] = []
+    companion_paths: list[Path] = []
+
+    # Case A: Brokerage Positions CSV (+ optional Activity CSV) + PDF
+    if positions_csv_path is not None:
+        if positions_profile is None:
+            raise CasparError("Positions CSV profile is required when positions_csv_path is supplied")
+        pos_parsed = parse_csv_statement(
+            positions_csv_path,
+            positions_profile,
+            account,
+            as_of_date=summary.period_end,
+        )
+        primary_path = positions_csv_path
+        primary_sha = pos_parsed.file_sha256
+        holdings = list(pos_parsed.holdings)
+        txns: list[ParsedTransaction] = []
+
+        if activity_csv_path is not None:
+            if activity_profile is None:
+                raise CasparError("Activity CSV profile is required when activity_csv_path is supplied")
+            act_parsed = parse_csv_statement(
+                activity_csv_path,
+                activity_profile,
+                account,
+                allow_empty=True,
+            )
+            for txn in act_parsed.transactions:
+                if summary.period_start <= txn.posted_date <= summary.period_end:
+                    txns.append(txn)
+                else:
+                    excluded_txns.append(txn)
+            if excluded_txns:
+                warnings.append(
+                    f"Period slicing ({activity_csv_path.name}): excluded {len(excluded_txns)} transaction(s) "
+                    f"outside [{summary.period_start}..{summary.period_end}]."
+                )
+            if activity_csv_path.resolve() != positions_csv_path.resolve():
+                companion_files.append(
+                    CompanionFile(
+                        path=f"{archive_prefix}/{activity_csv_path.name}",
+                        sha256=act_parsed.file_sha256,
+                    )
+                )
+                companion_paths.append(activity_csv_path)
+
+        companion_files.append(CompanionFile(path=f"{archive_prefix}/{pdf_path.name}", sha256=pdf_sha))
+        companion_paths.append(pdf_path)
+
+        stmt = ParsedStatement(
+            account_id=account.account_id,
+            source_file=primary_path.name,
+            source_format=SourceFormat.CSV_PDF_PAIR,
+            file_sha256=primary_sha,
+            companion_files=companion_files,
+            period_start=summary.period_start,
+            period_end=summary.period_end,
+            currency=summary.currency,
+            opening_balance=summary.opening_balance,
+            closing_balance=summary.closing_balance,
+            total_credits=summary.total_credits,
+            total_debits=summary.total_debits,
+            transactions=txns,
+            holdings=holdings,
+            provenance=provenance,
+        )
+        return BuiltMode1Bundle(
+            statement=stmt,
+            primary_path=primary_path,
+            companion_paths=tuple(companion_paths),
+            excluded_boundary_txns=tuple(excluded_txns),
+            warnings=tuple(warnings),
+        )
+
+    # Case B: Banking / Credit Card Transactions CSV (or single Holdings CSV) + PDF
+    if csv_path is None or csv_profile is None:
+        raise CasparError("Mode 1 paired statement requires csv_path + csv_profile or positions_csv_path")
+
+    if csv_profile.kind == CsvProfileKind.HOLDINGS:
+        parsed_csv = parse_csv_statement(csv_path, csv_profile, account, as_of_date=summary.period_end)
+        txns_in_period: list[ParsedTransaction] = []
+        holdings_list = list(parsed_csv.holdings)
+    else:
+        parsed_csv = parse_csv_statement(csv_path, csv_profile, account, allow_empty=True)
+        txns_in_period = []
+        for txn in parsed_csv.transactions:
+            if summary.period_start <= txn.posted_date <= summary.period_end:
+                txns_in_period.append(txn)
+            else:
+                excluded_txns.append(txn)
+        if excluded_txns:
+            warnings.append(
+                f"Period slicing ({csv_path.name}): excluded {len(excluded_txns)} transaction(s) "
+                f"outside [{summary.period_start}..{summary.period_end}]."
+            )
+        holdings_list = []
+
+    companion_files.append(CompanionFile(path=f"{archive_prefix}/{pdf_path.name}", sha256=pdf_sha))
+    companion_paths.append(pdf_path)
+
+    stmt = ParsedStatement(
+        account_id=account.account_id,
+        source_file=csv_path.name,
+        source_format=SourceFormat.CSV_PDF_PAIR,
+        file_sha256=parsed_csv.file_sha256,
+        companion_files=companion_files,
+        period_start=summary.period_start,
+        period_end=summary.period_end,
+        currency=summary.currency,
+        opening_balance=summary.opening_balance,
+        closing_balance=summary.closing_balance,
+        total_credits=summary.total_credits,
+        total_debits=summary.total_debits,
+        transactions=txns_in_period,
+        holdings=holdings_list,
+        provenance=provenance,
+    )
+    return BuiltMode1Bundle(
+        statement=stmt,
+        primary_path=csv_path,
+        companion_paths=tuple(companion_paths),
+        excluded_boundary_txns=tuple(excluded_txns),
+        warnings=tuple(warnings),
+    )
 
 
 def commit_parsed_statement(
@@ -65,6 +243,9 @@ def commit_parsed_statement(
     config: WorkspaceConfig,
     store: LedgerStore,
     *,
+    companion_paths: Sequence[Path] = (),
+    excluded_boundary_txns: Sequence[ParsedTransaction] = (),
+    extra_warnings: Sequence[str] = (),
     accept_mismatch: bool = False,
     dry_run: bool = False,
     ai_job_id_to_commit: str | None = None,
@@ -81,8 +262,14 @@ def commit_parsed_statement(
             f"Duplicate statement rejected: {parsed.source_file!r} (sha256={parsed.file_sha256[:12]}...) "
             "has already been ingested."
         )
+    for comp in parsed.companion_files:
+        if store.has_statement_sha256(comp.sha256):
+            raise CasparError(
+                f"Duplicate companion file rejected: {comp.path!r} (sha256={comp.sha256[:12]}...) "
+                "has already been ingested."
+            )
 
-    recon = reconcile_statement(parsed)
+    recon = reconcile_statement(parsed, excluded_boundary_txns=excluded_boundary_txns)
     final_status = recon.status
     if recon.status == ReconciliationStatus.MISMATCH:
         if not accept_mismatch:
@@ -94,6 +281,8 @@ def commit_parsed_statement(
             )
         final_status = ReconciliationStatus.MANUAL
 
+    warnings = [*extra_warnings, *check_continuity_warnings(parsed, store.get_statements())]
+
     now = utc_now()
     statement_id = f"stmt-{parsed.period_end.strftime('%Y%m')}-{uuid.uuid4().hex[:8]}"
     archive_rel = f"archive/{parsed.period_end.strftime('%Y-%m')}/{parsed.source_file}"
@@ -104,11 +293,14 @@ def commit_parsed_statement(
         source_file=archive_rel,
         source_format=parsed.source_format,
         file_sha256=parsed.file_sha256,
+        companion_files=list(parsed.companion_files),
         period_start=parsed.period_start,
         period_end=parsed.period_end,
         currency=parsed.currency,
         opening_balance=parsed.opening_balance,
         closing_balance=parsed.closing_balance,
+        total_credits=parsed.total_credits,
+        total_debits=parsed.total_debits,
         reconciliation_status=final_status,
         reconciliation_delta=recon.delta,
         provenance=parsed.provenance,
@@ -176,7 +368,9 @@ def commit_parsed_statement(
             card_member_hint=ptxn.card_member_hint,
         )
         rule_id, rule_cat, rule_members = match_rule_for_transaction(base_txn, account, config.rules.rules)
-        is_transfer = rule_cat == "internal_transfer"
+        if ptxn.is_profile_transfer and rule_cat is None:
+            rule_cat = "internal_transfer"
+        is_transfer = ptxn.is_profile_transfer or rule_cat == "internal_transfer"
         txn_rec = base_txn.model_copy(
             update={
                 "rule_id": rule_id,
@@ -195,6 +389,7 @@ def commit_parsed_statement(
     transfer_pairs = find_transfer_pairs(all_txns_for_transfers, config)
 
     archived_path: Path | None = None
+    companion_archived: list[Path] = []
     if not dry_run:
         with store.transaction() as conn:
             store.insert_statement_bundle(conn, statement_rec, balances, holdings, new_txns)
@@ -204,13 +399,20 @@ def commit_parsed_statement(
             if ai_job_id_to_commit is not None and ai_job_type is not None:
                 store.record_committed_ai_job(conn, ai_job_id_to_commit, ai_job_type, now)
 
+        dest_dir = data_dir / "archive" / parsed.period_end.strftime("%Y-%m")
         if source_path is not None and source_path.exists():
-            dest_dir = data_dir / "archive" / parsed.period_end.strftime("%Y-%m")
             dest_dir.mkdir(parents=True, exist_ok=True)
             dest = dest_dir / source_path.name
             if source_path.resolve() != dest.resolve():
                 shutil.move(str(source_path), str(dest))
             archived_path = dest
+        for comp_path in companion_paths:
+            if comp_path.exists():
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                comp_dest = dest_dir / comp_path.name
+                if comp_path.resolve() != comp_dest.resolve():
+                    shutil.move(str(comp_path), str(comp_dest))
+                companion_archived.append(comp_dest)
 
     return StatementCommitSummary(
         statement_id=statement_id,
@@ -225,6 +427,92 @@ def commit_parsed_statement(
         rule_classified=rule_classified,
         uncategorized=uncategorized,
         archived_path=archived_path,
+        companion_archived_paths=tuple(companion_archived),
+        warnings=tuple(warnings),
+    )
+
+
+def ingest_mode1_manual(
+    *,
+    pdf_path: Path,
+    summary: PdfSummaryAnchor,
+    data_dir: Path,
+    config: WorkspaceConfig,
+    store: LedgerStore,
+    csv_path: Path | None = None,
+    positions_csv_path: Path | None = None,
+    activity_csv_path: Path | None = None,
+    explicit_profile_id: str | None = None,
+    explicit_positions_profile_id: str | None = None,
+    explicit_activity_profile_id: str | None = None,
+    accept_mismatch: bool = False,
+    dry_run: bool = False,
+) -> StatementCommitSummary:
+    """Zero-AI Mode 1 fast path: cross-reconcile explicit CSV(s) + PDF using CLI-provided summary anchors."""
+    acct_map = {a.account_id: a for a in config.accounts.accounts}
+    resolved_pdf = pdf_path.expanduser().resolve()
+
+    if positions_csv_path is not None:
+        pos_p = positions_csv_path.expanduser().resolve()
+        pos_prof = match_csv_profile(
+            pos_p,
+            config.csv_profiles,
+            explicit_positions_profile_id or explicit_profile_id,
+            required_kind=CsvProfileKind.HOLDINGS,
+        )
+        if pos_prof.account_id is None or pos_prof.account_id not in acct_map:
+            raise CasparError(f"Holdings CSV profile {pos_prof.profile_id!r} must reference a valid account_id")
+        account = acct_map[pos_prof.account_id]
+        act_p = activity_csv_path.expanduser().resolve() if activity_csv_path is not None else None
+        act_prof = (
+            match_csv_profile(
+                act_p,
+                config.csv_profiles,
+                explicit_activity_profile_id,
+                required_kind=CsvProfileKind.TRANSACTIONS,
+            )
+            if act_p is not None
+            else None
+        )
+        prov = f"mode1-manual:{pos_prof.profile_id}" + (f"+{act_prof.profile_id}" if act_prof else "")
+        bundle = build_mode1_paired_statement(
+            account=account,
+            pdf_path=resolved_pdf,
+            summary=summary,
+            provenance=prov,
+            positions_csv_path=pos_p,
+            positions_profile=pos_prof,
+            activity_csv_path=act_p,
+            activity_profile=act_prof,
+        )
+    elif csv_path is not None:
+        c_p = csv_path.expanduser().resolve()
+        c_prof = match_csv_profile(c_p, config.csv_profiles, explicit_profile_id)
+        if c_prof.account_id is None or c_prof.account_id not in acct_map:
+            raise CasparError(f"CSV profile {c_prof.profile_id!r} must reference a valid account_id")
+        account = acct_map[c_prof.account_id]
+        bundle = build_mode1_paired_statement(
+            account=account,
+            pdf_path=resolved_pdf,
+            summary=summary,
+            provenance=f"mode1-manual:{c_prof.profile_id}",
+            csv_path=c_p,
+            csv_profile=c_prof,
+        )
+    else:
+        raise CasparError("Mode 1 manual ingest requires --csv or --positions-csv alongside --pdf")
+
+    return commit_parsed_statement(
+        bundle.statement,
+        bundle.primary_path,
+        data_dir,
+        config,
+        store,
+        companion_paths=bundle.companion_paths,
+        excluded_boundary_txns=bundle.excluded_boundary_txns,
+        extra_warnings=bundle.warnings,
+        accept_mismatch=accept_mismatch,
+        dry_run=dry_run,
     )
 
 
@@ -239,47 +527,60 @@ def ingest_path(
     accept_mismatch: bool = False,
     dry_run: bool = False,
 ) -> IngestRunSummary:
-    """Ingest all deterministic CSV/OFX/QFX statements from inbox/ or an explicit path."""
+    """Ingest standalone deterministic CSV/OFX/QFX statements and detect Mode 1 CSV+PDF pairs in inbox/."""
     scan_target = target.expanduser().resolve() if target is not None else (data_dir / "inbox")
     if not scan_target.exists():
         raise CasparError(f"Ingest path does not exist: {scan_target}")
 
-    files: list[Path] = (
-        [scan_target]
-        if scan_target.is_file()
-        else sorted(p for p in scan_target.iterdir() if p.is_file() and not p.name.startswith("."))
-    )
+    pending_pairs: list[DiscoveredMode1Pair] = []
+    pending_pdfs: list[Path] = []
+    files: list[Path]
+
+    if scan_target.is_file():
+        if scan_target.suffix.lower() == ".pdf":
+            return IngestRunSummary(committed=(), pending_pairs=(), pending_pdfs=(scan_target,))
+        files = [scan_target]
+    else:
+        discovered_pairs, unpaired_other, unpaired_pdfs = discover_inbox_pairs(scan_target)
+        pending_pairs.extend(discovered_pairs)
+        pending_pdfs.extend(unpaired_pdfs)
+        files = unpaired_other
 
     committed: list[StatementCommitSummary] = []
-    pending_pdfs: list[Path] = []
-    account_map = {a.account_id: a for a in config.accounts.accounts}
 
     for file_path in files:
         suffix = file_path.suffix.lower()
-        if suffix == ".pdf":
-            pending_pdfs.append(file_path)
-            continue
         if suffix == ".csv":
             profile = match_csv_profile(file_path, config.csv_profiles, explicit_profile_id)
-            if profile.account_id not in account_map:
-                raise CasparError(
-                    f"CSV profile {profile.profile_id!r} references unknown account_id {profile.account_id!r}"
+            parsed_list = parse_csv_statements(file_path, profile, config)
+            for idx, parsed in enumerate(parsed_list):
+                # Only move source_path after the last account slice of a multi-account CSV
+                src_to_archive = file_path if idx == len(parsed_list) - 1 else None
+                summary = commit_parsed_statement(
+                    parsed,
+                    src_to_archive,
+                    data_dir,
+                    config,
+                    store,
+                    accept_mismatch=accept_mismatch,
+                    dry_run=dry_run,
                 )
-            parsed = parse_csv_statement(file_path, profile, account_map[profile.account_id])
+                committed.append(summary)
         elif suffix in (".ofx", ".qfx"):
-            parsed = parse_ofx_statement(file_path, config, explicit_account_id)
-        else:
-            continue
+            parsed_ofx = parse_ofx_statement(file_path, config, explicit_account_id)
+            summary = commit_parsed_statement(
+                parsed_ofx,
+                file_path,
+                data_dir,
+                config,
+                store,
+                accept_mismatch=accept_mismatch,
+                dry_run=dry_run,
+            )
+            committed.append(summary)
 
-        summary = commit_parsed_statement(
-            parsed,
-            file_path,
-            data_dir,
-            config,
-            store,
-            accept_mismatch=accept_mismatch,
-            dry_run=dry_run,
-        )
-        committed.append(summary)
-
-    return IngestRunSummary(committed=tuple(committed), pending_pdfs=tuple(pending_pdfs))
+    return IngestRunSummary(
+        committed=tuple(committed),
+        pending_pairs=tuple(pending_pairs),
+        pending_pdfs=tuple(pending_pdfs),
+    )

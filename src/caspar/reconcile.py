@@ -31,6 +31,8 @@ from caspar.models import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from caspar.models import StatementRecord
+
 BANK_RECON_TOLERANCE: Final[Decimal] = Decimal("0.01")
 BROKERAGE_RECON_TOLERANCE: Final[Decimal] = Decimal("0.05")
 BROKERAGE_CASH_TOLERANCE: Final[Decimal] = Decimal("0.01")
@@ -149,7 +151,37 @@ def resolve_holding_unit_price(holding: ParsedHolding) -> tuple[Decimal, PriceSo
     return Decimal("0"), PriceSource.DERIVED_FROM_STATEMENT
 
 
-def reconcile_statement(statement: ParsedStatement) -> ReconciliationResult:
+def _check_running_balance_chain(
+    opening: Decimal,
+    transactions: Sequence[ParsedTransaction],
+) -> list[str]:
+    """Verify per-row running balance chain when printed (supports chronological order)."""
+    rows_with_rb = [(idx, t) for idx, t in enumerate(transactions, start=1) if t.running_balance is not None]
+    if not rows_with_rb:
+        return []
+    # Only enforce forward chain if dates are non-decreasing (reverse-chronological CSVs are walked reversed)
+    ordered = rows_with_rb
+    if len(rows_with_rb) >= 2 and rows_with_rb[0][1].posted_date > rows_with_rb[-1][1].posted_date:
+        ordered = list(reversed(rows_with_rb))
+
+    prev_bal = opening
+    for row_idx, txn in ordered:
+        assert txn.running_balance is not None
+        expected = prev_bal + txn.amount
+        if abs(expected - txn.running_balance) > BANK_RECON_TOLERANCE:
+            return [
+                f"Running balance first diverges at row #{row_idx} ({txn.posted_date}, "
+                f"{txn.raw_description!r}): expected {expected}, statement printed {txn.running_balance}."
+            ]
+        prev_bal = txn.running_balance
+    return []
+
+
+def reconcile_statement(
+    statement: ParsedStatement,
+    *,
+    excluded_boundary_txns: Sequence[ParsedTransaction] = (),
+) -> ReconciliationResult:
     """Run deterministic statement reconciliation and automated mismatch diagnostics."""
     diagnostics: list[str] = []
 
@@ -199,15 +231,38 @@ def reconcile_statement(statement: ParsedStatement) -> ReconciliationResult:
     expected_closing = statement.opening_balance + txn_sum
     delta = statement.closing_balance - expected_closing
 
-    if abs(delta) <= BANK_RECON_TOLERANCE:
+    # Optional printed total_credits / total_debits cross-check (catches offsetting errors)
+    summary_total_errors: list[str] = []
+    if statement.total_credits is not None:
+        actual_credits = sum((t.amount for t in statement.transactions if t.amount > Decimal("0")), Decimal("0"))
+        if abs(actual_credits - abs(statement.total_credits)) > BANK_RECON_TOLERANCE:
+            summary_total_errors.append(
+                f"Total credits mismatch: sum(positive txns)={actual_credits} vs "
+                f"printed total_credits={abs(statement.total_credits)} {statement.currency}."
+            )
+    if statement.total_debits is not None:
+        actual_debits = sum((abs(t.amount) for t in statement.transactions if t.amount < Decimal("0")), Decimal("0"))
+        if abs(actual_debits - abs(statement.total_debits)) > BANK_RECON_TOLERANCE:
+            summary_total_errors.append(
+                f"Total debits mismatch: sum(|negative txns|)={actual_debits} vs "
+                f"printed total_debits={abs(statement.total_debits)} {statement.currency}."
+            )
+
+    rb_errors = _check_running_balance_chain(statement.opening_balance, statement.transactions)
+
+    if abs(delta) <= BANK_RECON_TOLERANCE and not summary_total_errors and not rb_errors:
         return ReconciliationResult(
             status=ReconciliationStatus.VERIFIED,
             delta=Decimal("0.00"),
             diagnostics=(),
         )
 
-    # Run all deterministic diagnostics on mismatch
-    diagnostics.extend(_diagnose_bank_mismatch(statement, delta, txn_sum))
+    if abs(delta) > BANK_RECON_TOLERANCE:
+        diagnostics.extend(_diagnose_bank_mismatch(statement, delta, txn_sum, excluded_boundary_txns))
+    diagnostics.extend(summary_total_errors)
+    for err in rb_errors:
+        if err not in diagnostics:
+            diagnostics.append(err)
     return ReconciliationResult(
         status=ReconciliationStatus.MISMATCH,
         delta=delta,
@@ -243,6 +298,7 @@ def _diagnose_bank_mismatch(
     statement: ParsedStatement,
     delta: Decimal,
     txn_sum: Decimal,
+    excluded_boundary_txns: Sequence[ParsedTransaction] = (),
 ) -> list[str]:
     findings: list[str] = [
         f"Balance mismatch: opening ({statement.opening_balance}) + sum(txns) ({txn_sum}) = "
@@ -261,7 +317,7 @@ def _diagnose_bank_mismatch(
             "(check `negate_amount` in CSV profile)."
         )
 
-    # Diagnostic 1b: Single-row sign inversion (|2 * txn.amount + delta| <= tol or |delta - 2*amt| <= tol)
+    # Diagnostic 1b: Single-row sign inversion
     half_delta = delta / Decimal("2")
     for idx, txn in enumerate(statement.transactions, start=1):
         if abs(txn.amount + half_delta) <= BANK_RECON_TOLERANCE:
@@ -278,7 +334,29 @@ def _diagnose_bank_mismatch(
                 f"matches |delta| ({abs(delta)}) — check for duplicate or spurious subtotal row."
             )
 
-    # Diagnostic 3: Date-boundary cutoff check (period_start - 1 or period_end + 1)
+    # Diagnostic 3: Date-boundary cutoff check (+-3 days around period_start / period_end)
+    near_excluded = [
+        t
+        for t in excluded_boundary_txns
+        if (timedelta(days=1) <= (statement.period_start - t.posted_date) <= timedelta(days=3))
+        or (timedelta(days=1) <= (t.posted_date - statement.period_end) <= timedelta(days=3))
+    ]
+    if near_excluded:
+        excl_sum = sum((t.amount for t in near_excluded), Decimal("0"))
+        if abs(excl_sum - delta) <= BANK_RECON_TOLERANCE:
+            findings.append(
+                f"Date-boundary cutoff candidate: {len(near_excluded)} excluded CSV row(s) within +/-3 days of "
+                f"[{statement.period_start}..{statement.period_end}] sum to {excl_sum}, matching delta {delta} "
+                "(check Transaction Date vs Posted Date column)."
+            )
+        else:
+            for txn in near_excluded:
+                if abs(txn.amount - delta) <= BANK_RECON_TOLERANCE:
+                    findings.append(
+                        f"Date-boundary cutoff candidate: excluded CSV row ({txn.posted_date}, "
+                        f"{txn.raw_description!r}, amount={txn.amount}) matches delta {delta}."
+                    )
+
     before_start = statement.period_start - timedelta(days=1)
     after_end = statement.period_end + timedelta(days=1)
     boundary_txns = [t for t in statement.transactions if t.posted_date in (before_start, after_end)]
@@ -291,20 +369,37 @@ def _diagnose_bank_mismatch(
             )
 
     # Diagnostic 4: Running-balance localization
-    prev_bal = opening
-    for idx, txn in enumerate(statement.transactions, start=1):
-        if txn.running_balance is not None:
-            expected_running = prev_bal + txn.amount
-            if abs(expected_running - txn.running_balance) > BANK_RECON_TOLERANCE:
-                findings.append(
-                    f"Running balance first diverges at row #{idx} ({txn.posted_date}, "
-                    f"{txn.raw_description!r}): expected {expected_running}, statement printed "
-                    f"{txn.running_balance}."
-                )
-                break
-            prev_bal = txn.running_balance
+    findings.extend(_check_running_balance_chain(opening, statement.transactions))
 
     return findings
+
+
+def check_continuity_warnings(
+    statement: ParsedStatement,
+    prior_statements: Sequence[StatementRecord],
+) -> list[str]:
+    """Emit non-blocking continuity warning if opening_balance differs from prior closing_balance."""
+    if statement.opening_balance is None:
+        return []
+    same_acct = [
+        s
+        for s in prior_statements
+        if s.account_id == statement.account_id
+        and s.period_end < statement.period_end
+        and s.closing_balance is not None
+    ]
+    if not same_acct:
+        return []
+    prev = max(same_acct, key=lambda s: s.period_end)
+    assert prev.closing_balance is not None
+    diff = statement.opening_balance - prev.closing_balance
+    if abs(diff) > BANK_RECON_TOLERANCE:
+        return [
+            f"Continuity warning ({statement.account_id}): opening_balance ({statement.opening_balance}) "
+            f"differs from prior statement {prev.statement_id} closing_balance ({prev.closing_balance}, "
+            f"ended {prev.period_end}) by {diff} {statement.currency}."
+        ]
+    return []
 
 
 def match_rule_for_transaction(

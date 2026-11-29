@@ -1,6 +1,6 @@
 # Caspar — Behavioral & Interface Specification
 
-> **Document Status:** Stage 2 — Draft Behavioral Specification (Rev 3, awaiting sign-off)  
+> **Document Status:** Stage 2 — Behavioral Specification (Rev 4 — Mode 1 Paired CSV+PDF & 2-Step Onboarding)  
 > **Role:** Authoritative source of truth for Caspar's externally observable behavior, interfaces, data contracts, mathematical rules, and verification gates.  
 > **Audience:** Human operator and AI coding agents implementing or maintaining Caspar.  
 > **Normative Rule:** This document specifies *what* Caspar must do, not *how* internal code is structured. Internal module layout, class hierarchies, function/method names, internal SQL table DDL, and third-party library choices are intentionally unspecified unless explicitly required as an external interface or verification gate.
@@ -14,8 +14,8 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** ar
 ### 1.1 Purpose
 Caspar is a local-first, single-household personal finance CLI that:
 1. Maintains a durable household data workspace combining small, human-edited **YAML** configuration/override files with a single ACID **SQLite 3** ledger database.
-2. Deterministically ingests periodic **CSV**, **OFX**, and **QFX** statements from banks, credit cards, and brokerages.
-3. Defers **PDF extraction**, **unmatched transaction categorization**, **AI-assisted reconciliation**, and **qualitative monthly review** to an optional, stateless **Offline Batch AI Job** protocol (`export-ai` ↔ `import-ai`) with built-in, non-switchable PII redaction and mandatory deterministic reconciliation.
+2. Deterministically parses periodic **CSV** (transaction activity and brokerage positions), **OFX**, and **QFX** exports from banks, credit cards, and brokerages, and cross-reconciles them against authoritative **paired PDF statement summaries** (**Mode 1: Paired CSV + PDF**).
+3. Defers **2-step new-account onboarding**, **PDF summary extraction** (via locally extracted, PII-redacted digital text layers), **unmatched transaction categorization**, **AI-assisted reconciliation**, and **qualitative monthly review** to an optional, stateless **Offline Batch AI Job** protocol (`onboard` and `export-ai` ↔ `import-ai`) with built-in, non-switchable PII redaction, verbatim source-text grounding, and mandatory deterministic reconciliation.
 4. Computes **static financial state** (USD net worth, liquidity breakdown, proportional member ownership, cross-brokerage holdings rollup, and manual physical assets & liabilities) and **cash flow behavior** (monthly inflows/outflows, transfer exclusion, one-off life-event isolation, rolling category baselines using median and **Median Absolute Deviation (MAD)**).
 5. Emits a concise terminal summary and a **single-file GitHub-Flavored Markdown report**.
 
@@ -92,9 +92,9 @@ Caspar defines two built-in virtual accounts—**`Assets`** and **`Liabilities`*
 - Invariant: `Uncategorized` and `Internal Transfer` MUST always exist and MUST NOT be deleted.
 
 ### 2.5 Statements (Ingestion Provenance)
-- Fields: `statement_id`, `account_id`, `source_file` (relative archived path), `source_format` (`csv` | `ofx` | `qfx` | `pdf_ai`), `file_sha256`, `period_start`, `period_end`, `currency`, `opening_balance` (optional if source format omits it), `closing_balance` (optional if source format omits it), `reconciliation_status` (`verified` | `mismatch` | `manual` | `unverified_no_balance`), `reconciliation_delta` (decimal in native currency, `0.00` when verified), `provenance` (e.g., deterministic profile ID, `ofx-parser`, or AI job IDs), `ingested_at`.
+- Fields: `statement_id`, `account_id`, `source_file` (relative archived path), `source_format` (`csv` | `csv_pdf_pair` | `ofx` | `qfx` | `pdf_ai`), `file_sha256`, optional `companion_files[]` (additional archived relative paths and SHA-256 digests for Mode 1 paired CSV+PDF or multi-CSV brokerage bundles), `period_start`, `period_end`, `currency`, `opening_balance` (optional if source format omits it), `closing_balance` (optional if source format omits it), optional `total_credits` and `total_debits` (if printed on the statement summary), `reconciliation_status` (`verified` | `mismatch` | `manual` | `unverified_no_balance`), `reconciliation_delta` (decimal in native currency, `0.00` when verified), `provenance` (e.g., deterministic profile ID(s), `ofx-parser`, or AI job IDs), `ingested_at`.
 - Invariants:
-  - `file_sha256` MUST be unique across committed statements; attempting to re-ingest a file with an already-recorded `file_sha256` MUST be rejected without mutating the ledger.
+  - `file_sha256` (and any companion PDF SHA-256 for paired statements) MUST be unique across committed statements; attempting to re-ingest a primary CSV/OFX/QFX or paired PDF whose SHA-256 is already recorded MUST be rejected without mutating the ledger.
   - `period_start <= period_end`.
 
 ### 2.6 Balance Snapshots
@@ -190,8 +190,9 @@ Caspar separates **user-level pointer configuration** from the **household data 
 ### 3.3 Storage, Format & Ownership Guarantees
 - **Human-Owned YAML (`config/`):**
   - All files under `config/` are UTF-8 YAML (no BOM), human-editable, and Git-diffable.
-  - `ingest`, `export-ai`, `import-ai`, and `report` MUST NEVER overwrite or strip user entries in `config/`.
-  - Explicit human-edit CLI helpers (`override set`, `rule add`, `asset set`, `liability set`, `life-event add`, `fx set`) MUST write YAML files atomically (temporary file in same directory + atomic rename).
+  - `ingest`, `export-ai`, `import-ai`, `onboard start`, and `report` MUST NEVER overwrite or strip user entries in `config/`.
+  - Explicit human-edit CLI helpers (`onboard finish`, `override set`, `rule add`, `asset set`, `liability set`, `life-event add`, `fx set`) MUST write YAML files atomically (temporary file in same directory + atomic rename).
+  - **Strict Orthogonality for Onboarding:** `onboard finish` MUST ONLY write configuration files (`config/accounts.yaml` and `config/csv_profiles/<profile_id>.yaml`); it MUST NOT write to `ledger/caspar.db` and MUST NOT move or archive files from `inbox/`.
 - **Engine-Managed SQLite Ledger (`ledger/caspar.db`):**
   - `ledger/caspar.db` MUST be a standard SQLite 3 database storing statements, balance snapshots, holding snapshots, transactions, imported AI monthly review digests, and committed AI job IDs.
   - Monetary and numeric columns MUST be stored losslessly without binary floating-point rounding (e.g., exact decimal text representation).
@@ -201,13 +202,32 @@ Caspar separates **user-level pointer configuration** from the **household data 
 - **Plain-Text Portability:** `caspar export-csv <out-dir>` MUST be able to dump all ledger tables from `ledger/caspar.db` into clean, deterministically sorted RFC 4180 UTF-8 CSV files at any time for ad-hoc inspection or plain-text backup.
 
 ### 3.4 Declarative CSV Ingestion Profiles (`config/csv_profiles/<profile_id>.yaml`)
-Each bank/card CSV profile MUST declaratively specify:
-- `profile_id` and target `account_id`
-- `filename_patterns` (list of glob/regex patterns used to auto-match files in `inbox/`)
-- `delimiter` (default `,`), `skip_rows` (default `0`), `has_header` (default `true`)
-- Column mappings: `date_column`, `date_format` (e.g., `%m/%d/%Y`), `description_column`, optional `category_hint_column`, optional `card_member_column`, optional `running_balance_column`, optional `currency_column`
-- Amount convention: either a single `amount_column` (with `negate_amount: true|false`) OR paired `debit_column` and `credit_column`
-- Optional `ignore_row_patterns` (e.g., pending rows or summary footers)
+Caspar uses **one general declarative CSV engine** configured by per-account YAML profiles (no per-institution hardcoded parsing branches). Each profile MUST declaratively specify:
+- **Identity & Account Routing:**
+  - `profile_id` (unique slug)
+  - `kind`: `transactions` (default) | `holdings`
+  - Either a fixed `account_id` (single-account CSV) OR `account_column` (multi-account CSV, matching each row's account string against `config/accounts.yaml` `account_identifiers` and failing with exit `1` on unknown or ambiguous accounts)
+  - `filename_patterns` (list of glob/regex patterns used to auto-match files in `inbox/`)
+- **Table Framing (Real-World Bank & Brokerage Noise):**
+  - `delimiter` (default `,`), `skip_rows` (default `0`), `has_header` (default `true`)
+  - Optional `header_row_pattern` (regex to scan past variable leading blank lines or account-banner rows until the real header appears)
+  - Optional `stop_at_blank_row` (boolean, default `false`) and/or `stop_row_pattern` (regex to terminate cleanly before multi-line legal disclaimers, summary-total footers, or a subsequent stacked table)
+  - Optional `table_section` (1-indexed table selector for dual-table CSVs that stack two tables—such as holdings and transactions—separated by blank lines in one file)
+  - Optional `ignore_row_patterns` (list of regexes to skip pending rows, informational lines, or subtotals)
+- **Columns for `kind: transactions`:**
+  - `date_column`, `date_format` (e.g., `%m/%d/%Y`, preferring posted/settlement dates over trade/transaction dates when both exist), optional `date_extract_regex` (e.g., to extract the leading date from settlement-adjusted double dates such as `"07/15/2026 as of 07/14/2026"`)
+  - `description_column`
+  - **Amount & Sign Convention** (normalizing all inputs to Caspar's convention: outflows negative, inflows positive):
+    - Either a single `amount_column` with `negate_amount: true|false`, OR
+    - Paired unsigned `debit_column` and `credit_column` (normalized as `abs(credit) - abs(debit)`)
+  - Optional `category_hint_column`, `card_member_column`, `running_balance_column`, `currency_column`, `opening_balance_column`, `closing_balance_column`
+  - Optional `transfer_row_patterns` (list of regexes identifying internal portfolio activity such as security buys, sells, reinvestments, and core money-market sweeps): matching rows MUST still be stored in `ledger/caspar.db` for full auditability and deterministically auto-classified as `Internal Transfer` (`is_internal_transfer = true`) unless overridden in `config/overrides.yaml`.
+- **Columns for `kind: holdings` (Brokerage Positions CSVs):**
+  - `symbol_column`, `name_column`, `quantity_column`, optional `unit_price_column`, `market_value_column`
+  - Optional `asset_class_column`, `currency_column`
+  - Optional `cash_row_patterns` (list of regexes identifying cash-sweep or pending-cash rows whose `quantity`/`unit_price` cells may contain placeholder tokens and whose `asset_class` defaults to `cash`)
+- **Built-In Cell Value Normalization:**
+  - Numeric/monetary cells MUST strip currency symbols and thousands separators, interpret parentheses `(123.45)` and trailing minus `123.45-` as negative, allow leading `+`, and treat explicit placeholder tokens (`--`, `n/a`, `N/A`) as empty/missing where optional (such as cash-sweep unit price/quantity).
 
 ---
 
@@ -232,30 +252,71 @@ All commands accept global options: `--data-dir <path>` (overrides `CASPAR_DATA_
 - Reports every violation with source file/table, identifier, and human-readable reason.
 - Exits `0` if and only if zero violations exist; otherwise exits `1`.
 
-#### `caspar ingest [<path>] [--profile <profile_id>] [--account <account_id>] [--accept-mismatch] [--dry-run]`
-- Scans `inbox/` (or `<path>` if provided) for statement files.
+#### `caspar onboard start` & `caspar onboard finish` (2-Step Orthogonal Account Onboarding)
+Caspar provides a dedicated 2-step offline-AI workflow to onboard a new account and/or CSV profile(s) from a sample CSV + PDF pair (filenames need NOT match) and **mathematically prove** the generated CSV profile reconciles before saving any configuration:
+
+- **`caspar onboard start`:**
+  - Account specification (choose one):
+    - Existing account: `--account <account_id>` (must exist in `config/accounts.yaml`), OR
+    - New account via flags: `--account-id <slug> --name <name> --institution <name> --type <checking|savings|credit_card|brokerage|retirement|loan> --currency <CCY> --ownership <member=weight,...> --default-member <shared|member_id> [--identifier <id>...]` (multiple `--identifier` flags allowed; fails with exit `1` if `account_id` already exists, collides with `assets`/`liabilities`, or ownership weights do not sum to `1.0`).
+  - Sample file pair (filenames need NOT match):
+    - Banking / Credit Card (or single dual-table brokerage CSV): `--csv <path> --pdf <path>`
+    - Brokerage (separate Positions and Activity CSVs): `--positions-csv <path> [--activity-csv <path>] --pdf <path>`
+  - Options: `[--format md|zip]` (default `md`), `[--summary-pages <N>]` (default `2`), `[--output <path>]`.
+  - Behavior:
+    1. Verifies the PDF is not password-locked (if encrypted, fails with exit `1` and advises decrypting locally) and probes for an embedded digital text layer (if image-only/scanned, fails with exit `1` and advises running local OCR with `--skip-text --deskew --rotate-pages --oversample 300`).
+    2. Computes and records SHA-256 digests of every supplied CSV and PDF in a fresh, single-use local redaction map at `ai_jobs/.redaction_maps/<job_id>.json`.
+    3. Extracts a compact raw sample of each CSV (first ~25 lines + last ~15 lines to expose banners, headers, diverse rows, footers, disclaimers, and dual-table boundaries) and layout-preserved text from the PDF's summary pages locally.
+    4. Runs **mandatory Pass 1 + Pass 2 PII redaction** across all CSV samples and PDF summary text—explicitly including any newly supplied `--account-id`, `--name`, `--institution`, and `--identifier` values in Pass 1 so zero sensitive identifiers or raw PDFs leave the machine.
+    5. Writes an offline AI job bundle (`job_type: "onboard_account"`) into `ai_jobs/outbox/` (or `--output`) with **zero** mutations to `config/`, `ledger/caspar.db`, or `inbox/`.
+
+- **`caspar onboard finish <result-path> (--csv <path> | --positions-csv <path> [--activity-csv <path>]) --pdf <path> [--dry-run] [--force]`:**
+  - **Strict Orthogonality:** ONLY verifies and writes account/profile YAML configuration (`config/accounts.yaml` if creating a new account + `config/csv_profiles/<profile_id>.yaml`). MUST NOT write to `ledger/caspar.db` and MUST NOT move or archive files from `inbox/`.
+  - Verification Gates (all MUST pass before writing any file):
+    1. Resolves `job_id` in `ai_jobs/.redaction_maps/<job_id>.json` (rejects unknown or already-applied `job_id`s; allows retries while unapplied).
+    2. Verifies the SHA-256 of every supplied CSV and PDF matches the exact files sampled in `onboard start`.
+    3. Validates the AI-proposed `csv_profiles[]` against Section 3.4, verifies every supplied CSV uniquely matches its proposed profile's `filename_patterns` without ambiguous collision against existing profiles, and refuses to overwrite an existing `profile_id` unless `--force` is passed.
+    4. Parses the **entire** local CSV file(s) using the proposed profile(s).
+    5. Runs **Verbatim PDF Text-Layer Grounding** (Section 6.2) on every balance, total, and date in the AI-extracted `pdf_summary`.
+    6. Runs **Cross-Source Arithmetic Reconciliation** (Section 6.2) between the parsed CSV(s) and `pdf_summary`:
+       - Banking / Credit Card: `PDF.opening_balance + sum(CSV.transactions in [period_start, period_end]) == PDF.closing_balance` (within `\$0.01`) plus optional `total_credits`/`total_debits`.
+       - Brokerage: `sum(Positions_CSV.market_value) == PDF.closing_balance` (within tolerance) and `quantity * unit_price ≈ market_value` per holding, plus clean parsing of optional Activity CSV (reporting rows auto-tagged as `Internal Transfer`).
+  - On any failure: writes **zero files**, prints exact deterministic diagnostics (sign inversion, date-boundary leakage, column mismatch, or ungrounded PDF value), keeps `<job_id>` active for retry, and exits `1`.
+  - On pass: unless `--dry-run`, atomically appends the new account to `config/accounts.yaml` (if new), atomically writes each `config/csv_profiles/<profile_id>.yaml`, marks `<job_id>` applied, and prints the saved configuration summary.
+
+#### `caspar ingest [<path>] [--profile <profile_id>] [--account <account_id>] [--pdf <path>] [--positions-csv <path>] [--activity-csv <path>] [--period YYYY-MM-DD..YYYY-MM-DD] [--opening <dec>] [--closing <dec>] [--as-of YYYY-MM-DD] [--accept-mismatch] [--dry-run]`
+- Scans `inbox/` (or `<path>` if provided) for statement files, or ingests an explicitly supplied CSV + PDF bundle (supporting **non-matching filenames** via `--csv`/`--positions-csv`/`--activity-csv` + `--pdf`).
+- **Mode 1 Pairing Detection in `inbox/`:**
+  - Automatically detects matching CSV + PDF pairs sharing a filename stem (e.g., `<stem>.csv` + `<stem>.pdf`, or `<stem>_positions.csv` [+ `<stem>_activity.csv`] + `<stem>.pdf`).
+  - When a CSV in `inbox/` has a paired PDF and manual summary anchors (`--opening`/`--closing`/`--period` or `--as-of`/`--closing`) are **not** supplied, `ingest` reports the pair and instructs the user to run `caspar export-ai extract` (or pass explicit summary flags for the zero-AI fast path) rather than committing an unverified CSV.
+  - When explicit summary flags ARE supplied alongside `--pdf`, `ingest` runs the full Mode 1 cross-reconciliation gate (Section 6.2), commits atomically as `source_format = csv_pdf_pair` (`verified`), and archives all paired files together under `archive/YYYY-MM/`.
 - **CSV Profile Matching:**
   - If `--profile <profile_id>` is supplied, uses that profile (failing with exit `1` if unknown).
   - Otherwise matches filename against `filename_patterns` across all `config/csv_profiles/*.yaml`.
   - MUST fail with exit `1` and an actionable error if **zero** profiles match OR if **multiple** profiles match (listing all conflicting `profile_id`s and advising the user to pass `--profile <profile_id>` or narrow the filename patterns).
 - **OFX / QFX:** Parses checking, savings, credit-card, and brokerage OFX/QFX statements; maps to an account via `--account` or configured `account_identifiers` match (failing with exit `1` if zero or multiple accounts match).
-- **PDF:** Reports each PDF found in `inbox/` and instructs the user to run `caspar export-ai extract` (does not attempt fragile heuristic PDF parsing).
-- **Processing Pipeline per Deterministic File:**
-  1. Compute SHA-256; reject if already present in `ledger/caspar.db`.
-  2. Parse statement metadata, balances, holdings (if brokerage OFX/CSV), and transactions.
+- **Unpaired PDF:** Reports each unpaired PDF found in `inbox/` and advises pairing it with its CSV (Mode 1) or checking future PDF-only support.
+- **Processing Pipeline per Deterministic / Paired Statement:**
+  1. Compute SHA-256 of primary file (and paired PDF when present); reject if already present in `ledger/caspar.db`.
+  2. Parse statement metadata, balances, holdings (if brokerage Positions CSV or OFX/QFX), and transactions (allowing `0` transactions cleanly when `opening_balance == closing_balance`).
   3. Run automated deterministic reconciliation and diagnostics (Section 6.2). If a mismatch exceeds tolerance:
      - Default: roll back without mutating `ledger/caspar.db`, print the exact delta and deterministic diagnostic findings, and advise running `caspar export-ai reconcile` (or `--accept-mismatch`), then exit `1`.
      - With `--accept-mismatch`: commit with `reconciliation_status=manual` and record `reconciliation_delta` (surfaced automatically in the report's Needs Attention section).
   4. Deduplicate transactions against existing account transactions using deterministic fingerprints.
-  5. Match internal transfers across accounts (Section 6.3).
+  5. Auto-classify transactions matching profile `transfer_row_patterns` as `Internal Transfer` (`is_internal_transfer = true`), then match cross-account internal transfers (Section 6.3).
   6. Apply active deterministic `config/rules.yaml` rules (Section 6.7), leaving `config/overrides.yaml` untouched.
-  7. Commit all records inside one ACID SQLite transaction and move the processed source file into `archive/YYYY-MM/` (skipped under `--dry-run`).
+  7. Commit all records inside one ACID SQLite transaction and move all processed source file(s) (CSV(s) + paired PDF) into `archive/YYYY-MM/` (skipped under `--dry-run`).
 
 #### `caspar export-ai <extract|categorize|reconcile|review> [--month YYYY-MM] [--format zip|md] [--output <path>]`
 - Generates an offline AI Job bundle in `ai_jobs/outbox/` (or `--output`) with **mandatory, non-switchable PII redaction** and a **fresh single-use redaction map** (Section 5).
-- `extract`: Packages pending PDFs from `inbox/` (or explicit `--file <pdf>...`) along with `PROMPT.md`, `schema.json`, and redacted account context (always `.zip`).
-- `categorize`: Packages ONLY transactions that currently have no human override and no active deterministic rule match (scoped to `--month` if given, otherwise all uncategorized transactions), along with active redacted `rules.yaml`, `categories.yaml`, redacted member tokens, and **curated redacted post-override few-shot examples** from previously categorized transactions (Section 5.3). Exits `0` cleanly without writing an empty bundle if zero transactions need categorization.
-- `reconcile`: Exports a reconciliation assistance bundle for a mismatched statement (`--statement <statement_id>` for a previously `--accept-mismatch` committed statement, or `--file <path>` / `--failed-import <result.json>` for an uncommitted statement that failed reconciliation). Includes balances, exact delta, deterministic diagnostic findings (Section 6.2), redacted parsed rows/holdings, and raw PDF attachment when applicable.
+- `extract` (**Mode 1 Paired CSV + PDF Summary Extraction**):
+  - Auto-discovers matching CSV + PDF pairs in `inbox/` by shared filename stem (banking/card `<stem>.csv` + `<stem>.pdf`, or brokerage `<stem>_positions.csv` [+ `<stem>_activity.csv`] + `<stem>.pdf`), AND accepts explicit CLI pairing for **non-matching filenames**:
+    - `--csv <path> --pdf <path>` (repeatable or paired via `--pair`), and
+    - `--positions-csv <path> [--activity-csv <path>] --pdf <path>` for brokerages, plus optional `[--summary-pages <N>]` (default `2`).
+  - For every paired PDF: checks encryption (fails cleanly if password-locked), probes for a digital text layer (fails cleanly with local OCR guidance if image-only), extracts layout-preserved text from the summary pages locally, runs **Pass 1 + Pass 2 PII redaction** directly on the extracted text, and records a local verbatim-grounding index + file SHA-256 digests in `ai_jobs/.redaction_maps/<job_id>.json`.
+  - Exports **zero raw binary PDFs** for digital Mode 1 pairs—supporting both `--format md` (copy-pasteable single Markdown file) and `--format zip`.
+- `categorize`: Packages ONLY transactions that currently have no human override, are not internal transfers, and have no active deterministic rule match (scoped to `--month` if given, otherwise all uncategorized transactions), along with active redacted `rules.yaml`, `categories.yaml`, redacted member tokens, and **curated redacted post-override few-shot examples** from previously categorized transactions (Section 5.3). Exits `0` cleanly without writing an empty bundle if zero transactions need categorization.
+- `reconcile`: Exports a reconciliation assistance bundle for a mismatched statement (`--statement <statement_id>` for a previously `--accept-mismatch` committed statement, or `--file <path>` / `--failed-import <result.json>` for an uncommitted statement that failed reconciliation). Includes balances, exact delta, deterministic diagnostic findings (Section 6.2), redacted parsed rows/holdings, and redacted PDF text-layer excerpts when applicable.
 - `review`: Packages a pre-computed deterministic monthly summary (Section 6) for `--month` (default: latest month with data), rolling category baselines, life events, and redacted top flagged transactions.
 - Saves the reversible local redaction map strictly in `ai_jobs/.redaction_maps/<job_id>.json` (NEVER inside the exported bundle).
 
@@ -263,8 +324,8 @@ All commands accept global options: `--data-dir <path>` (overrides `CASPAR_DATA_
 - Accepts a `.json` file, a `.zip` containing `result.json`, or a `.md`/`.txt` file containing a fenced `json` code block.
 - Identifies `job_id` from the result payload and loads its corresponding local redaction map from `ai_jobs/.redaction_maps/<job_id>.json` (failing with exit `1` if no map exists for `job_id` or if `job_id` was already committed).
 - Validates strictly against the job's schema (rejecting unknown fields, malformed decimals/dates, unknown category IDs, or unrecognized redaction tokens).
-- De-tokenizes opaque PII aliases back to internal household IDs and applies job-type-specific gates inside a single ACID transaction (Section 5.3).
-- On any validation or reconciliation error: rolls back cleanly (**zero disk mutations**), prints exact diagnostics (including deterministic reconciliation diagnostics and a follow-up prompt/reconcile hint on mismatch), and exits `1`.
+- De-tokenizes opaque PII aliases back to internal household IDs and applies job-type-specific gates (including **Verbatim PDF Text-Layer Grounding** and **Mode 1 CSV + PDF Cross-Reconciliation** for `extract_statement` jobs) inside a single ACID transaction (Section 5.3).
+- On any validation, grounding, or reconciliation error: rolls back cleanly (**zero disk mutations**), prints exact diagnostics (including deterministic reconciliation diagnostics and a follow-up prompt/reconcile hint on mismatch), and exits `1`.
 
 #### `caspar report [--month YYYY-MM] [--member everyone|shared|<member_id>] [--include-one-offs] [--output <path>]`
 - Defaults to the latest month present in the ledger or virtual accounts, member scope `everyone`, and one-offs excluded from operating cash flow.
@@ -273,8 +334,9 @@ All commands accept global options: `--data-dir <path>` (overrides `CASPAR_DATA_
 #### `caspar export-csv <out-dir>`
 - Exports all ledger tables from `ledger/caspar.db` into deterministically sorted, RFC 4180 UTF-8 CSV files inside `<out-dir>` (`statements.csv`, `balances.csv`, `holdings.csv`, `transactions.csv`) for human inspection or plain-text backup.
 
-#### Lightweight Data-Management Subcommands
-Caspar SHOULD provide thin, validated CLI helpers equivalent to editing the corresponding YAML files in `config/` directly:
+#### Lightweight Data-Management & Inspection Subcommands
+Caspar SHOULD provide thin, validated CLI helpers equivalent to inspecting CSVs or editing the corresponding YAML files in `config/` directly:
+- `caspar inspect-csv <path>` (read-only inspector printing detected framing boundaries, header row, column names, and a brief head/tail preview for manual profile troubleshooting)
 - `caspar override set <txn_id> [--category <category_id>] [--member shared|<member_id>...] [--one-off true|false] [--life-event <event_id>] [--notes <text>]`
 - `caspar rule add --type <type> --pattern <pattern> [--category <category_id>] [--member ...] [--notes <text>]`
 - `caspar rule toggle <rule_id> --active true|false` / `caspar rule list`
@@ -288,15 +350,15 @@ Caspar SHOULD provide thin, validated CLI helpers equivalent to editing the corr
 ## 5. Offline Batch AI Job Protocol & Built-In PII Redaction
 
 ### 5.1 Mandatory, Non-Switchable PII Redaction Contract
-PII redaction MUST be built in and ALWAYS active on every `export-ai` invocation. Caspar MUST NOT expose any CLI flag, environment variable, or config option to disable redaction.
+PII redaction MUST be built in and ALWAYS active on every `export-ai` and `onboard start` invocation. Caspar MUST NOT expose any CLI flag, environment variable, or config option to disable redaction.
 
 #### Two-Pass Consistent Tokenization
 Redaction MUST run in two ordered passes so known entities always map to their structured entity tokens and unrecognized PII in free text maps to distinct numbered tokens:
 
 1. **Pass 1 — Known Configured Entities (Structured Fields + Free-Text Occurrences):**
-   Every configured entity referenced in `PROMPT.md` or `payload.json`—whether in a structured field or occurring inside a free-text description/title/note—MUST be replaced with its deterministic typed opaque token:
+   Every configured entity referenced in `PROMPT.md` or `payload.json`—whether in a structured field or occurring inside a free-text description/title/note, CSV sample, or locally extracted PDF text—MUST be replaced with its deterministic typed opaque token:
    - Household members (real `name` and `member_id`) → `MEMBER_01`, `MEMBER_02`, ... (retaining only non-PII `role`: `adult` | `dependent`).
-   - Institution accounts (real `name`, `institution`, `account_id`, and every entry in `account_identifiers` such as known account numbers or card last-4 digits) → `ACCT_<TYPE>_01`, `ACCT_<TYPE>_02`, ... (e.g., `ACCT_CHECKING_01`, `ACCT_CREDIT_CARD_02`, `ACCT_BROKERAGE_01`, retaining `type`, `currency`, and ownership weights keyed by `MEMBER_XX`).
+   - Institution accounts (real `name`, `institution`, `account_id`, and every entry in `account_identifiers` such as known account numbers or card last-4 digits—including any new account metadata supplied via CLI flags to `onboard start`) → `ACCT_<TYPE>_01`, `ACCT_<TYPE>_02`, ... (e.g., `ACCT_CHECKING_01`, `ACCT_CREDIT_CARD_02`, `ACCT_BROKERAGE_01`, retaining `type`, `currency`, and ownership weights keyed by `MEMBER_XX`).
    - Virtual `Assets` entries (real `name` and `entry_id`) → `ASSET_01`, `ASSET_02`, ... (retaining `category`, `currency`, and ownership weights).
    - Virtual `Liabilities` entries (real `name` and `entry_id`) → `LIABILITY_01`, `LIABILITY_02`, ... (retaining `category`, `currency`, and ownership weights).
    - Transactions → `TXN_000001`, `TXN_000002`, ... (mapped 1:1 to internal `txn_id`).
@@ -304,37 +366,41 @@ Redaction MUST run in two ordered passes so known entities always map to their s
    - Life Events → `EVENT_001`, `EVENT_002`, ... (retaining `event_type` and `event_date`).
    - Statements (in `reconcile` jobs) → `STMT_01`, `STMT_02`, ...
 2. **Pass 2 — Unrecognized PII Patterns in Free Text (Typed Numbered Tokens):**
-   After Pass 1 has replaced all known configured entities, any *remaining* unrecognized PII patterns appearing in free-text fields (raw transaction descriptions, notes, event titles) MUST be replaced with consistent per-job numbered tokens (so repeated occurrences of the same value within a job receive the same token without exposing the underlying string):
+   After Pass 1 has replaced all known configured entities, any *remaining* unrecognized PII patterns appearing in free-text fields (raw transaction descriptions, notes, event titles, CSV samples, or extracted PDF text) MUST be replaced with consistent per-job numbered tokens (so repeated occurrences of the same value within a job receive the same token without exposing the underlying string):
    - Unrecognized email addresses → `EMAIL_01`, `EMAIL_02`, ...
    - Unrecognized phone numbers → `PHONE_01`, `PHONE_02`, ...
    - Unrecognized account-like, routing-like, card-like, or ID numerals (6+ consecutive digits, or masked patterns like `XXXX-1234` / `****1234` not matched to a configured account in Pass 1) → `NUM_01`, `NUM_02`, ...
-   - Merchant names (e.g., `TRADER JOE'S`, `WHOLE FOODS`) and monetary amounts MUST be preserved so categorization and reconciliation remain accurate.
+   - Merchant names (e.g., `TRADER JOE'S`, `WHOLE FOODS`), security ticker symbols, and monetary amounts MUST be preserved so onboarding, summary extraction, categorization, and reconciliation remain accurate.
 
 #### Single-Use Redaction Map Policy
-- **Never Reused Across Jobs:** Every `export-ai` invocation MUST allocate a brand-new, globally unique `job_id` and generate a **fresh, single-use redaction map** stored locally at `ai_jobs/.redaction_maps/<job_id>.json`. A redaction map MUST NEVER be reused when exporting any subsequent AI job.
-- **Retry Safety for the Same Job:** While a job has not yet been successfully committed (e.g., an earlier `import-ai` attempt for `<job_id>` failed validation or reconciliation and the user requests a corrected JSON from the AI chat), subsequent `import-ai` retries referencing that *same* `<job_id>` MAY read `<job_id>.json` until the job commits. Once committed, re-importing the same `job_id` MUST be rejected as already applied.
-- **Strict Isolation:** The redaction map MUST NEVER be placed inside any exported `.zip` or `.md` bundle.
-- **Unambiguous Round-Trip Resolution:** Every AI response field referencing an account, virtual asset/liability entry, member, transaction, rule, statement, or event MUST use the exported opaque token for that `job_id`. On `import-ai`, any unrecognized token MUST fail validation with exit `1`.
-- **PDF Extraction Transparency:** For `extract` and PDF-backed `reconcile` jobs, Caspar redacts all exported prompts, schemas, and metadata, and MUST remind the user in CLI output and `PROMPT.md` that raw binary PDF attachments still visually contain whatever text the issuing bank printed on the PDF pages.
+- **Never Reused Across Jobs:** Every `export-ai` and `onboard start` invocation MUST allocate a brand-new, globally unique `job_id` and generate a **fresh, single-use redaction map** stored locally at `ai_jobs/.redaction_maps/<job_id>.json`. A redaction map MUST NEVER be reused when exporting any subsequent AI job.
+- **Retry Safety for the Same Job:** While a job has not yet been successfully committed/applied (e.g., an earlier `import-ai` or `onboard finish` attempt for `<job_id>` failed validation, grounding, or reconciliation and the user requests a corrected JSON from the AI chat), subsequent retries referencing that *same* `<job_id>` MAY read `<job_id>.json` until the job succeeds. Once committed/applied, re-applying the same `job_id` MUST be rejected as already applied.
+- **Strict Isolation:** The redaction map (including local file SHA-256 digests and verbatim PDF grounding indexes) MUST NEVER be placed inside any exported `.zip` or `.md` bundle.
+- **Unambiguous Round-Trip Resolution:** Every AI response field referencing an account, virtual asset/liability entry, member, transaction, rule, statement, or event MUST use the exported opaque token for that `job_id`. On `import-ai` / `onboard finish`, any unrecognized token MUST fail validation with exit `1`.
+- **Digital PDF Local Text-Layer Redaction:** For Mode 1 `extract`, `onboard start`, and PDF-backed `reconcile` jobs, Caspar extracts layout-preserved text from digital PDFs locally and applies Pass 1 + Pass 2 PII redaction to the extracted text before export—so **no raw binary PDF leaves the machine**. Encrypted PDFs MUST be rejected with local decryption guidance, and image-only/scanned PDFs MUST be rejected with local OCR guidance (`--skip-text --deskew --rotate-pages --oversample 300`).
 
 ### 5.2 Exported Job Bundle Contract
 Every exported job includes:
 - `PROMPT.md`: Clear task instructions, token usage rules, and instruction to output ONLY valid JSON conforming to `schema.json`.
 - `schema.json`: Standard JSON Schema (Draft 2020-12) defining the exact expected `result.json` structure with `additionalProperties: false` on all objects.
-- `payload.json`: Redacted input payload containing `job_id`, `job_type`, `schema_version`, and job-specific inputs.
-- Raw PDF files (inside `attachments/` for `extract` jobs, and for `reconcile` jobs when the source statement is a PDF).
-- When `--format md` is requested (`categorize`, `reconcile` without PDF, and `review`), `PROMPT.md`, `schema.json`, and `payload.json` MUST be combined cleanly into a single copy-pasteable Markdown file with fenced sections.
+- `payload.json`: Redacted input payload containing `job_id`, `job_type`, `schema_version`, and job-specific inputs (including locally extracted, PII-redacted PDF text where applicable).
+- When `--format md` is requested (supported across all Mode 1 jobs: `onboard`, `extract`, `categorize`, `reconcile`, and `review`), `PROMPT.md`, `schema.json`, and `payload.json` MUST be combined cleanly into a single copy-pasteable Markdown file with fenced sections.
 
 ### 5.3 Per-Job Export & Import Behavior
 
-1. **`extract` (`extract_statement`) Job:**
-   - **Export:** Pending PDFs + redacted account catalog (`ACCT_*` tokens, `type`, `currency`) + `PROMPT.md` + `schema.json`.
-   - **Import:** Result contains `job_id`, `job_type: "extract_statement"`, and `statements[]` (`source_file`, `account_token`, `period_start`, `period_end`, `currency`, optional `opening_balance` / `closing_balance`, `holdings[]`, `transactions[]`).
-   - Checks file SHA-256 against committed statements (duplicate guard) and runs **mandatory deterministic reconciliation + diagnostics** (Section 6.2):
-     - If reconciled within tolerance: commits statement (`verified`), balance snapshot, holdings, and deduplicated transactions in one ACID transaction, runs transfer matching and deterministic rules, and archives the PDF to `archive/YYYY-MM/`.
-     - If mismatched: rolls back by default (exit `1`), prints exact delta + deterministic diagnostic findings + instructions to either request a corrected JSON or run `caspar export-ai reconcile --failed-import <result-path>`. With `--accept-mismatch`, commits with `reconciliation_status=manual` and records `reconciliation_delta`.
+1. **`onboard` (`onboard_account`) Job (`caspar onboard start` ↔ `caspar onboard finish`):**
+   - **Export (`onboard start`):** Redacted compact CSV sample(s) (head ~25 + tail ~15 raw lines per CSV, tagged with opaque file alias and role: `transactions` | `positions` | `activity`), redacted layout-preserved PDF summary pages, and the redacted target account token (`ACCT_*`, `type`, `currency`). Records exact file SHA-256 digests, local verbatim PDF grounding index, and any pending new-account metadata in `ai_jobs/.redaction_maps/<job_id>.json`.
+   - **Import (`onboard finish`):** Result contains `job_id`, `job_type: "onboard_account"`, `account_token`, `csv_profiles[]` (proposed declarative CSV profile definitions conforming to Section 3.4, referencing opaque CSV file aliases), and `pdf_summary` (`period_start`, `period_end`, `currency`, optional `opening_balance`, `closing_balance`, optional `total_credits` / `total_debits`).
+   - Verifies exact file-pair SHA-256 match, profile schema & collision freedom, full local CSV parse, **Verbatim PDF Text-Layer Grounding**, and **Cross-Source Arithmetic Reconciliation** (Section 6.2). Writes ONLY configuration YAML (`config/accounts.yaml` if new + `config/csv_profiles/<profile_id>.yaml`) atomically on pass; MUST NOT mutate `ledger/caspar.db` or move files from `inbox/`.
 
-2. **`categorize` (`categorize_batch`) Job:**
+2. **`extract` (`extract_statement`) Job (Mode 1 Paired CSV + PDF Summary Extraction):**
+   - **Export (`export-ai extract`):** One or more paired statement entries, each containing its opaque pair alias, matched `account_token`, `type`, `currency`, paired CSV metadata (whether banking/card transactions or brokerage positions + optional activity), and **PII-redacted layout-preserved text from the paired PDF's summary pages** (default pages 1–2). Records exact CSV/PDF SHA-256 digests, paired paths, and a local verbatim-grounding index in `ai_jobs/.redaction_maps/<job_id>.json`.
+   - **Import (`import-ai`):** Result contains `job_id`, `job_type: "extract_statement"`, and `statements[]` (`pair_id`, `account_token`, `period_start`, `period_end`, `currency`, optional `opening_balance`, `closing_balance`, optional `total_credits`, optional `total_debits`).
+   - Checks CSV and PDF SHA-256 digests against committed statements (duplicate guard), verifies **Verbatim PDF Text-Layer Grounding** on every returned number/date, parses the paired CSV(s) deterministically, slices banking/card transactions to `[period_start, period_end]`, and runs **mandatory Cross-Source Arithmetic Reconciliation + diagnostics** (Section 6.2):
+     - If reconciled within tolerance: commits statement (`source_format = csv_pdf_pair`, `reconciliation_status = verified`), balance snapshot, holdings (if brokerage Positions CSV), and deduplicated transactions (with `transfer_row_patterns` auto-tagged as `Internal Transfer`) in one ACID transaction, runs cross-account transfer matching and deterministic rules, and archives **all** paired CSV(s) and original PDF together under `archive/YYYY-MM/`.
+     - If mismatched or ungrounded: rolls back cleanly (**zero disk mutations**, exit `1`), prints exact delta + deterministic diagnostic findings + instructions to either request a corrected JSON or run `caspar export-ai reconcile --failed-import <result-path>`. With `--accept-mismatch` (only for arithmetic mismatches, NEVER bypassing schema or verbatim-grounding failures), commits with `reconciliation_status=manual` and records `reconciliation_delta`.
+
+3. **`categorize` (`categorize_batch`) Job:**
    - **Export:** Unmatched transactions (`TXN_*` tokens) + active redacted `rules.yaml` + `categories.yaml` + redacted member tokens + **`few_shot_examples[]`**:
      - `few_shot_examples[]` MUST be drawn from previously categorized transactions using their **effective classification after applying human overrides** (`config/overrides.yaml` > active rules > confirmed AI classifications).
      - Priority order for selecting examples: (1) human-overridden transactions (`config/overrides.yaml`), (2) rule-classified transactions, (3) high-confidence (`>= 0.85`) AI transactions.
@@ -346,19 +412,19 @@ Every exported job includes:
    - Classifications with `confidence < 0.75` remain flagged by their `ai_confidence` value and are surfaced automatically in the Markdown report's computed **Needs Attention** section until overridden or matched by an active rule.
    - Entries in `proposed_rules[]` MUST NEVER be auto-activated in `config/rules.yaml`; instead, `import-ai` MUST print them as human-readable suggestions (ready to add via `caspar rule add` or by editing `config/rules.yaml`).
 
-3. **`reconcile` (`reconcile_statement`) Job:**
-   - **Export:** Targets a statement with a reconciliation mismatch (either an uncommitted failed import/ingest or a committed `manual`/`mismatch` statement). Payload contains `statement_token`, `account_token`, `period_start`, `period_end`, `currency`, `opening_balance`, `closing_balance`, exact `reconciliation_delta`, all **deterministic diagnostic findings** (Section 6.2), all redacted parsed transactions and/or holdings for that statement (each with a stable line/item token), and the original PDF in `attachments/` if the statement is a PDF.
+4. **`reconcile` (`reconcile_statement`) Job:**
+   - **Export:** Targets a statement with a reconciliation mismatch (either an uncommitted failed import/ingest or a committed `manual`/`mismatch` statement). Payload contains `statement_token`, `account_token`, `period_start`, `period_end`, `currency`, `opening_balance`, `closing_balance`, exact `reconciliation_delta`, all **deterministic diagnostic findings** (Section 6.2), all redacted parsed transactions and/or holdings for that statement (each with a stable line/item token), and redacted layout-preserved PDF text excerpts when backed by a PDF.
    - **Import:** Result contains `job_id`, `job_type: "reconcile_statement"`, `statement_token`, `diagnosis_summary`, and a list of atomic **`patches[]`** drawn from a closed set of operations:
      - `add_transaction` (missing fee, interest, or skipped transaction line)
      - `remove_transaction` (spurious subtotal or duplicated row, referenced by token)
      - `update_transaction` (fix sign, amount, or posted date on a specific row, referenced by token)
      - `add_holding` / `update_holding` / `remove_holding` (e.g., missing cash-sweep position or misread quantity/unit price/market value)
-     - `update_statement_balances` (fix misread opening/closing balance with explicit citation)
+     - `update_statement_balances` (fix misread opening/closing balance with explicit citation; MUST still pass Verbatim PDF Text-Layer Grounding when backed by a digital PDF)
    - **Mandatory Deterministic Verification Gate:** On `import-ai`, Caspar MUST apply `patches[]` to an in-memory staging copy of the statement and **re-run the exact deterministic reconciliation formulas** (Section 6.2).
      - If the patched statement now satisfies `|delta| <= tolerance`: commits the reconciled statement atomically (`reconciliation_status=verified`, `reconciliation_delta=0.00`, appending the reconciliation `job_id` to `provenance`), and updates affected balance/holding/transaction records in `ledger/caspar.db` without touching `config/overrides.yaml`.
      - If the patched statement *still* fails reconciliation: rolls back cleanly (**zero disk mutations**), prints the remaining delta and updated diagnostics, and exits `1` (unless `--accept-mismatch` is explicitly passed).
 
-4. **`review` (`monthly_review`) Job (Optional):**
+5. **`review` (`monthly_review`) Job (Optional):**
    - **Export:** Pre-computed deterministic monthly summary (Net Worth, deltas, holdings weights, cash flow, category behavior vs. rolling median ± MAD bands, life events, and redacted top flagged transactions).
    - **Import:** Result contains `job_id`, `job_type: "monthly_review"`, `month`, `digest_markdown` (calm narrative bullets referencing tokens that Caspar de-tokenizes before storing), and optional `anomalies[]` (`txn_token` or `category_id`, `severity`, `title`, `explanation`).
    - Validates all referenced tokens/IDs and stores the de-tokenized digest and `anomalies[]` in `ledger/caspar.db` for inclusion in `caspar report --month <month>`.
@@ -374,18 +440,27 @@ Every exported job includes:
 - If only the inverse pair `(USD -> native_currency)` exists, the implied rate MUST be `1 / inverse_rate` computed in high-precision decimal arithmetic.
 - Display rounding: USD display totals round to 2 decimal places (`ROUND_HALF_EVEN`); intermediate calculations MUST retain full decimal precision (at least 10 decimal digits for FX and share math).
 
-### 6.2 Mathematical Reconciliation & Automated Deterministic Diagnostics
+### 6.2 Mathematical Reconciliation, Verbatim Grounding & Deterministic Diagnostics
+- **Verbatim PDF Text-Layer Grounding (Hard Gate for AI-Extracted PDF Values):**
+  - Every monetary value (`opening_balance`, `closing_balance`, `total_credits`, `total_debits`) and calendar date returned by an AI job from a digital PDF MUST appear verbatim in that PDF's locally extracted text layer (allowing standard printed formatting variants such as currency symbols, thousands commas, leading/trailing minus signs, parentheses, and standard month/day/year date renderings). Any ungrounded value MUST fail validation loudly (exit `1`) and MUST NOT be bypassed by `--accept-mismatch`.
 - **Banking / Credit Card Statements** (when both `opening_balance` and `closing_balance` are present):
   $$\text{expected\_closing} = \text{opening\_balance} + \sum_{t \in \text{txns}} t.\text{amount}$$
   $$\Delta = \text{closing\_balance} - \text{expected\_closing}$$
-  Status is `verified` if $|\Delta| \le 0.01$ (native currency); otherwise `mismatch`.
+  - Status is `verified` if $|\Delta| \le 0.01$ (native currency); otherwise `mismatch`.
+  - **Dormant / Zero-Activity Statements:** A statement with `0` transactions where `|closing_balance - opening_balance| <= 0.01` MUST reconcile cleanly as `verified` (not treated as a parse failure).
+  - **Optional Printed Summary Totals:** When `total_credits` and/or `total_debits` are extracted from the statement summary, Caspar MUST also verify `sum(positive txns)` against `|total_credits|` and `|sum(negative txns)|` against `|total_debits|` (within `\$0.01`) to detect offsetting errors.
+  - **Per-Row Running Balance Chain:** When the source CSV/OFX includes a running balance column, Caspar MUST verify chronological running-balance consistency and flag any row where `prior_running_balance + txn.amount != row_running_balance`.
+  - **Non-Monotonic Order Permitted:** Transaction rows MUST NOT be required to appear in globally monotonic date order (real credit-card statements group by cardholder or section).
 - **Brokerage Holdings Statements** (when `holdings` and `closing_balance` are present):
   - Portfolio check: $\Delta_{\text{portfolio}} = \text{closing\_balance} - \sum_{h \in \text{holdings}} h.\text{market\_value}$. Status is `verified` if $|\Delta_{\text{portfolio}}| \le 0.05$ (`0.01` when cash sweep is included as a `CASH` holding).
   - Per-holding check: each holding MUST satisfy $|h.\text{quantity} \times h.\text{unit\_price} - h.\text{market\_value}| \le \max(0.05,\ 0.001 \times h.\text{market\_value})$ (except `cash` where `quantity == market_value` and `unit_price == 1`). Any violating holding fails validation/reconciliation.
+  - Brokerage statements reconcile on holdings value rather than `opening_balance + sum(activity) == closing_balance` because unrealized market gains/losses move balances without transaction rows.
+- **Non-Blocking Continuity & Boundary Warnings:**
+  - Caspar SHOULD emit non-blocking warnings (never hard import blockers) when (a) a statement's `opening_balance` differs from the immediately preceding committed statement's `closing_balance` for the same account, or (b) a paired CSV contains transactions outside `[period_start, period_end]` that were excluded during period slicing.
 - **Automated Deterministic Diagnostics on Mismatch:** Whenever $|\Delta|$ exceeds tolerance, Caspar MUST automatically run deterministic diagnostics and output all applicable findings (and include them in any `export-ai reconcile` payload):
   1. **Global or Single-Row Sign Inversion:** Check whether negating *all* transaction amounts (common credit-card CSV sign inversion) or flipping the sign of any single transaction (magnitude $\approx |\Delta| / 2$) resolves the mismatch within tolerance; report exact candidate row(s).
   2. **Single Missing / Duplicate / Subtotal Row:** Check whether any single transaction (or pair of identical transactions) has magnitude matching $|\Delta|$ within tolerance, flagging probable duplicate or spurious subtotal rows.
-  3. **Date-Boundary Cutoff Check:** Check whether transactions posted on `period_start - 1` or `period_end + 1` sum to $\Delta$ (or $-\Delta$), indicating statement cutoff leakage.
+  3. **Date-Boundary Cutoff Check:** Check whether transactions posted within `±3` days of `period_start` or `period_end` (including excluded CSV rows just outside the statement window) sum to $\Delta$ (or $-\Delta$), indicating statement cutoff or transaction-vs-posted-date leakage.
   4. **Running-Balance Localization:** When the source CSV/OFX includes a running balance column, walk chronologically and report the *first exact row* where `prior_running_balance + txn.amount != row_running_balance`.
   5. **Brokerage Diagnostics:** List every holding violating `quantity * unit_price ≈ market_value` with its exact row delta; if no `CASH` holding is present and $\Delta_{\text{portfolio}} > 0$, explicitly report `"Possible omitted cash sweep position equal to <delta>"`.
 
@@ -508,18 +583,22 @@ Every implementation generated from this specification MUST satisfy the followin
 ### 8.2 Mandatory Behavioral Test Coverage
 An implementation is conformant only when automated tests pass covering at minimum:
 1. **End-to-End Workspace Lifecycle & Config Resolution:** `~/.config/caspar.yaml` resolution & precedence (`--data-dir` > `CASPAR_DATA_DIR` > `~/.config/caspar.yaml`), `init` → `ingest` (CSV + OFX/QFX, including zero-match and multi-profile-match failure cases) → `validate` → `export-ai` → `import-ai` → `override` / `rule` / `asset` / `liability` → `report` → `export-csv`, verified against a realistic multi-member, multi-currency synthetic household dataset.
-2. **Virtual `Assets` & `Liabilities` + Life-Event Integration:** Proves home/vehicle entries in virtual `Assets` and manual debts in virtual `Liabilities` contribute smoothly to Net Worth with proportional member ownership, stale-valuation `> 90d` flags, and historical preservation when values are updated or zeroed out; and linked life-event cash outflows are excluded from operating cash flow by default and included under `--include-one-offs`.
-3. **Exact Decimal, Reconciliation Diagnostics & AI-Assisted Reconciliation:** Penny-level bank/card reconciliation pass & fail (`±\$0.01`), automated deterministic diagnostics (sign inversion, missing/duplicate row, date-boundary cutoff, running-balance localization, missing brokerage cash sweep), `export-ai reconcile` → `import-ai` patch verification (both passing and still-mismatched rollback), statement-authoritative brokerage holding pricing & `qty * price` checks, invalid/missing FX rate rejection, internal transfer pairing, and zero-MAD rolling baseline behavior.
-4. **Override Non-Clobbering, Precedence & Few-Shot Examples:** Proves re-running `ingest`, adding/toggling rules, and running `import-ai categorize` NEVER overwrite `config/overrides.yaml`; strict precedence (`Override > Active Rule > AI > Uncategorized`) holds; and `export-ai categorize` includes bounded, redacted post-override `few_shot_examples[]` reflecting effective overrides.
-5. **Built-In PII Redaction & Single-Use Map Verification:** Automated leakage tests proving exported bundles contain **zero** configured real member names, account names, institution names, account identifiers/last-4s, virtual asset/liability names, emails, phone numbers, unrecognized account-like numerals, or local redaction maps; Pass 1 vs. Pass 2 tokenization (`ACCT_*`, `ASSET_*`, `LIABILITY_*`, `MEMBER_*`, `EMAIL_01`, `PHONE_01`, `NUM_01`) is consistent; redaction maps are never reused across distinct jobs; and `import-ai` unambiguously resolves tokens and rejects unknown tokens or already-committed `job_id`s atomically.
-6. **ACID Atomicity & Duplicate Guards:** Re-ingesting a duplicate SHA-256 statement fails cleanly; importing a malformed or unreconciled AI JSON leaves `ledger/caspar.db` and `config/` completely unchanged; identical legitimate same-day charges within one statement are preserved while overlapping-period duplicates across statements are dropped.
-7. **Markdown Report Golden Verification:** Generated single-file Markdown report contains all 5 required sections (including Financial Accounts + Virtual `Assets`/`Liabilities` tables and computed Needs Attention tables), accurate USD + native formatting, anomalies-first ordering, stale-valuation badges, and clean empty-state disclosures.
+2. **2-Step Orthogonal Account Onboarding (`caspar onboard start` ↔ `caspar onboard finish`):** Proves onboarding a brand-new account via CLI flags with non-matching CSV + PDF filenames (both credit card and brokerage Positions + Activity CSVs) redacts all new-account identifiers and member names in Step 1, rejects wrong file pairs or unreconciled/ungrounded AI proposals with zero disk writes while staying retryable, and on verified reconciliation atomically writes `config/accounts.yaml` and `config/csv_profiles/*.yaml` with **zero** writes to `ledger/caspar.db` and **zero** file moves from `inbox/`.
+3. **Mode 1 Paired CSV + PDF Ingestion, Hardened CSV Parsing & Verbatim PDF Grounding:** Proves both auto-stem pairing and explicit non-matching filename pairing for banking/card (`Transactions CSV + PDF`) and brokerage (`Positions CSV + optional Activity CSV + PDF`), including header banners, disclaimer footers, dual-table CSV sections, settlement-adjusted dates, `Debit`/`Credit` pairs, `transfer_row_patterns` auto-tagging as `Internal Transfer`, dormant 0-transaction statements, verbatim PDF text-layer grounding rejection of fabricated digits, encrypted/scanned PDF rejection, and atomic archival of all paired files together.
+4. **Virtual `Assets` & `Liabilities` + Life-Event Integration:** Proves home/vehicle entries in virtual `Assets` and manual debts in virtual `Liabilities` contribute smoothly to Net Worth with proportional member ownership, stale-valuation `> 90d` flags, and historical preservation when values are updated or zeroed out; and linked life-event cash outflows are excluded from operating cash flow by default and included under `--include-one-offs`.
+5. **Exact Decimal, Reconciliation Diagnostics & AI-Assisted Reconciliation:** Penny-level bank/card reconciliation pass & fail (`±\$0.01`), optional `total_credits`/`total_debits` and per-row running-balance verification, automated deterministic diagnostics (sign inversion, missing/duplicate row, date-boundary cutoff, running-balance localization, missing brokerage cash sweep), `export-ai reconcile` → `import-ai` patch verification (both passing and still-mismatched rollback), statement-authoritative brokerage holding pricing & `qty * price` checks, invalid/missing FX rate rejection, internal transfer pairing, and zero-MAD rolling baseline behavior.
+6. **Override Non-Clobbering, Precedence & Few-Shot Examples:** Proves re-running `ingest`, adding/toggling rules, and running `import-ai categorize` NEVER overwrite `config/overrides.yaml`; strict precedence (`Override > Active Rule > AI > Uncategorized`) holds; and `export-ai categorize` includes bounded, redacted post-override `few_shot_examples[]` reflecting effective overrides.
+7. **Built-In PII Redaction & Single-Use Map Verification:** Automated leakage tests proving exported bundles (`onboard` and `export-ai`, including locally extracted PDF text) contain **zero** configured real member names, account names, institution names, account identifiers/last-4s, virtual asset/liability names, emails, phone numbers, unrecognized account-like numerals, raw binary PDFs, or local redaction maps; Pass 1 vs. Pass 2 tokenization (`ACCT_*`, `ASSET_*`, `LIABILITY_*`, `MEMBER_*`, `EMAIL_01`, `PHONE_01`, `NUM_01`) is consistent; redaction maps are never reused across distinct jobs; and `import-ai` / `onboard finish` unambiguously resolve tokens and reject unknown tokens or already-applied `job_id`s atomically.
+8. **ACID Atomicity & Duplicate Guards:** Re-ingesting a duplicate primary or companion-PDF SHA-256 fails cleanly; importing a malformed, ungrounded, or unreconciled AI JSON leaves `ledger/caspar.db` and `config/` completely unchanged; identical legitimate same-day charges within one statement are preserved while overlapping-period duplicates across statements are dropped.
+9. **Markdown Report Golden Verification:** Generated single-file Markdown report contains all 5 required sections (including Financial Accounts + Virtual `Assets`/`Liabilities` tables and computed Needs Attention tables), accurate USD + native formatting, anomalies-first ordering, stale-valuation badges, and clean empty-state disclosures.
 
 ---
 
 ## 9. Potential Future Enhancements (Non-Normative)
 
-The following capabilities are explicitly deferred from v1 and noted for potential future spec revisions:
-- **Automatic PDF Page-Chunking:** Splitting long (>8–10 page) PDF statements into indexed chunks during `export-ai extract` to avoid LLM output truncation on very large credit-card statements.
-- **Optional Automated LLM API Runner:** A plug-in command that submits the identical `export-ai` bundle to a configured LLM API and pipes the JSON response directly into `import-ai`.
-- **Targeted Local PDF Parsers:** Optional per-institution deterministic local PDF extractors emitting the same canonical statement ingestion contract.
+The following capabilities are explicitly deferred beyond Mode 1 and noted for potential future spec revisions:
+- **PDF-Only Full Statement Extraction (Mode 3):** Full transaction-table and holdings-table extraction from redacted digital PDF text layers for PDF-only institutions or history older than bank CSV download windows (still gated by verbatim text-layer grounding and penny reconciliation).
+- **Opt-In Scanned / Raw PDF Visual Fallback:** Explicit opt-in attachment of image-only PDFs (with privacy warning) when local OCR is unavailable.
+- **Automatic PDF Page-Chunking:** Splitting long (>8–10 page) PDF statements into indexed chunks during full PDF extraction to avoid LLM output truncation on very large credit-card statements.
+- **Optional Automated LLM API Runner:** A plug-in command that submits the identical `export-ai` / `onboard` bundle to a configured LLM API and pipes the JSON response directly into `import-ai` / `onboard finish`.
+- **Targeted Local PDF Parsers:** Optional per-institution deterministic local PDF extractors emitting the same canonical statement summary contract.

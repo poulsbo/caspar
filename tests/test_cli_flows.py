@@ -16,6 +16,7 @@ from caspar.models import (
     AccountsConfig,
     AccountType,
     CsvProfile,
+    CsvProfileKind,
     FxRate,
     FxRatesConfig,
     FxSource,
@@ -758,4 +759,531 @@ def test_virtual_accounts_life_events_mad_report_and_export_csv(
     assert run_cli(["export-csv", str(csv_out)]) == 0
     assert (csv_out / "transactions.csv").exists()
     assert (csv_out / "statements.csv").exists()
+    assert run_cli(["validate"]) == 0
+
+
+def _build_minimal_pdf(lines: list[str], *, encrypted: bool = False) -> bytes:
+    """Build a tiny valid PDF-1.4 document readable by pdfplumber without extra dependencies."""
+
+    def _pdf_escape(text: str) -> str:
+        return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    stream_ops = ["BT", "/F1 11 Tf", "72 740 Td", "15 TL"]
+    for idx, line in enumerate(lines):
+        if idx > 0:
+            stream_ops.append("T*")
+        stream_ops.append(f"({_pdf_escape(line)}) Tj")
+    stream_ops.append("ET")
+    stream_bytes = ("\n".join(stream_ops) + "\n").encode("latin-1") if lines else b""
+
+    objects: list[bytes] = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        (
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+        ),
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        (
+            f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"endstream\nendobj\n"
+        ),
+    ]
+    if encrypted:
+        objects.append(b"6 0 obj\n<< /Filter /Standard /V 1 /R 2 /P -4 >>\nendobj\n")
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj in objects:
+        offsets.append(len(out))
+        out.extend(obj)
+
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(offsets)}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+
+    encrypt_entry = " /Encrypt 6 0 R" if encrypted else ""
+    out.extend(
+        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R{encrypt_entry} >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    return bytes(out)
+
+
+def test_onboard_two_step_orthogonal_and_pii_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """2-step `caspar onboard start` -> `finish` proves CSV+PDF reconciliation, scrubs PII, and writes config ONLY."""
+    data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
+
+    # Non-matching filenames with banner rows, separate Debit/Credit columns, footer total, and PII
+    amex_csv = data_dir / "inbox" / "amex_download_nov.csv"
+    amex_csv.write_text(
+        "American Express Card Statement Export\n"
+        "Cardholder: Alex Rivera (Account 88332211)\n"
+        "\n"
+        "Trans Date,Description,Debit,Credit\n"
+        "10/25/2026,WHOLE FOODS MARKET,200.00,\n"
+        "11/02/2026,PAYMENT RECEIVED THANK YOU,,50.00\n"
+        "11/10/2026,DELTA AIR LINES,100.00,\n"
+        "\n"
+        "TOTAL ACTIVITY,300.00,50.00\n",
+        encoding="utf-8",
+    )
+    amex_pdf = data_dir / "inbox" / "Statement_2026_11_18.pdf"
+    amex_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "American Express - Amex Gold Card",
+                "Prepared for: Alex Rivera   Account Ending: 88332211",
+                "Statement Period: 10/19/2026 to 11/18/2026",
+                "Previous Balance: $100.00",
+                "Payments/Credits: $50.00",
+                "New Charges: $300.00",
+                "New Balance: $350.00",
+            ]
+        )
+    )
+
+    onboard_md = data_dir / "ai_jobs" / "outbox" / "onboard_amex.md"
+    assert (
+        run_cli(
+            [
+                "onboard",
+                "start",
+                "--account-id",
+                "amex_gold",
+                "--name",
+                "Amex Gold Card",
+                "--institution",
+                "American Express",
+                "--type",
+                "credit_card",
+                "--ownership",
+                "alex=1.0",
+                "--default-member",
+                "alex",
+                "--identifier",
+                "88332211",
+                "--csv",
+                str(amex_csv),
+                "--pdf",
+                str(amex_pdf),
+                "--output",
+                str(onboard_md),
+            ]
+        )
+        == 0
+    )
+
+    bundle_text = onboard_md.read_text(encoding="utf-8")
+    for secret in ("Alex Rivera", "Amex Gold Card", "American Express", "88332211"):
+        assert secret not in bundle_text
+    assert "MEMBER_01" in bundle_text
+
+    json_blocks = [blk.split("```", 1)[0].strip() for blk in bundle_text.split("```json\n")[1:]]
+    payload = json.loads(json_blocks[-1])
+    job_id = payload["job_id"]
+    acct_token = payload["account"]["account_token"]
+
+    # Attempt 1: wrong balance (-$300 vs -$350, still grounded in PDF text!) -> fails reconciliation, ZERO writes
+    bad_onboard_res = data_dir / "ai_jobs" / "inbox" / "onboard_bad.json"
+    bad_onboard_res.write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "job_type": "onboard_account",
+                "account_token": acct_token,
+                "pdf_summary": {
+                    "period_start": "2026-10-19",
+                    "period_end": "2026-11-18",
+                    "currency": "USD",
+                    "opening_balance": "-100.00",
+                    "closing_balance": "-300.00",
+                },
+                "csv_profiles": [
+                    {
+                        "csv_alias": "transactions_csv",
+                        "profile_id": "amex_gold_csv",
+                        "kind": "transactions",
+                        "filename_patterns": ["amex_*.csv"],
+                        "header_row_pattern": "^Trans Date,Description,Debit,Credit",
+                        "stop_at_blank_row": True,
+                        "date_column": "Trans Date",
+                        "date_format": "%m/%d/%Y",
+                        "description_column": "Description",
+                        "debit_column": "Debit",
+                        "credit_column": "Credit",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert run_cli(["onboard", "finish", str(bad_onboard_res), "--csv", str(amex_csv), "--pdf", str(amex_pdf)]) == 1
+    assert "reconciliation proof failed" in capsys.readouterr().err.lower()
+    assert not (data_dir / "config" / "csv_profiles" / "amex_gold_csv.yaml").exists()
+    accts_before = yaml.safe_load((data_dir / "config" / "accounts.yaml").read_text(encoding="utf-8"))
+    assert all(a["account_id"] != "amex_gold" for a in accts_before["accounts"])
+
+    # Attempt 2 (retry on same unapplied job_id): exact balances + totals -> reconciles to 0.00 and saves config ONLY
+    good_onboard_res = data_dir / "ai_jobs" / "inbox" / "onboard_good.json"
+    good_onboard_res.write_text(
+        json.dumps(
+            {
+                "job_id": job_id,
+                "job_type": "onboard_account",
+                "account_token": acct_token,
+                "pdf_summary": {
+                    "period_start": "2026-10-19",
+                    "period_end": "2026-11-18",
+                    "currency": "USD",
+                    "opening_balance": "-100.00",
+                    "closing_balance": "-350.00",
+                    "total_credits": "50.00",
+                    "total_debits": "300.00",
+                },
+                "csv_profiles": [
+                    {
+                        "csv_alias": "transactions_csv",
+                        "profile_id": "amex_gold_csv",
+                        "kind": "transactions",
+                        "filename_patterns": ["amex_*.csv"],
+                        "header_row_pattern": "^Trans Date,Description,Debit,Credit",
+                        "stop_at_blank_row": True,
+                        "date_column": "Trans Date",
+                        "date_format": "%m/%d/%Y",
+                        "description_column": "Description",
+                        "debit_column": "Debit",
+                        "credit_column": "Credit",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert run_cli(["onboard", "finish", str(good_onboard_res), "--csv", str(amex_csv), "--pdf", str(amex_pdf)]) == 0
+
+    # Verify config written & valid
+    assert (data_dir / "config" / "csv_profiles" / "amex_gold_csv.yaml").exists()
+    accts_after = yaml.safe_load((data_dir / "config" / "accounts.yaml").read_text(encoding="utf-8"))
+    assert any(a["account_id"] == "amex_gold" for a in accts_after["accounts"])
+    assert run_cli(["validate"]) == 0
+
+    # Orthogonal guarantee: ZERO database writes and ZERO inbox file moves!
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    assert store.get_statements() == []
+    assert store.get_transactions() == []
+    assert amex_csv.exists()
+    assert amex_pdf.exists()
+
+    # Single-use enforcement: reusing applied onboard job must fail
+    assert run_cli(["onboard", "finish", str(good_onboard_res), "--csv", str(amex_csv), "--pdf", str(amex_pdf)]) == 1
+
+
+def test_mode1_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Mode 1 paired extract, verbatim grounding, brokerage Positions+Activity, manual fast path, and PDF errors."""
+    data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
+
+    # Configure credit card (Debit/Credit + banner) and brokerage (Positions + Activity + transfer_row_patterns)
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "sapphire_csv.yaml",
+        CsvProfile(
+            profile_id="sapphire_csv",
+            account_id="sapphire_card",
+            filename_patterns=["sapphire_*.csv", "raw_card_*.csv"],
+            header_row_pattern=r"^Posted,Merchant,Debit,Credit",
+            stop_at_blank_row=True,
+            date_column="Posted",
+            date_format="%m/%d/%Y",
+            description_column="Merchant",
+            debit_column="Debit",
+            credit_column="Credit",
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "vanguard_positions.yaml",
+        CsvProfile(
+            profile_id="vanguard_positions",
+            account_id="vanguard_taxable",
+            kind=CsvProfileKind.HOLDINGS,
+            filename_patterns=["*vanguard*_positions.csv"],
+            symbol_column="Symbol",
+            name_column="Investment Name",
+            quantity_column="Shares",
+            unit_price_column="Share Price",
+            market_value_column="Total Value",
+            cash_row_patterns=[r"VMFXX", r"Settlement Fund"],
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "vanguard_activity.yaml",
+        CsvProfile(
+            profile_id="vanguard_activity",
+            account_id="vanguard_taxable",
+            kind=CsvProfileKind.TRANSACTIONS,
+            filename_patterns=["*vanguard*_activity.csv"],
+            date_column="Trade Date",
+            date_format="%Y-%m-%d",
+            description_column="Transaction Description",
+            amount_column="Net Amount",
+            transfer_row_patterns=[r"Buy\b", r"Sweep"],
+        ),
+    )
+
+    # 1. Explicit non-matching credit-card pair -> export-ai extract -> verbatim grounding check -> verified import
+    card_csv = data_dir / "inbox" / "raw_card_nov.csv"
+    card_csv.write_text(
+        "Chase Card Download\n"
+        "Posted,Merchant,Debit,Credit\n"
+        "11/04/2026,TRADER JOES,150.00,\n"
+        "11/12/2026,PAYMENT THANK YOU,,100.00\n"
+        "\n"
+        "Footer summary ignored\n",
+        encoding="utf-8",
+    )
+    card_pdf = data_dir / "inbox" / "statement_nov_sapphire.pdf"
+    card_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Sapphire Reserve Statement",
+                "Billing Period: 11/01/2026 - 11/30/2026",
+                "Previous Balance: $200.00",
+                "Payments & Credits: $100.00",
+                "Purchases: $150.00",
+                "New Balance: $250.00",
+            ]
+        )
+    )
+
+    # Read-only inspect-csv works on any CSV
+    capsys.readouterr()
+    assert run_cli(["inspect-csv", str(card_csv)]) == 0
+    assert "Non-empty table sections" in capsys.readouterr().out
+
+    ext_card_md = data_dir / "ai_jobs" / "outbox" / "extract_card.md"
+    assert (
+        run_cli(
+            [
+                "export-ai",
+                "extract",
+                "--csv",
+                str(card_csv),
+                "--pdf",
+                str(card_pdf),
+                "--output",
+                str(ext_card_md),
+            ]
+        )
+        == 0
+    )
+    card_bundle = ext_card_md.read_text(encoding="utf-8")
+    card_payload = json.loads([b.split("```", 1)[0].strip() for b in card_bundle.split("```json\n")[1:]][-1])
+    card_job_id = card_payload["job_id"]
+    pair_info = card_payload["pairs"][0]
+
+    # Fabricated digit (-250.01 not in PDF text layer) MUST be rejected EVEN WITH --accept-mismatch!
+    hallucinated_res = data_dir / "ai_jobs" / "inbox" / "card_hallucinated.json"
+    hallucinated_res.write_text(
+        json.dumps(
+            {
+                "job_id": card_job_id,
+                "job_type": "extract_statement",
+                "statements": [
+                    {
+                        "pair_id": pair_info["pair_id"],
+                        "account_token": pair_info["account_token"],
+                        "period_start": "2026-11-01",
+                        "period_end": "2026-11-30",
+                        "currency": "USD",
+                        "opening_balance": "-200.00",
+                        "closing_balance": "-250.01",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert run_cli(["import-ai", str(hallucinated_res), "--accept-mismatch"]) == 1
+    assert "grounding" in capsys.readouterr().err.lower()
+
+    # Exact verbatim figures -> verified Mode 1 commit & paired archival
+    good_card_res = data_dir / "ai_jobs" / "inbox" / "card_good.json"
+    good_card_res.write_text(
+        json.dumps(
+            {
+                "job_id": card_job_id,
+                "job_type": "extract_statement",
+                "statements": [
+                    {
+                        "pair_id": pair_info["pair_id"],
+                        "account_token": pair_info["account_token"],
+                        "period_start": "2026-11-01",
+                        "period_end": "2026-11-30",
+                        "currency": "USD",
+                        "opening_balance": "-200.00",
+                        "closing_balance": "-250.00",
+                        "total_credits": "100.00",
+                        "total_debits": "150.00",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["import-ai", str(good_card_res)]) == 0
+    assert (data_dir / "archive" / "2026-11" / "raw_card_nov.csv").exists()
+    assert (data_dir / "archive" / "2026-11" / "statement_nov_sapphire.pdf").exists()
+
+    # 2. Auto-discovered Brokerage Positions + Activity + PDF stem pair in inbox/
+    (data_dir / "inbox" / "vanguard_2026-11_positions.csv").write_text(
+        "Symbol,Investment Name,Shares,Share Price,Total Value\n"
+        "VTI,Vanguard Total Stock ETF,100,285.00,28500.00\n"
+        "VMFXX,Federal Money Market Settlement Fund,1500,1.00,1500.00\n",
+        encoding="utf-8",
+    )
+    (data_dir / "inbox" / "vanguard_2026-11_activity.csv").write_text(
+        "Trade Date,Transaction Description,Net Amount\n"
+        "2026-11-05,Buy VTI 10 shares,-2850.00\n"
+        "2026-11-20,Dividend VTI,125.00\n",
+        encoding="utf-8",
+    )
+    (data_dir / "inbox" / "vanguard_2026-11.pdf").write_bytes(
+        _build_minimal_pdf(
+            [
+                "Vanguard Brokerage Statement",
+                "Statement Period: 2026-11-01 to 2026-11-30",
+                "Beginning Value: $29,000.00",
+                "Ending Portfolio Value: $30,000.00",
+            ]
+        )
+    )
+
+    # `caspar ingest` detects Mode 1 pair and leaves it queued for Mode 1 extract (does not prematurely split)
+    capsys.readouterr()
+    assert run_cli(["ingest"]) == 0
+    assert "mode 1 csv+pdf pair detected" in capsys.readouterr().out.lower()
+
+    ext_vg_md = data_dir / "ai_jobs" / "outbox" / "extract_vg.md"
+    assert run_cli(["export-ai", "extract", "--output", str(ext_vg_md)]) == 0
+    vg_bundle = ext_vg_md.read_text(encoding="utf-8")
+    vg_payload = json.loads([b.split("```", 1)[0].strip() for b in vg_bundle.split("```json\n")[1:]][-1])
+    vg_pair = vg_payload["pairs"][0]
+
+    vg_res = data_dir / "ai_jobs" / "inbox" / "vg_res.json"
+    vg_res.write_text(
+        json.dumps(
+            {
+                "job_id": vg_payload["job_id"],
+                "job_type": "extract_statement",
+                "statements": [
+                    {
+                        "pair_id": vg_pair["pair_id"],
+                        "account_token": vg_pair["account_token"],
+                        "period_start": "2026-11-01",
+                        "period_end": "2026-11-30",
+                        "currency": "USD",
+                        "opening_balance": "29000.00",
+                        "closing_balance": "30000.00",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["import-ai", str(vg_res)]) == 0
+
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    vg_txns = [t for t in store.get_transactions() if t.account_id == "vanguard_taxable"]
+    # Both rows stored for auditability; Buy row auto-tagged as internal_transfer, Dividend kept as normal cash flow
+    assert len(vg_txns) == 2
+    buy_txn = next(t for t in vg_txns if "Buy VTI" in t.raw_description)
+    div_txn = next(t for t in vg_txns if "Dividend" in t.raw_description)
+    assert buy_txn.is_internal_transfer is True
+    assert buy_txn.auto_category_id == "internal_transfer"
+    assert div_txn.is_internal_transfer is False
+
+    # Holdings normalized VMFXX -> CASH and reconciled to $30,000.00
+    vg_holds = [h for h in store.get_holdings() if h.account_id == "vanguard_taxable"]
+    assert {h.symbol for h in vg_holds} == {"VTI", "CASH"}
+    assert sum((h.market_value for h in vg_holds), Decimal("0")) == Decimal("30000.00")
+
+    # 3. Zero-AI Manual Mode 1 fast path on `caspar ingest`
+    dec_csv = data_dir / "inbox" / "sapphire_2026-12.csv"
+    dec_csv.write_text(
+        "Posted,Merchant,Debit,Credit\n12/05/2026,COFFEE ROASTERS,25.00,\n",
+        encoding="utf-8",
+    )
+    dec_pdf = data_dir / "inbox" / "sapphire_2026-12.pdf"
+    dec_pdf.write_bytes(_build_minimal_pdf(["Sapphire Reserve 2026-12-01 to 2026-12-31 New Balance $275.00"]))
+    assert (
+        run_cli(
+            [
+                "ingest",
+                "--csv",
+                str(dec_csv),
+                "--pdf",
+                str(dec_pdf),
+                "--period",
+                "2026-12-01..2026-12-31",
+                "--opening",
+                "-250.00",
+                "--closing",
+                "-275.00",
+            ]
+        )
+        == 0
+    )
+    assert (data_dir / "archive" / "2026-12" / "sapphire_2026-12.pdf").exists()
+
+    # 4. Encrypted & Scanned PDF rejection with actionable recovery commands
+    enc_pdf = tmp_path / "encrypted.pdf"
+    enc_pdf.write_bytes(_build_minimal_pdf(["Secret"], encrypted=True))
+    capsys.readouterr()
+    assert (
+        run_cli(
+            [
+                "export-ai",
+                "extract",
+                "--csv",
+                str(data_dir / "archive" / "2026-12" / "sapphire_2026-12.csv"),
+                "--pdf",
+                str(enc_pdf),
+            ]
+        )
+        == 1
+    )
+    assert "qpdf --decrypt" in capsys.readouterr().err
+
+    scan_pdf = tmp_path / "scanned.pdf"
+    scan_pdf.write_bytes(_build_minimal_pdf([]))
+    capsys.readouterr()
+    assert (
+        run_cli(
+            [
+                "export-ai",
+                "extract",
+                "--csv",
+                str(data_dir / "archive" / "2026-12" / "sapphire_2026-12.csv"),
+                "--pdf",
+                str(scan_pdf),
+            ]
+        )
+        == 1
+    )
+    assert "ocrmypdf" in capsys.readouterr().err
+
     assert run_cli(["validate"]) == 0

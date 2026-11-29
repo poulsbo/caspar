@@ -10,16 +10,23 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from pydantic import ValidationError as PydanticValidationError
+
 from caspar.ai_jobs import (
+    ExplicitMode1Pair,
+    apply_onboard_job,
     export_categorize_job,
     export_extract_job,
+    export_onboard_job,
     export_reconcile_job,
     export_review_job,
     import_ai_job,
 )
-from caspar.ingest import ingest_path
+from caspar.ingest import ingest_mode1_manual, ingest_path
 from caspar.models import (
     USD,
+    Account,
+    AccountType,
     AssetsLiabilitiesConfig,
     CasparError,
     CasparUsageError,
@@ -31,6 +38,7 @@ from caspar.models import (
     LifeEventType,
     MemoryRule,
     OverridesConfig,
+    PdfSummaryAnchor,
     RulesConfig,
     RuleSource,
     RuleType,
@@ -42,6 +50,7 @@ from caspar.models import (
     VirtualLiabilityCategory,
     VirtualLiabilityEntry,
 )
+from caspar.parsers import inspect_csv_file
 from caspar.report import generate_report
 from caspar.storage import LedgerStore
 from caspar.workspace import (
@@ -72,6 +81,17 @@ def _parse_date_arg(raw: str, label: str) -> date:
         return date.fromisoformat(raw.strip())
     except ValueError as exc:
         raise CasparUsageError(f"Invalid YYYY-MM-DD date for {label}: {raw!r}") from exc
+
+
+def _parse_period_arg(raw: str) -> tuple[date, date]:
+    if ".." not in raw:
+        raise CasparUsageError(f"Invalid --period {raw!r}; expected YYYY-MM-DD..YYYY-MM-DD")
+    start_s, end_s = raw.split("..", 1)
+    start_d = _parse_date_arg(start_s, "--period start")
+    end_d = _parse_date_arg(end_s, "--period end")
+    if end_d < start_d:
+        raise CasparUsageError(f"Invalid --period {raw!r}: end date precedes start date")
+    return start_d, end_d
 
 
 def _parse_member_arg(raw: str) -> Literal["shared"] | list[str]:
@@ -129,11 +149,131 @@ def _build_parser() -> argparse.ArgumentParser:
     # validate
     sub.add_parser("validate", help="Validate all YAML configs and SQLite ledger integrity")
 
+    # inspect-csv
+    p_insp = sub.add_parser("inspect-csv", help="Read-only inspection of a CSV file's framing, headers, and sections")
+    p_insp.add_argument("csv_path", help="Path to CSV file to inspect")
+
+    # onboard
+    p_onb = sub.add_parser(
+        "onboard",
+        help="2-step AI-assisted orthogonal onboarding for a new account and/or CSV profile(s)",
+    )
+    onb_sub = p_onb.add_subparsers(dest="onboard_cmd", required=True)
+
+    p_onb_start = onb_sub.add_parser(
+        "start",
+        help="Step 1: Export a redacted CSV sample + PDF summary text onboarding job",
+    )
+    p_onb_start.add_argument("--account", default=None, help="Existing account_id to attach new CSV profile(s) to")
+    p_onb_start.add_argument("--account-id", default=None, help="New account slug (creates entry in accounts.yaml)")
+    p_onb_start.add_argument("--name", default=None, help="New account display name")
+    p_onb_start.add_argument("--institution", default=None, help="New account institution name")
+    p_onb_start.add_argument(
+        "--type",
+        dest="account_type",
+        default=None,
+        choices=[t.value for t in AccountType],
+        help="New account type",
+    )
+    p_onb_start.add_argument("--currency", default=USD, help="New account ISO-4217 currency (default USD)")
+    p_onb_start.add_argument(
+        "--ownership",
+        default=None,
+        help="New account ownership weights: member_id=weight,... (must sum to 1.0)",
+    )
+    p_onb_start.add_argument(
+        "--default-member",
+        default="shared",
+        help="New account default member attribution ('shared' or a configured member_id)",
+    )
+    p_onb_start.add_argument(
+        "--identifier",
+        dest="identifiers",
+        action="append",
+        default=None,
+        help="Optional account identifier / last-4 digits (repeatable; redacted before AI export)",
+    )
+    p_onb_start.add_argument("--csv", dest="csv_path", default=None, help="Transactions (or single) CSV file")
+    p_onb_start.add_argument(
+        "--positions-csv",
+        dest="positions_csv_path",
+        default=None,
+        help="Brokerage positions/holdings CSV file",
+    )
+    p_onb_start.add_argument(
+        "--activity-csv",
+        dest="activity_csv_path",
+        default=None,
+        help="Optional brokerage activity/transactions CSV file",
+    )
+    p_onb_start.add_argument("--pdf", dest="pdf_path", required=True, help="Authoritative digital statement PDF")
+    p_onb_start.add_argument(
+        "--format",
+        dest="bundle_format",
+        choices=["md", "zip"],
+        default="md",
+        help="Bundle format (default: md)",
+    )
+    p_onb_start.add_argument(
+        "--summary-pages",
+        type=int,
+        default=2,
+        help="Number of leading PDF pages to extract summary text from (default: 2)",
+    )
+    p_onb_start.add_argument("--output", default=None, help="Explicit output path")
+
+    p_onb_fin = onb_sub.add_parser(
+        "finish",
+        help="Step 2: Prove CSV+PDF reconciliation & verbatim grounding, then save config YAML only",
+    )
+    p_onb_fin.add_argument("result_path", help="Path to AI result.json, .zip, or fenced-JSON .md/.txt")
+    p_onb_fin.add_argument("--csv", dest="csv_path", default=None, help="Same CSV passed to onboard start")
+    p_onb_fin.add_argument(
+        "--positions-csv",
+        dest="positions_csv_path",
+        default=None,
+        help="Same positions CSV passed to onboard start",
+    )
+    p_onb_fin.add_argument(
+        "--activity-csv",
+        dest="activity_csv_path",
+        default=None,
+        help="Same activity CSV passed to onboard start",
+    )
+    p_onb_fin.add_argument("--pdf", dest="pdf_path", required=True, help="Same PDF passed to onboard start")
+    p_onb_fin.add_argument("--dry-run", action="store_true", help="Verify reconciliation without writing YAML config")
+    p_onb_fin.add_argument("--force", action="store_true", help="Allow overwriting existing profile/account config")
+
     # ingest
-    p_ing = sub.add_parser("ingest", help="Deterministically ingest CSV/OFX/QFX statements")
+    p_ing = sub.add_parser("ingest", help="Deterministically ingest CSV/OFX/QFX or zero-AI Mode 1 CSV+PDF pairs")
     p_ing.add_argument("path", nargs="?", default=None, help="Optional file or folder (defaults to inbox/)")
     p_ing.add_argument("--profile", default=None, help="Explicit CSV profile ID")
     p_ing.add_argument("--account", default=None, help="Explicit account ID for OFX/QFX")
+    p_ing.add_argument("--pdf", dest="pdf_path", default=None, help="Mode 1 zero-AI fast path: paired statement PDF")
+    p_ing.add_argument("--csv", dest="csv_path", default=None, help="Mode 1 zero-AI fast path: paired CSV")
+    p_ing.add_argument(
+        "--positions-csv",
+        dest="positions_csv_path",
+        default=None,
+        help="Mode 1 zero-AI fast path: brokerage positions CSV",
+    )
+    p_ing.add_argument(
+        "--activity-csv",
+        dest="activity_csv_path",
+        default=None,
+        help="Mode 1 zero-AI fast path: brokerage activity CSV",
+    )
+    p_ing.add_argument("--positions-profile", default=None, help="Explicit holdings CSV profile ID")
+    p_ing.add_argument("--activity-profile", default=None, help="Explicit activity CSV profile ID")
+    p_ing.add_argument("--period", default=None, help="Statement period YYYY-MM-DD..YYYY-MM-DD (for Mode 1 fast path)")
+    p_ing.add_argument(
+        "--as-of", dest="as_of_date", default=None, help="Snapshot date YYYY-MM-DD (positions-only Mode 1)"
+    )
+    p_ing.add_argument("--opening", default=None, help="Authoritative opening balance from PDF")
+    p_ing.add_argument("--closing", default=None, help="Authoritative closing balance / total value from PDF")
+    p_ing.add_argument("--total-credits", default=None, help="Optional PDF total credits/payments anchor")
+    p_ing.add_argument("--total-debits", default=None, help="Optional PDF total debits/charges anchor")
+    p_ing.add_argument("--currency", default=USD, help="Statement ISO-4217 currency (default USD)")
     p_ing.add_argument(
         "--accept-mismatch",
         action="store_true",
@@ -153,16 +293,32 @@ def _build_parser() -> argparse.ArgumentParser:
         "--format",
         dest="bundle_format",
         choices=["zip", "md"],
-        default="zip",
-        help="Bundle format (zip or single-file md)",
+        default=None,
+        help="Bundle format (zip or single-file md; defaults to md for extract, zip for others)",
     )
     p_exp.add_argument("--output", default=None, help="Explicit output path")
+    p_exp.add_argument("--csv", dest="csv_path", default=None, help="Explicit CSV for Mode 1 extract pair")
     p_exp.add_argument(
-        "--file",
-        dest="pdf_files",
-        action="append",
+        "--positions-csv",
+        dest="positions_csv_path",
         default=None,
-        help="Explicit PDF file(s) for extract job",
+        help="Explicit brokerage positions CSV for Mode 1 extract pair",
+    )
+    p_exp.add_argument(
+        "--activity-csv",
+        dest="activity_csv_path",
+        default=None,
+        help="Explicit brokerage activity CSV for Mode 1 extract pair",
+    )
+    p_exp.add_argument("--pdf", dest="pdf_path", default=None, help="Explicit statement PDF for Mode 1 extract pair")
+    p_exp.add_argument("--profile", default=None, help="Explicit CSV profile ID for extract")
+    p_exp.add_argument("--positions-profile", default=None, help="Explicit holdings CSV profile ID for extract")
+    p_exp.add_argument("--activity-profile", default=None, help="Explicit activity CSV profile ID for extract")
+    p_exp.add_argument(
+        "--summary-pages",
+        type=int,
+        default=2,
+        help="Number of leading PDF pages to extract summary text from (default: 2)",
     )
     p_exp.add_argument(
         "--statement",
@@ -315,6 +471,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 _info("  Updated user config pointer (~/.config/caspar.yaml)")
             return 0
 
+        if cmd == "inspect-csv":
+            report_text = inspect_csv_file(Path(str(args.csv_path)).expanduser().resolve())
+            _info(report_text)
+            return 0
+
         data_dir = resolve_data_dir(args.data_dir)
         store = LedgerStore(data_dir / "ledger" / "caspar.db")
 
@@ -329,7 +490,184 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
         config = load_workspace_config(data_dir)
 
+        if cmd == "onboard":
+            onb_cmd = str(args.onboard_cmd)
+            if args.csv_path is not None and args.positions_csv_path is not None:
+                raise CasparUsageError("Pass either --csv OR --positions-csv (not both).")
+            if args.activity_csv_path is not None and args.positions_csv_path is None:
+                raise CasparUsageError("--activity-csv requires --positions-csv.")
+            if args.csv_path is None and args.positions_csv_path is None:
+                raise CasparUsageError(
+                    "onboard requires --csv <path> or --positions-csv <path> alongside --pdf <path>."
+                )
+
+            csv_p = Path(str(args.csv_path)) if args.csv_path is not None else None
+            pos_p = Path(str(args.positions_csv_path)) if args.positions_csv_path is not None else None
+            act_p = Path(str(args.activity_csv_path)) if args.activity_csv_path is not None else None
+            pdf_p = Path(str(args.pdf_path))
+
+            if onb_cmd == "start":
+                new_account: Account | None = None
+                existing_acct_id: str | None = str(args.account) if args.account is not None else None
+                new_acct_flags_used = any(
+                    v is not None
+                    for v in (args.account_id, args.name, args.institution, args.account_type, args.ownership)
+                )
+                if existing_acct_id is not None and new_acct_flags_used:
+                    raise CasparUsageError(
+                        "Cannot combine --account with new-account flags "
+                        "(--account-id, --name, --institution, --type, --ownership)."
+                    )
+                if existing_acct_id is None:
+                    missing = [
+                        flag
+                        for flag, val in (
+                            ("--account-id", args.account_id),
+                            ("--name", args.name),
+                            ("--institution", args.institution),
+                            ("--type", args.account_type),
+                            ("--ownership", args.ownership),
+                        )
+                        if val is None
+                    ]
+                    if missing:
+                        raise CasparUsageError(
+                            "New-account onboarding requires: "
+                            + ", ".join(missing)
+                            + " (or pass --account <existing_account_id>)."
+                        )
+                    try:
+                        new_account = Account(
+                            account_id=str(args.account_id),
+                            name=str(args.name),
+                            institution=str(args.institution),
+                            type=AccountType(str(args.account_type)),
+                            currency=str(args.currency).upper(),
+                            ownership=_parse_ownership_arg(str(args.ownership)),
+                            default_member_attribution=str(args.default_member),
+                            account_identifiers=list(args.identifiers or []),
+                        )
+                    except PydanticValidationError as exc:
+                        raise CasparUsageError(f"Invalid new-account flags:\n{exc}") from exc
+
+                fmt_onb: Literal["zip", "md"] = "md" if args.bundle_format == "md" else "zip"
+                out_p = Path(str(args.output)) if args.output is not None else None
+                info = export_onboard_job(
+                    data_dir,
+                    config,
+                    pdf_path=pdf_p,
+                    existing_account_id=existing_acct_id,
+                    new_account=new_account,
+                    csv_path=csv_p,
+                    positions_csv_path=pos_p,
+                    activity_csv_path=act_p,
+                    bundle_format=fmt_onb,
+                    summary_pages=int(args.summary_pages),
+                    output_path=out_p,
+                )
+                _info(f"Exported onboarding AI job {info.job_id} ({info.job_type.value}): {info.output_path}")
+                _info("  PII redaction enabled (zero raw PDFs attached); single-use local map saved.")
+                _info(
+                    "  Next: paste the bundle into your AI chat, save its JSON response, then run:\n"
+                    "    caspar onboard finish <result.json> --csv <same-csv> --pdf <same-pdf>"
+                )
+                return 0
+
+            if onb_cmd == "finish":
+                fin = apply_onboard_job(
+                    Path(str(args.result_path)),
+                    data_dir,
+                    config,
+                    pdf_path=pdf_p,
+                    csv_path=csv_p,
+                    positions_csv_path=pos_p,
+                    activity_csv_path=act_p,
+                    dry_run=bool(args.dry_run),
+                    force=bool(args.force),
+                )
+                prefix = "[DRY RUN] " if args.dry_run else ""
+                _info(f"{prefix}Onboarding verified ({fin.job_id}) for account {fin.account_id}:")
+                _info(f"  Proof: {fin.reconciliation_summary}")
+                if fin.created_account:
+                    _info(f"  Account config: created {fin.account_id} in config/accounts.yaml")
+                for pth in fin.saved_profiles:
+                    _info(f"  Saved CSV profile: {pth}")
+                for warn in fin.warnings:
+                    _info(f"  Warning: {warn}")
+                _info(
+                    "  Orthogonal guarantee: ledger/caspar.db was NOT written and source files were NOT moved. "
+                    "Ingest the statement normally via `caspar export-ai extract` -> `caspar import-ai` "
+                    "(or `caspar ingest --pdf ...`)."
+                )
+                return 0
+
         if cmd == "ingest":
+            if args.pdf_path is not None:
+                if args.csv_path is not None and args.positions_csv_path is not None:
+                    raise CasparUsageError("Pass either --csv OR --positions-csv alongside --pdf (not both).")
+                if args.csv_path is None and args.positions_csv_path is None:
+                    raise CasparUsageError("Mode 1 manual ingest requires --csv or --positions-csv alongside --pdf.")
+                if args.closing is None:
+                    raise CasparUsageError("Mode 1 manual ingest requires --closing <amount> from the PDF.")
+                if args.period is not None:
+                    p_start, p_end = _parse_period_arg(str(args.period))
+                elif args.as_of_date is not None:
+                    as_of = _parse_date_arg(str(args.as_of_date), "--as-of")
+                    p_start, p_end = as_of, as_of
+                else:
+                    raise CasparUsageError(
+                        "Mode 1 manual ingest requires --period YYYY-MM-DD..YYYY-MM-DD or --as-of YYYY-MM-DD."
+                    )
+
+                anchor = PdfSummaryAnchor(
+                    period_start=p_start,
+                    period_end=p_end,
+                    currency=str(args.currency).upper(),
+                    opening_balance=(
+                        _parse_decimal_arg(str(args.opening), "--opening") if args.opening is not None else None
+                    ),
+                    closing_balance=_parse_decimal_arg(str(args.closing), "--closing"),
+                    total_credits=(
+                        _parse_decimal_arg(str(args.total_credits), "--total-credits")
+                        if args.total_credits is not None
+                        else None
+                    ),
+                    total_debits=(
+                        _parse_decimal_arg(str(args.total_debits), "--total-debits")
+                        if args.total_debits is not None
+                        else None
+                    ),
+                )
+                item = ingest_mode1_manual(
+                    pdf_path=Path(str(args.pdf_path)),
+                    summary=anchor,
+                    data_dir=data_dir,
+                    config=config,
+                    store=store,
+                    csv_path=Path(str(args.csv_path)) if args.csv_path is not None else None,
+                    positions_csv_path=(
+                        Path(str(args.positions_csv_path)) if args.positions_csv_path is not None else None
+                    ),
+                    activity_csv_path=(
+                        Path(str(args.activity_csv_path)) if args.activity_csv_path is not None else None
+                    ),
+                    explicit_profile_id=args.profile,
+                    explicit_positions_profile_id=args.positions_profile,
+                    explicit_activity_profile_id=args.activity_profile,
+                    accept_mismatch=bool(args.accept_mismatch),
+                    dry_run=bool(args.dry_run),
+                )
+                _info(
+                    f"Ingested Mode 1 pair {item.source_file} -> {item.statement_id} "
+                    f"[{item.reconciliation_status.value}, delta={item.reconciliation_delta}]: "
+                    f"+{item.transactions_added} txns ({item.transactions_deduped} deduped), "
+                    f"+{item.holdings_added} holdings, {item.transfers_paired} transfer pair(s), "
+                    f"{item.rule_classified} rule-classified, {item.uncategorized} uncategorized"
+                )
+                for warn in item.warnings:
+                    _info(f"  Warning: {warn}")
+                return 0
+
             target = Path(str(args.path)) if args.path is not None else None
             summary = ingest_path(
                 target,
@@ -349,22 +687,75 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     f"+{item.holdings_added} holdings, {item.transfers_paired} transfer pair(s), "
                     f"{item.rule_classified} rule-classified, {item.uncategorized} uncategorized"
                 )
+                for warn in item.warnings:
+                    _info(f"  Warning: {warn}")
+            for pair in summary.pending_pairs:
+                parts = [pair.pdf_path.name]
+                if pair.csv_path is not None:
+                    parts.append(pair.csv_path.name)
+                if pair.positions_csv_path is not None:
+                    parts.append(pair.positions_csv_path.name)
+                if pair.activity_csv_path is not None:
+                    parts.append(pair.activity_csv_path.name)
+                _info(
+                    f"Mode 1 CSV+PDF pair detected ({', '.join(parts)}) — "
+                    "run `caspar export-ai extract` (or `caspar ingest --pdf ... --closing ...` for zero-AI fast path)."
+                )
             for pdf in summary.pending_pdfs:
                 _info(
-                    f"PDF detected (not heuristically parsed): {pdf.name} — "
-                    "run `caspar export-ai extract` to process via offline AI job."
+                    f"Unpaired PDF detected: {pdf.name} — supply a matching CSV in inbox/ "
+                    "or pass explicit --csv + --pdf flags to `caspar export-ai extract`."
                 )
-            if not summary.committed and not summary.pending_pdfs:
+            if not summary.committed and not summary.pending_pairs and not summary.pending_pdfs:
                 _info("No statements found to ingest.")
             return 0
 
         if cmd == "export-ai":
             job_kind: str = str(args.job_type)
-            fmt: Literal["zip", "md"] = "md" if args.bundle_format == "md" else "zip"
+            default_fmt: Literal["zip", "md"] = "md" if job_kind == "extract" else "zip"
+            fmt: Literal["zip", "md"] = (
+                "md" if args.bundle_format == "md" else ("zip" if args.bundle_format == "zip" else default_fmt)
+            )
             out_p = Path(str(args.output)) if args.output is not None else None
             if job_kind == "extract":
-                pdf_list = [Path(p) for p in args.pdf_files] if args.pdf_files else None
-                info = export_extract_job(data_dir, config, pdf_files=pdf_list, output_path=out_p)
+                explicit_pairs: list[ExplicitMode1Pair] | None = None
+                if (
+                    args.pdf_path is not None
+                    or args.csv_path is not None
+                    or args.positions_csv_path is not None
+                    or args.activity_csv_path is not None
+                ):
+                    if args.pdf_path is None:
+                        raise CasparUsageError(
+                            "Explicit Mode 1 extract requires --pdf alongside --csv/--positions-csv."
+                        )
+                    if args.csv_path is not None and args.positions_csv_path is not None:
+                        raise CasparUsageError("Pass either --csv OR --positions-csv (not both).")
+                    if args.csv_path is None and args.positions_csv_path is None:
+                        raise CasparUsageError("Explicit Mode 1 extract requires --csv or --positions-csv with --pdf.")
+                    explicit_pairs = [
+                        ExplicitMode1Pair(
+                            pdf_path=Path(str(args.pdf_path)),
+                            csv_path=Path(str(args.csv_path)) if args.csv_path is not None else None,
+                            positions_csv_path=(
+                                Path(str(args.positions_csv_path)) if args.positions_csv_path is not None else None
+                            ),
+                            activity_csv_path=(
+                                Path(str(args.activity_csv_path)) if args.activity_csv_path is not None else None
+                            ),
+                            csv_profile_id=args.profile,
+                            positions_profile_id=args.positions_profile,
+                            activity_profile_id=args.activity_profile,
+                        )
+                    ]
+                info = export_extract_job(
+                    data_dir,
+                    config,
+                    explicit_pairs=explicit_pairs,
+                    bundle_format=fmt,
+                    summary_pages=int(args.summary_pages),
+                    output_path=out_p,
+                )
             elif job_kind == "categorize":
                 info = export_categorize_job(
                     data_dir, config, store, month=args.month, bundle_format=fmt, output_path=out_p
@@ -389,12 +780,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 _info(f"No items require {job_kind}; nothing exported.")
                 return 0
             _info(f"Exported AI job {info.job_id} ({info.job_type.value}): {info.output_path}")
-            _info(f"  Items: {info.item_count} (PII redaction enabled; single-use local map saved)")
-            if info.pdf_warning:
-                _info(
-                    "  Privacy reminder: metadata is redacted, but attached raw PDFs may still "
-                    "visually contain names or account numbers printed by your institution."
-                )
+            _info(
+                f"  Items: {info.item_count} "
+                "(PII redaction enabled; zero raw PDFs attached; single-use local map saved)"
+            )
             return 0
 
         if cmd == "import-ai":

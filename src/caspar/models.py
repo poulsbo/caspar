@@ -149,9 +149,15 @@ class CategoryKind(StrEnum):
 
 class SourceFormat(StrEnum):
     CSV = "csv"
+    CSV_PDF_PAIR = "csv_pdf_pair"
     OFX = "ofx"
     QFX = "qfx"
     PDF_AI = "pdf_ai"
+
+
+class CsvProfileKind(StrEnum):
+    TRANSACTIONS = "transactions"
+    HOLDINGS = "holdings"
 
 
 class ReconciliationStatus(StrEnum):
@@ -210,6 +216,7 @@ class LifeEventType(StrEnum):
 
 
 class AiJobType(StrEnum):
+    ONBOARD_ACCOUNT = "onboard_account"
     EXTRACT_STATEMENT = "extract_statement"
     CATEGORIZE_BATCH = "categorize_batch"
     RECONCILE_STATEMENT = "reconcile_statement"
@@ -440,16 +447,41 @@ class FxRatesConfig(StrictModel):
     fx_rates: list[FxRate] = Field(default_factory=list)
 
 
+def _check_regex_list(patterns: list[str], field_name: str) -> None:
+    for pat in patterns:
+        try:
+            re.compile(pat)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex in {field_name}: {pat!r} ({exc})") from exc
+
+
+def _check_optional_regex(pattern: str | None, field_name: str) -> None:
+    if pattern is not None:
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex in {field_name}: {pattern!r} ({exc})") from exc
+
+
 class CsvProfile(StrictModel):
     profile_id: SlugId
-    account_id: SlugId
+    kind: CsvProfileKind = CsvProfileKind.TRANSACTIONS
+    account_id: SlugId | None = None
+    account_column: str | None = None
     filename_patterns: list[str] = Field(min_length=1)
     delimiter: str = ","
     skip_rows: int = Field(default=0, ge=0)
     has_header: bool = True
-    date_column: str = Field(min_length=1)
+    header_row_pattern: str | None = None
+    stop_at_blank_row: bool = False
+    stop_row_pattern: str | None = None
+    table_section: int | None = Field(default=None, ge=1)
+    ignore_row_patterns: list[str] = Field(default_factory=list)
+    # Transaction CSV columns (kind == transactions)
+    date_column: str | None = None
     date_format: str = "%Y-%m-%d"
-    description_column: str = Field(min_length=1)
+    date_extract_regex: str | None = None
+    description_column: str | None = None
     amount_column: str | None = None
     negate_amount: bool = False
     debit_column: str | None = None
@@ -460,18 +492,53 @@ class CsvProfile(StrictModel):
     currency_column: str | None = None
     opening_balance_column: str | None = None
     closing_balance_column: str | None = None
-    ignore_row_patterns: list[str] = Field(default_factory=list)
+    transfer_row_patterns: list[str] = Field(default_factory=list)
+    # Brokerage Positions / Holdings CSV columns (kind == holdings)
+    symbol_column: str | None = None
+    name_column: str | None = None
+    quantity_column: str | None = None
+    unit_price_column: str | None = None
+    market_value_column: str | None = None
+    asset_class_column: str | None = None
+    cash_row_patterns: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _validate_amount_columns(self) -> Self:
-        has_single = self.amount_column is not None
-        has_split = self.debit_column is not None and self.credit_column is not None
-        if has_single == has_split:
-            raise ValueError("CSV profile must specify either amount_column OR both debit_column and credit_column")
+    def _validate_profile(self) -> Self:
+        has_acct_id = self.account_id is not None
+        has_acct_col = self.account_column is not None
+        if has_acct_id == has_acct_col:
+            raise ValueError("CSV profile must specify either account_id OR account_column (not both)")
+
+        _check_optional_regex(self.header_row_pattern, "header_row_pattern")
+        _check_optional_regex(self.stop_row_pattern, "stop_row_pattern")
+        _check_optional_regex(self.date_extract_regex, "date_extract_regex")
+        _check_regex_list(self.ignore_row_patterns, "ignore_row_patterns")
+        _check_regex_list(self.transfer_row_patterns, "transfer_row_patterns")
+        _check_regex_list(self.cash_row_patterns, "cash_row_patterns")
+
+        if self.kind == CsvProfileKind.TRANSACTIONS:
+            if not self.date_column or not self.description_column:
+                raise ValueError("Transactions CSV profile must specify date_column and description_column")
+            has_single = self.amount_column is not None
+            has_split = self.debit_column is not None and self.credit_column is not None
+            if has_single == has_split:
+                raise ValueError("CSV profile must specify either amount_column OR both debit_column and credit_column")
+        else:
+            if not self.symbol_column or not self.quantity_column or not self.market_value_column:
+                raise ValueError(
+                    "Holdings CSV profile must specify symbol_column, quantity_column, and market_value_column"
+                )
         return self
 
 
 # --- Ledger Records (Stored in SQLite) ---
+
+
+class CompanionFile(StrictModel):
+    """Archived companion file metadata (e.g., paired PDF or companion Activity CSV in Mode 1)."""
+
+    path: str = Field(min_length=1)
+    sha256: str = Field(min_length=64, max_length=64)
 
 
 class StatementRecord(StrictModel):
@@ -480,11 +547,14 @@ class StatementRecord(StrictModel):
     source_file: str = Field(min_length=1)
     source_format: SourceFormat
     file_sha256: str = Field(min_length=64, max_length=64)
+    companion_files: list[CompanionFile] = Field(default_factory=list)
     period_start: date
     period_end: date
     currency: ValidCurrency
     opening_balance: ExactDecimal | None = None
     closing_balance: ExactDecimal | None = None
+    total_credits: ExactDecimal | None = None
+    total_debits: ExactDecimal | None = None
     reconciliation_status: ReconciliationStatus
     reconciliation_delta: ExactDecimal = Decimal("0.00")
     provenance: str = Field(min_length=1)
@@ -565,10 +635,11 @@ class ParsedTransaction(StrictModel):
     settled_usd_amount: ExactDecimal | None = None
     card_member_hint: str | None = None
     running_balance: ExactDecimal | None = None
+    is_profile_transfer: bool = False
 
 
 class ParsedHolding(StrictModel):
-    """Canonical holding parsed from OFX/QFX or AI extraction."""
+    """Canonical holding parsed from Positions CSV, OFX/QFX, or AI extraction."""
 
     symbol: str = Field(min_length=1)
     name: str = Field(min_length=1)
@@ -586,17 +657,88 @@ class ParsedStatement(StrictModel):
     source_file: str = Field(min_length=1)
     source_format: SourceFormat
     file_sha256: str = Field(min_length=64, max_length=64)
+    companion_files: list[CompanionFile] = Field(default_factory=list)
     period_start: date
     period_end: date
     currency: ValidCurrency
     opening_balance: ExactDecimal | None = None
     closing_balance: ExactDecimal | None = None
+    total_credits: ExactDecimal | None = None
+    total_debits: ExactDecimal | None = None
     transactions: list[ParsedTransaction] = Field(default_factory=list)
     holdings: list[ParsedHolding] = Field(default_factory=list)
     provenance: str = Field(min_length=1)
 
 
 # --- AI Job Result Contracts (Strict Validation + JSON Schema Export) ---
+
+
+class PdfSummaryAnchor(StrictModel):
+    """Authoritative summary values extracted from a digital PDF's summary pages."""
+
+    period_start: date
+    period_end: date
+    currency: ValidCurrency
+    opening_balance: ExactDecimal | None = None
+    closing_balance: ExactDecimal | None = None
+    total_credits: ExactDecimal | None = None
+    total_debits: ExactDecimal | None = None
+
+    @model_validator(mode="after")
+    def _check_dates(self) -> Self:
+        if self.period_start > self.period_end:
+            raise ValueError("period_start must be <= period_end")
+        return self
+
+
+class OnboardCsvProfileProposal(StrictModel):
+    """AI-proposed declarative CSV profile linked to a sampled CSV alias in onboard_account."""
+
+    csv_alias: str = Field(min_length=1)
+    profile_id: SlugId
+    kind: CsvProfileKind = CsvProfileKind.TRANSACTIONS
+    account_column: str | None = None
+    filename_patterns: list[str] = Field(min_length=1)
+    delimiter: str = ","
+    skip_rows: int = Field(default=0, ge=0)
+    has_header: bool = True
+    header_row_pattern: str | None = None
+    stop_at_blank_row: bool = False
+    stop_row_pattern: str | None = None
+    table_section: int | None = Field(default=None, ge=1)
+    ignore_row_patterns: list[str] = Field(default_factory=list)
+    date_column: str | None = None
+    date_format: str = "%Y-%m-%d"
+    date_extract_regex: str | None = None
+    description_column: str | None = None
+    amount_column: str | None = None
+    negate_amount: bool = False
+    debit_column: str | None = None
+    credit_column: str | None = None
+    category_hint_column: str | None = None
+    card_member_column: str | None = None
+    running_balance_column: str | None = None
+    currency_column: str | None = None
+    opening_balance_column: str | None = None
+    closing_balance_column: str | None = None
+    transfer_row_patterns: list[str] = Field(default_factory=list)
+    symbol_column: str | None = None
+    name_column: str | None = None
+    quantity_column: str | None = None
+    unit_price_column: str | None = None
+    market_value_column: str | None = None
+    asset_class_column: str | None = None
+    cash_row_patterns: list[str] = Field(default_factory=list)
+
+
+class OnboardAccountResult(StrictModel):
+    """Strict result schema returned by AI chat for `caspar onboard finish`."""
+
+    job_id: str = Field(min_length=1)
+    job_type: Literal[AiJobType.ONBOARD_ACCOUNT] = AiJobType.ONBOARD_ACCOUNT
+    account_token: str = Field(min_length=1)
+    csv_profiles: list[OnboardCsvProfileProposal] = Field(min_length=1)
+    pdf_summary: PdfSummaryAnchor
 
 
 class ExtractedTransactionItem(StrictModel):
@@ -620,15 +762,26 @@ class ExtractedHoldingItem(StrictModel):
 
 
 class ExtractedStatementItem(StrictModel):
-    source_file: str = Field(min_length=1)
+    pair_id: str | None = None
+    source_file: str | None = None
     account_token: str = Field(min_length=1)
     period_start: date
     period_end: date
     currency: ValidCurrency
     opening_balance: ExactDecimal | None = None
     closing_balance: ExactDecimal | None = None
+    total_credits: ExactDecimal | None = None
+    total_debits: ExactDecimal | None = None
     holdings: list[ExtractedHoldingItem] = Field(default_factory=list)
     transactions: list[ExtractedTransactionItem] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _check_source_ref(self) -> Self:
+        if not self.pair_id and not self.source_file:
+            raise ValueError("ExtractedStatementItem must specify pair_id (Mode 1) or source_file")
+        if self.period_start > self.period_end:
+            raise ValueError("period_start must be <= period_end")
+        return self
 
 
 class ExtractStatementResult(StrictModel):

@@ -15,6 +15,7 @@ from caspar.models import (
     BalanceSnapshot,
     BalanceSource,
     CasparError,
+    CompanionFile,
     HoldingSnapshot,
     PriceSource,
     ReconciliationStatus,
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
     from pathlib import Path
 
-SCHEMA_VERSION: Final[int] = 1
+SCHEMA_VERSION: Final[int] = 2
 
 _DDL: Final[str] = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -43,11 +44,14 @@ CREATE TABLE IF NOT EXISTS statements (
     source_file TEXT NOT NULL,
     source_format TEXT NOT NULL,
     file_sha256 TEXT NOT NULL UNIQUE,
+    companion_files_json TEXT NOT NULL DEFAULT '[]',
     period_start TEXT NOT NULL,
     period_end TEXT NOT NULL,
     currency TEXT NOT NULL,
     opening_balance TEXT,
     closing_balance TEXT,
+    total_credits TEXT,
+    total_debits TEXT,
     reconciliation_status TEXT NOT NULL,
     reconciliation_delta TEXT NOT NULL,
     provenance TEXT NOT NULL,
@@ -182,17 +186,26 @@ def _req_bool(row: sqlite3.Row, col: str) -> bool:
 
 
 def _row_to_statement(row: sqlite3.Row) -> StatementRecord:
+    raw_comp_json = _opt_str(row, "companion_files_json") or "[]"
+    raw_comp: object = json.loads(raw_comp_json)
+    companions: list[CompanionFile] = []
+    if isinstance(raw_comp, list):
+        for item in raw_comp:
+            companions.append(CompanionFile.model_validate(item))
     return StatementRecord(
         statement_id=_req_str(row, "statement_id"),
         account_id=_req_str(row, "account_id"),
         source_file=_req_str(row, "source_file"),
         source_format=SourceFormat(_req_str(row, "source_format")),
         file_sha256=_req_str(row, "file_sha256"),
+        companion_files=companions,
         period_start=date.fromisoformat(_req_str(row, "period_start")),
         period_end=date.fromisoformat(_req_str(row, "period_end")),
         currency=_req_str(row, "currency"),
         opening_balance=_opt_dec(row, "opening_balance"),
         closing_balance=_opt_dec(row, "closing_balance"),
+        total_credits=_opt_dec(row, "total_credits"),
+        total_debits=_opt_dec(row, "total_debits"),
         reconciliation_status=ReconciliationStatus(_req_str(row, "reconciliation_status")),
         reconciliation_delta=_req_dec(row, "reconciliation_delta"),
         provenance=_req_str(row, "provenance"),
@@ -282,7 +295,22 @@ class LedgerStore:
                 )
             else:
                 found = int(_req_str(existing, "value"))
-                if found != SCHEMA_VERSION:
+                if found == 1:
+                    col_rows = conn.execute("PRAGMA table_info(statements)").fetchall()
+                    existing_cols = {str(r["name"]) for r in col_rows}
+                    if "companion_files_json" not in existing_cols:
+                        conn.execute(
+                            "ALTER TABLE statements ADD COLUMN companion_files_json TEXT NOT NULL DEFAULT '[]'"
+                        )
+                    if "total_credits" not in existing_cols:
+                        conn.execute("ALTER TABLE statements ADD COLUMN total_credits TEXT")
+                    if "total_debits" not in existing_cols:
+                        conn.execute("ALTER TABLE statements ADD COLUMN total_debits TEXT")
+                    conn.execute(
+                        "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'",
+                        (str(SCHEMA_VERSION),),
+                    )
+                elif found != SCHEMA_VERSION:
                     raise CasparError(f"Unsupported caspar.db schema version {found} (expected {SCHEMA_VERSION})")
 
     def _connect(self) -> sqlite3.Connection:
@@ -338,7 +366,18 @@ class LedgerStore:
                 "SELECT 1 FROM statements WHERE file_sha256 = ?",
                 (file_sha256,),
             ).fetchone()
-            return row is not None
+            if row is not None:
+                return True
+            comp_rows = conn.execute("SELECT companion_files_json FROM statements").fetchall()
+            for comp_row in comp_rows:
+                raw_json = _opt_str(comp_row, "companion_files_json") or "[]"
+                if file_sha256 in raw_json:
+                    parsed_list: object = json.loads(raw_json)
+                    if isinstance(parsed_list, list):
+                        for item in parsed_list:
+                            if isinstance(item, dict) and item.get("sha256") == file_sha256:
+                                return True
+            return False
         finally:
             conn.close()
 
@@ -499,13 +538,18 @@ class LedgerStore:
         holdings: Sequence[HoldingSnapshot],
         transactions: Sequence[TransactionRecord],
     ) -> None:
+        companions_json = json.dumps(
+            [c.model_dump(mode="json") for c in statement.companion_files],
+            sort_keys=True,
+        )
         conn.execute(
             """
             INSERT INTO statements (
                 statement_id, account_id, source_file, source_format, file_sha256,
-                period_start, period_end, currency, opening_balance, closing_balance,
+                companion_files_json, period_start, period_end, currency,
+                opening_balance, closing_balance, total_credits, total_debits,
                 reconciliation_status, reconciliation_delta, provenance, ingested_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 statement.statement_id,
@@ -513,11 +557,14 @@ class LedgerStore:
                 statement.source_file,
                 statement.source_format.value,
                 statement.file_sha256,
+                companions_json,
                 statement.period_start.isoformat(),
                 statement.period_end.isoformat(),
                 statement.currency,
                 _dec_to_text(statement.opening_balance),
                 _dec_to_text(statement.closing_balance),
+                _dec_to_text(statement.total_credits),
+                _dec_to_text(statement.total_debits),
                 statement.reconciliation_status.value,
                 _dec_to_text(statement.reconciliation_delta) or "0",
                 statement.provenance,
@@ -547,6 +594,8 @@ class LedgerStore:
             UPDATE statements SET
                 opening_balance = ?,
                 closing_balance = ?,
+                total_credits = ?,
+                total_debits = ?,
                 reconciliation_status = ?,
                 reconciliation_delta = ?,
                 provenance = ?
@@ -555,6 +604,8 @@ class LedgerStore:
             (
                 _dec_to_text(statement.opening_balance),
                 _dec_to_text(statement.closing_balance),
+                _dec_to_text(statement.total_credits),
+                _dec_to_text(statement.total_debits),
                 statement.reconciliation_status.value,
                 _dec_to_text(statement.reconciliation_delta) or "0",
                 statement.provenance,

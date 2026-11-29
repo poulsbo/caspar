@@ -7,6 +7,7 @@ import fnmatch
 import io
 import re
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Final
@@ -16,6 +17,7 @@ from caspar.models import (
     AssetClass,
     CasparError,
     CsvProfile,
+    CsvProfileKind,
     ParsedHolding,
     ParsedStatement,
     ParsedTransaction,
@@ -30,46 +32,100 @@ if TYPE_CHECKING:
 
 _OFX_DATE_RE: Final[re.Pattern[str]] = re.compile(r"^(\d{4})(\d{2})(\d{2})")
 _SGML_LEAF_RE: Final[re.Pattern[str]] = re.compile(r"<([A-Za-z0-9_.]+)>([^<\r\n]+)(?=\r?\n|\s*<|$)")
+_SCHWAB_AS_OF_RE: Final[re.Pattern[str]] = re.compile(r"\s+as\s+of\s+.*$", re.IGNORECASE)
+_PLACEHOLDER_CELLS: Final[frozenset[str]] = frozenset({"", "--", "-", "n/a", "na", "null", "none"})
 
 
-def _clean_money_str(raw: str) -> Decimal:
-    cleaned = raw.strip().replace(",", "").replace("$", "").replace("€", "").replace("£", "")
+@dataclass(frozen=True, slots=True)
+class DiscoveredMode1Pair:
+    """Auto-discovered Mode 1 CSV + PDF pair sharing a stem in inbox/."""
+
+    stem: str
+    pdf_path: Path
+    csv_path: Path | None = None
+    positions_csv_path: Path | None = None
+    activity_csv_path: Path | None = None
+
+
+def _clean_optional_money_str(raw: str) -> Decimal | None:
+    """Normalize a monetary/numeric CSV cell, returning None for empty/placeholder cells."""
+    stripped = raw.strip()
+    if stripped.lower() in _PLACEHOLDER_CELLS:
+        return None
+    cleaned = stripped.replace(",", "").replace("$", "").replace("€", "").replace("£", "").replace(" ", "")
     if cleaned.startswith("(") and cleaned.endswith(")"):
         cleaned = "-" + cleaned[1:-1]
-    if not cleaned:
-        return Decimal("0")
+    elif cleaned.endswith("-"):
+        cleaned = "-" + cleaned[:-1]
+    if cleaned.startswith("+"):
+        cleaned = cleaned[1:]
+    if not cleaned or cleaned.lower() in _PLACEHOLDER_CELLS:
+        return None
     try:
         val = Decimal(cleaned)
     except InvalidOperation as exc:
-        raise CasparError(f"Invalid monetary amount {raw!r}") from exc
+        raise CasparError(f"Invalid monetary/numeric value {raw!r}") from exc
     if not val.is_finite():
-        raise CasparError(f"Non-finite monetary amount {raw!r}")
+        raise CasparError(f"Non-finite monetary/numeric value {raw!r}")
     return val
+
+
+def _clean_money_str(raw: str) -> Decimal:
+    val = _clean_optional_money_str(raw)
+    return Decimal("0") if val is None else val
+
+
+def _map_asset_class(raw: str | None, *, is_cash: bool = False) -> AssetClass:
+    if is_cash:
+        return AssetClass.CASH
+    if not raw:
+        return AssetClass.OTHER
+    low = raw.strip().lower()
+    if "cash" in low or "money market" in low or "sweep" in low:
+        return AssetClass.CASH
+    if "etf" in low or "exchange traded" in low:
+        return AssetClass.ETF
+    if "mutual" in low or "index fund" in low:
+        return AssetClass.MUTUAL_FUND
+    if "bond" in low or "fixed income" in low or "treasury" in low:
+        return AssetClass.BOND
+    if "stock" in low or "equity" in low or "equities" in low or "common" in low:
+        return AssetClass.EQUITY
+    return AssetClass.OTHER
 
 
 def match_csv_profile(
     csv_path: Path,
     profiles: Sequence[CsvProfile],
     explicit_profile_id: str | None = None,
+    *,
+    required_kind: CsvProfileKind | None = None,
 ) -> CsvProfile:
     """Match a CSV file to exactly one profile; fail loudly on zero or multiple matches."""
     if explicit_profile_id is not None:
         for prof in profiles:
             if prof.profile_id == explicit_profile_id:
+                if required_kind is not None and prof.kind != required_kind:
+                    raise CasparError(
+                        f"CSV profile {prof.profile_id!r} has kind={prof.kind.value!r}, "
+                        f"expected {required_kind.value!r}"
+                    )
                 return prof
         raise CasparError(f"Unknown CSV profile: {explicit_profile_id!r}")
 
+    candidates = [p for p in profiles if required_kind is None or p.kind == required_kind]
     filename = csv_path.name
     matched: list[CsvProfile] = []
-    for prof in profiles:
+    for prof in candidates:
         for pattern in prof.filename_patterns:
             if fnmatch.fnmatch(filename, pattern) or _regex_matches(pattern, filename):
                 matched.append(prof)
                 break
 
     if not matched:
+        kind_note = f" (kind={required_kind.value})" if required_kind is not None else ""
         raise CasparError(
-            f"No CSV profile matched {filename!r}. Add a profile under config/csv_profiles/ "
+            f"No CSV profile{kind_note} matched {filename!r}. Add a profile under config/csv_profiles/ "
             "or pass --profile <profile_id>."
         )
     if len(matched) > 1:
@@ -90,24 +146,137 @@ def _regex_matches(pattern: str, text: str) -> bool:
         return False
 
 
-def parse_csv_statement(
+def _split_non_empty_sections(lines: Sequence[str]) -> list[list[str]]:
+    """Split a CSV file into blank-line-separated non-empty table blocks (e.g. Vanguard dual-table CSV)."""
+    sections: list[list[str]] = []
+    current: list[str] = []
+    for line in lines:
+        if not line.strip() or not line.replace(",", "").strip():
+            if current:
+                sections.append(current)
+                current = []
+        else:
+            current.append(line)
+    if current:
+        sections.append(current)
+    return sections
+
+
+def _extract_csv_table_lines(text: str, profile: CsvProfile, filename: str) -> list[str]:
+    """Slice raw CSV lines according to profile framing (table_section, skip_rows, header/stop patterns)."""
+    all_lines = text.splitlines()
+
+    if profile.table_section is not None:
+        sections = _split_non_empty_sections(all_lines)
+        if profile.table_section > len(sections):
+            raise CasparError(
+                f"CSV {filename!r} has only {len(sections)} non-empty table section(s), "
+                f"cannot select table_section={profile.table_section} for profile {profile.profile_id!r}"
+            )
+        lines = list(sections[profile.table_section - 1])
+    else:
+        lines = all_lines[profile.skip_rows :] if profile.skip_rows > 0 else list(all_lines)
+
+    if profile.header_row_pattern is not None:
+        pat = re.compile(profile.header_row_pattern)
+        start_idx: int | None = None
+        for idx, line in enumerate(lines):
+            if pat.search(line):
+                start_idx = idx
+                break
+        if start_idx is None:
+            raise CasparError(
+                f"CSV {filename!r} did not match header_row_pattern {profile.header_row_pattern!r} "
+                f"for profile {profile.profile_id!r}"
+            )
+        lines = lines[start_idx:]
+    else:
+        # Strip leading blank lines so csv.DictReader sees the header row cleanly
+        while lines and not lines[0].strip():
+            lines.pop(0)
+
+    if not lines:
+        return []
+
+    stop_re = re.compile(profile.stop_row_pattern, re.IGNORECASE) if profile.stop_row_pattern is not None else None
+    result: list[str] = [lines[0]]
+    for line in lines[1:]:
+        is_blank = not line.strip() or not line.replace(profile.delimiter, "").strip()
+        if profile.stop_at_blank_row and is_blank:
+            break
+        if stop_re is not None and stop_re.search(line):
+            break
+        result.append(line)
+    return result
+
+
+def _parse_csv_date(raw_date: str, profile: CsvProfile, filename: str, row_num: int) -> date:
+    cleaned = raw_date.strip()
+    if profile.date_extract_regex is not None:
+        match = re.search(profile.date_extract_regex, cleaned)
+        if match is None:
+            raise CasparError(
+                f"CSV {filename}:{row_num}: date {raw_date!r} did not match "
+                f"date_extract_regex {profile.date_extract_regex!r}"
+            )
+        cleaned = match.group(1) if match.lastindex else match.group(0)
+    else:
+        cleaned = _SCHWAB_AS_OF_RE.sub("", cleaned).strip()
+
+    try:
+        return datetime.strptime(cleaned, profile.date_format).date()
+    except ValueError as exc:
+        raise CasparError(
+            f"CSV {filename}:{row_num}: date {raw_date!r} (normalized {cleaned!r}) "
+            f"does not match {profile.date_format!r}"
+        ) from exc
+
+
+def _resolve_account_from_cell(raw_acct: str, config: WorkspaceConfig, filename: str, row_num: int) -> Account:
+    cleaned = raw_acct.strip()
+    if not cleaned:
+        raise CasparError(f"CSV {filename}:{row_num}: empty account_column cell")
+    low = cleaned.lower()
+    matched: list[Account] = []
+    for acct in config.accounts.accounts:
+        if acct.account_id.lower() == low or acct.name.lower() == low:
+            matched.append(acct)
+            continue
+        for ident in acct.account_identifiers:
+            if ident.strip() and (ident.strip().lower() == low or ident.strip().lower() in low):
+                matched.append(acct)
+                break
+    if not matched:
+        raise CasparError(
+            f"CSV {filename}:{row_num}: account value {cleaned!r} did not match any configured account "
+            "or account_identifiers in config/accounts.yaml"
+        )
+    if len(matched) > 1:
+        ids = ", ".join(a.account_id for a in matched)
+        raise CasparError(
+            f"CSV {filename}:{row_num}: account value {cleaned!r} ambiguously matched multiple accounts ({ids})"
+        )
+    return matched[0]
+
+
+def _parse_csv_transactions_rows(
+    reader: csv.DictReader[str],
     csv_path: Path,
     profile: CsvProfile,
-    account: Account,
-) -> ParsedStatement:
-    """Parse a bank or credit-card CSV statement using a declarative CsvProfile."""
-    raw_bytes = csv_path.read_bytes()
-    sha256 = compute_file_sha256(raw_bytes)
-    text = raw_bytes.decode("utf-8-sig")
-    lines = text.splitlines()
-    if profile.skip_rows > 0:
-        lines = lines[profile.skip_rows :]
-
-    reader = csv.DictReader(io.StringIO("\n".join(lines)), delimiter=profile.delimiter)
+    fixed_account: Account | None,
+    config: WorkspaceConfig | None,
+    sha256: str,
+    *,
+    allow_empty: bool = False,
+) -> list[ParsedStatement]:
+    assert profile.date_column is not None
+    assert profile.description_column is not None
     if reader.fieldnames is None:
         raise CasparError(f"CSV file {csv_path.name!r} has no header row")
 
     required_cols = [profile.date_column, profile.description_column]
+    if profile.account_column is not None:
+        required_cols.append(profile.account_column)
     if profile.amount_column is not None:
         required_cols.append(profile.amount_column)
     if profile.debit_column is not None:
@@ -121,13 +290,20 @@ def parse_csv_statement(
             f"{', '.join(missing_cols)}"
         )
 
-    txns: list[ParsedTransaction] = []
-    opening_bal: Decimal | None = None
-    closing_bal: Decimal | None = None
-    last_running_bal: Decimal | None = None
+    transfer_res = [re.compile(pat, re.IGNORECASE) for pat in profile.transfer_row_patterns]
+
+    txns_by_acct: dict[str, list[ParsedTransaction]] = {}
+    accounts_seen: dict[str, Account] = {}
+    opening_by_acct: dict[str, Decimal | None] = {}
+    closing_by_acct: dict[str, Decimal | None] = {}
+    last_running_by_acct: dict[str, Decimal | None] = {}
+
+    if fixed_account is not None:
+        accounts_seen[fixed_account.account_id] = fixed_account
+        txns_by_acct[fixed_account.account_id] = []
 
     for row_num, row in enumerate(reader, start=profile.skip_rows + 2):
-        joined = " ".join(v or "" for v in row.values())
+        joined = " ".join(v or "" for v in row.values() if isinstance(v, str))
         if not joined.strip():
             continue
         if any(re.search(pat, joined, re.IGNORECASE) for pat in profile.ignore_row_patterns):
@@ -136,14 +312,19 @@ def parse_csv_statement(
         raw_date = (row.get(profile.date_column) or "").strip()
         if not raw_date:
             continue
-        try:
-            posted_date = datetime.strptime(raw_date, profile.date_format).date()
-        except ValueError as exc:
-            raise CasparError(
-                f"CSV {csv_path.name}:{row_num}: date {raw_date!r} does not match {profile.date_format!r}"
-            ) from exc
 
+        if fixed_account is not None:
+            account = fixed_account
+        else:
+            if config is None or profile.account_column is None:
+                raise CasparError(f"Multi-account CSV profile {profile.profile_id!r} requires workspace config")
+            account = _resolve_account_from_cell(row.get(profile.account_column) or "", config, csv_path.name, row_num)
+            accounts_seen[account.account_id] = account
+            txns_by_acct.setdefault(account.account_id, [])
+
+        posted_date = _parse_csv_date(raw_date, profile, csv_path.name, row_num)
         desc = (row.get(profile.description_column) or "").strip()
+
         if profile.amount_column is not None:
             amount = _clean_money_str(row.get(profile.amount_column) or "")
             if profile.negate_amount:
@@ -168,21 +349,25 @@ def parse_csv_statement(
         running_bal: Decimal | None = None
         if profile.running_balance_column is not None:
             raw_rb = (row.get(profile.running_balance_column) or "").strip()
-            if raw_rb:
-                running_bal = _clean_money_str(raw_rb)
-                last_running_bal = running_bal
+            running_bal = _clean_optional_money_str(raw_rb)
+            if running_bal is not None:
+                last_running_by_acct[account.account_id] = running_bal
 
-        if profile.opening_balance_column is not None and opening_bal is None:
+        if profile.opening_balance_column is not None and opening_by_acct.get(account.account_id) is None:
             raw_ob = (row.get(profile.opening_balance_column) or "").strip()
-            if raw_ob:
-                opening_bal = _clean_money_str(raw_ob)
+            ob_val = _clean_optional_money_str(raw_ob)
+            if ob_val is not None:
+                opening_by_acct[account.account_id] = ob_val
 
         if profile.closing_balance_column is not None:
             raw_cb = (row.get(profile.closing_balance_column) or "").strip()
-            if raw_cb:
-                closing_bal = _clean_money_str(raw_cb)
+            cb_val = _clean_optional_money_str(raw_cb)
+            if cb_val is not None:
+                closing_by_acct[account.account_id] = cb_val
 
-        txns.append(
+        is_profile_transfer = any(rx.search(desc) or rx.search(joined) for rx in transfer_res)
+
+        txns_by_acct[account.account_id].append(
             ParsedTransaction(
                 posted_date=posted_date,
                 amount=amount,
@@ -191,31 +376,304 @@ def parse_csv_statement(
                 normalized_merchant=normalize_merchant(desc),
                 card_member_hint=card_hint,
                 running_balance=running_bal,
+                is_profile_transfer=is_profile_transfer,
             )
         )
 
-    if not txns:
-        raise CasparError(f"CSV file {csv_path.name!r} contained zero parseable transactions")
+    statements: list[ParsedStatement] = []
+    for acct_id in sorted(accounts_seen.keys()):
+        account = accounts_seen[acct_id]
+        txns = txns_by_acct.get(acct_id, [])
+        if not txns and not allow_empty:
+            raise CasparError(f"CSV file {csv_path.name!r} contained zero parseable transactions")
 
-    if closing_bal is None and last_running_bal is not None:
-        closing_bal = last_running_bal
+        closing_bal = closing_by_acct.get(acct_id)
+        if closing_bal is None and last_running_by_acct.get(acct_id) is not None:
+            closing_bal = last_running_by_acct[acct_id]
 
-    period_start = min(t.posted_date for t in txns)
-    period_end = max(t.posted_date for t in txns)
-    return ParsedStatement(
-        account_id=account.account_id,
-        source_file=csv_path.name,
-        source_format=SourceFormat.CSV,
-        file_sha256=sha256,
-        period_start=period_start,
-        period_end=period_end,
-        currency=account.currency,
-        opening_balance=opening_bal,
-        closing_balance=closing_bal,
-        transactions=txns,
-        holdings=[],
-        provenance=f"csv-profile:{profile.profile_id}",
+        today_fallback = date.today()
+        period_start = min((t.posted_date for t in txns), default=today_fallback)
+        period_end = max((t.posted_date for t in txns), default=today_fallback)
+        statements.append(
+            ParsedStatement(
+                account_id=account.account_id,
+                source_file=csv_path.name,
+                source_format=SourceFormat.CSV,
+                file_sha256=sha256,
+                period_start=period_start,
+                period_end=period_end,
+                currency=account.currency,
+                opening_balance=opening_by_acct.get(acct_id),
+                closing_balance=closing_bal,
+                transactions=txns,
+                holdings=[],
+                provenance=f"csv-profile:{profile.profile_id}",
+            )
+        )
+    return statements
+
+
+def _parse_csv_holdings_rows(
+    reader: csv.DictReader[str],
+    csv_path: Path,
+    profile: CsvProfile,
+    fixed_account: Account | None,
+    config: WorkspaceConfig | None,
+    sha256: str,
+    *,
+    as_of_date: date | None = None,
+) -> list[ParsedStatement]:
+    assert profile.symbol_column is not None
+    assert profile.quantity_column is not None
+    assert profile.market_value_column is not None
+    if reader.fieldnames is None:
+        raise CasparError(f"CSV file {csv_path.name!r} has no header row")
+
+    required_cols = [profile.symbol_column, profile.quantity_column, profile.market_value_column]
+    if profile.account_column is not None:
+        required_cols.append(profile.account_column)
+    missing_cols = [col for col in required_cols if col not in reader.fieldnames]
+    if missing_cols:
+        raise CasparError(
+            f"Holdings CSV {csv_path.name!r} missing expected columns for profile {profile.profile_id!r}: "
+            f"{', '.join(missing_cols)}"
+        )
+
+    cash_res = [re.compile(pat, re.IGNORECASE) for pat in profile.cash_row_patterns]
+    holdings_by_acct: dict[str, list[ParsedHolding]] = {}
+    accounts_seen: dict[str, Account] = {}
+    if fixed_account is not None:
+        accounts_seen[fixed_account.account_id] = fixed_account
+        holdings_by_acct[fixed_account.account_id] = []
+
+    for row_num, row in enumerate(reader, start=profile.skip_rows + 2):
+        joined = " ".join(v or "" for v in row.values() if isinstance(v, str))
+        if not joined.strip():
+            continue
+        if any(re.search(pat, joined, re.IGNORECASE) for pat in profile.ignore_row_patterns):
+            continue
+
+        raw_sym = (row.get(profile.symbol_column) or "").strip()
+        raw_name = (row.get(profile.name_column) or "").strip() if profile.name_column else raw_sym
+        raw_mv = (row.get(profile.market_value_column) or "").strip()
+        mv = _clean_optional_money_str(raw_mv)
+        if mv is None:
+            continue
+
+        if fixed_account is not None:
+            account = fixed_account
+        else:
+            if config is None or profile.account_column is None:
+                raise CasparError(f"Multi-account holdings CSV profile {profile.profile_id!r} requires config")
+            account = _resolve_account_from_cell(row.get(profile.account_column) or "", config, csv_path.name, row_num)
+            accounts_seen[account.account_id] = account
+            holdings_by_acct.setdefault(account.account_id, [])
+
+        is_cash = raw_sym.upper() == "CASH" or any(
+            rx.search(raw_sym) or rx.search(raw_name) or rx.search(joined) for rx in cash_res
+        )
+        raw_qty = (row.get(profile.quantity_column) or "").strip()
+        qty = _clean_optional_money_str(raw_qty)
+        unit_price = (
+            _clean_optional_money_str(row.get(profile.unit_price_column) or "")
+            if profile.unit_price_column is not None
+            else None
+        )
+
+        if is_cash:
+            symbol = "CASH"
+            name = raw_name or raw_sym or "Cash & Sweep"
+            qty_final = mv if qty is None or qty == Decimal("0") else qty
+            if qty_final != mv:
+                qty_final = mv
+            price_final: Decimal | None = Decimal("1")
+        else:
+            if not raw_sym:
+                continue
+            symbol = raw_sym.rstrip("*").strip().upper()
+            name = raw_name or symbol
+            if qty is None:
+                raise CasparError(
+                    f"Holdings CSV {csv_path.name}:{row_num}: missing quantity for non-cash symbol {symbol!r}"
+                )
+            qty_final = qty
+            price_final = unit_price
+
+        raw_ac = (row.get(profile.asset_class_column) or "").strip() if profile.asset_class_column else None
+        asset_class = _map_asset_class(raw_ac, is_cash=is_cash)
+
+        currency = account.currency
+        if profile.currency_column is not None:
+            raw_cur = (row.get(profile.currency_column) or "").strip().upper()
+            if raw_cur:
+                currency = raw_cur
+
+        holdings_by_acct[account.account_id].append(
+            ParsedHolding(
+                symbol=symbol,
+                name=name,
+                asset_class=asset_class,
+                quantity=qty_final,
+                unit_price=price_final,
+                market_value=mv,
+                currency=currency,
+            )
+        )
+
+    snap_date = as_of_date if as_of_date is not None else date.today()
+    statements: list[ParsedStatement] = []
+    for acct_id in sorted(accounts_seen.keys()):
+        account = accounts_seen[acct_id]
+        holds = holdings_by_acct.get(acct_id, [])
+        if not holds:
+            raise CasparError(f"Holdings CSV file {csv_path.name!r} contained zero parseable holdings")
+        total_mv = sum((h.market_value for h in holds), Decimal("0"))
+        statements.append(
+            ParsedStatement(
+                account_id=account.account_id,
+                source_file=csv_path.name,
+                source_format=SourceFormat.CSV,
+                file_sha256=sha256,
+                period_start=snap_date,
+                period_end=snap_date,
+                currency=account.currency,
+                opening_balance=None,
+                closing_balance=total_mv,
+                transactions=[],
+                holdings=holds,
+                provenance=f"csv-profile:{profile.profile_id}",
+            )
+        )
+    return statements
+
+
+def parse_csv_statements(
+    csv_path: Path,
+    profile: CsvProfile,
+    config: WorkspaceConfig,
+    *,
+    allow_empty: bool = False,
+    as_of_date: date | None = None,
+) -> list[ParsedStatement]:
+    """Parse a single-account or multi-account CSV (transactions or holdings) via a declarative CsvProfile."""
+    raw_bytes = csv_path.read_bytes()
+    sha256 = compute_file_sha256(raw_bytes)
+    text = raw_bytes.decode("utf-8-sig")
+    table_lines = _extract_csv_table_lines(text, profile, csv_path.name)
+    if not table_lines:
+        raise CasparError(f"CSV file {csv_path.name!r} has no readable table rows")
+
+    fixed_account: Account | None = None
+    if profile.account_id is not None:
+        acct_map = {a.account_id: a for a in config.accounts.accounts}
+        if profile.account_id not in acct_map:
+            raise CasparError(
+                f"CSV profile {profile.profile_id!r} references unknown account_id {profile.account_id!r}"
+            )
+        fixed_account = acct_map[profile.account_id]
+
+    reader = csv.DictReader(io.StringIO("\n".join(table_lines)), delimiter=profile.delimiter)
+    if profile.kind == CsvProfileKind.HOLDINGS:
+        return _parse_csv_holdings_rows(reader, csv_path, profile, fixed_account, config, sha256, as_of_date=as_of_date)
+    return _parse_csv_transactions_rows(
+        reader, csv_path, profile, fixed_account, config, sha256, allow_empty=allow_empty
     )
+
+
+def parse_csv_statement(
+    csv_path: Path,
+    profile: CsvProfile,
+    account: Account,
+    *,
+    allow_empty: bool = False,
+    as_of_date: date | None = None,
+) -> ParsedStatement:
+    """Parse a single-account CSV statement (transactions or holdings) using a declarative CsvProfile."""
+    raw_bytes = csv_path.read_bytes()
+    sha256 = compute_file_sha256(raw_bytes)
+    text = raw_bytes.decode("utf-8-sig")
+    table_lines = _extract_csv_table_lines(text, profile, csv_path.name)
+    if not table_lines:
+        raise CasparError(f"CSV file {csv_path.name!r} has no readable table rows")
+
+    reader = csv.DictReader(io.StringIO("\n".join(table_lines)), delimiter=profile.delimiter)
+    if profile.kind == CsvProfileKind.HOLDINGS:
+        results = _parse_csv_holdings_rows(reader, csv_path, profile, account, None, sha256, as_of_date=as_of_date)
+    else:
+        results = _parse_csv_transactions_rows(
+            reader, csv_path, profile, account, None, sha256, allow_empty=allow_empty
+        )
+    return results[0]
+
+
+def inspect_csv_file(csv_path: Path) -> str:
+    """Inspect a CSV file's framing, blank-line table sections, header candidates, and head/tail rows."""
+    if not csv_path.exists():
+        raise CasparError(f"CSV file not found: {csv_path}")
+    text = csv_path.read_bytes().decode("utf-8-sig")
+    lines = text.splitlines()
+    sections = _split_non_empty_sections(lines)
+
+    out: list[str] = [
+        f"CSV Inspection: {csv_path.name}",
+        f"  Total lines: {len(lines)}",
+        f"  Non-empty table sections (blank-line separated): {len(sections)}",
+    ]
+    for idx, sec in enumerate(sections, start=1):
+        first = sec[0]
+        parsed_cols = next(csv.reader([first]), [])
+        out.append(f"  Section {idx}: {len(sec)} line(s) | first row ({len(parsed_cols)} col(s)): {parsed_cols}")
+
+    out.append("\n--- Head (first 15 lines) ---")
+    for idx, line in enumerate(lines[:15], start=1):
+        out.append(f"{idx:>4}: {line}")
+
+    if len(lines) > 15:
+        out.append("\n--- Tail (last 10 lines) ---")
+        tail_start = max(16, len(lines) - 9)
+        for idx, line in enumerate(lines[tail_start - 1 :], start=tail_start):
+            out.append(f"{idx:>4}: {line}")
+    return "\n".join(out)
+
+
+def discover_inbox_pairs(
+    inbox_dir: Path,
+) -> tuple[list[DiscoveredMode1Pair], list[Path], list[Path]]:
+    """Auto-discover Mode 1 CSV+PDF stem pairs, remaining non-PDF files, and unpaired PDFs in inbox/."""
+    files = sorted(p for p in inbox_dir.iterdir() if p.is_file() and not p.name.startswith("."))
+    pdfs = {p.stem: p for p in files if p.suffix.lower() == ".pdf"}
+    csvs = {p.stem: p for p in files if p.suffix.lower() == ".csv"}
+
+    pairs: list[DiscoveredMode1Pair] = []
+    used_files: set[Path] = set()
+
+    for stem in sorted(pdfs.keys()):
+        pdf_p = pdfs[stem]
+        pos_p = csvs.get(f"{stem}_positions")
+        act_p = csvs.get(f"{stem}_activity")
+        exact_csv = csvs.get(stem)
+
+        if pos_p is not None:
+            pairs.append(
+                DiscoveredMode1Pair(
+                    stem=stem,
+                    pdf_path=pdf_p,
+                    positions_csv_path=pos_p,
+                    activity_csv_path=act_p,
+                )
+            )
+            used_files.add(pdf_p)
+            used_files.add(pos_p)
+            if act_p is not None:
+                used_files.add(act_p)
+        elif exact_csv is not None:
+            pairs.append(DiscoveredMode1Pair(stem=stem, pdf_path=pdf_p, csv_path=exact_csv))
+            used_files.add(pdf_p)
+            used_files.add(exact_csv)
+
+    unpaired_other = [p for p in files if p not in used_files and p.suffix.lower() != ".pdf"]
+    unpaired_pdfs = [p for p in files if p not in used_files and p.suffix.lower() == ".pdf"]
+    return pairs, unpaired_other, unpaired_pdfs
 
 
 def _ofx_sgml_to_xml(raw_text: str) -> str:

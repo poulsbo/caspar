@@ -1,4 +1,4 @@
-"""Offline Batch AI Job exporter & importer (extract, categorize, reconcile, review)."""
+"""Offline Batch AI Job exporter & importer (onboard, extract, categorize, reconcile, review)."""
 
 from __future__ import annotations
 
@@ -19,9 +19,11 @@ from caspar.analytics import (
     compute_net_worth,
     resolve_latest_month,
 )
-from caspar.ingest import commit_parsed_statement
+from caspar.ingest import build_mode1_paired_statement, commit_parsed_statement
 from caspar.models import (
     HIGH_CONFIDENCE_THRESHOLD,
+    Account,
+    AccountsConfig,
     AiJobType,
     AssetClass,
     BalanceSnapshot,
@@ -29,12 +31,17 @@ from caspar.models import (
     CasparError,
     CategorizeBatchResult,
     ClassificationOrigin,
+    CsvProfile,
+    CsvProfileKind,
     ExtractStatementResult,
     HoldingSnapshot,
     MonthlyReviewResult,
+    OnboardAccountResult,
+    OnboardCsvProfileProposal,
     ParsedHolding,
     ParsedStatement,
     ParsedTransaction,
+    PdfSummaryAnchor,
     ReconcilePatchOp,
     ReconcileStatementResult,
     ReconciliationStatus,
@@ -44,6 +51,8 @@ from caspar.models import (
     TransactionRecord,
     WorkspaceConfig,
 )
+from caspar.parsers import discover_inbox_pairs, match_csv_profile
+from caspar.pdf_text import extract_digital_pdf_text, verify_verbatim_grounding
 from caspar.reconcile import (
     build_dedup_fingerprints,
     build_life_event_txn_index,
@@ -60,10 +69,11 @@ from caspar.redaction import (
     RedactionMap,
     detokenize_markdown,
     load_redaction_map,
+    mark_redaction_map_applied,
     resolve_member_tokens,
     save_redaction_map,
 )
-from caspar.workspace import utc_now
+from caspar.workspace import utc_now, write_yaml_atomic
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -72,6 +82,8 @@ if TYPE_CHECKING:
 
 SCHEMA_VERSION: Final[str] = "1.0"
 DEFAULT_FEW_SHOT_LIMIT: Final[int] = 50
+CSV_SAMPLE_HEAD_LINES: Final[int] = 25
+CSV_SAMPLE_TAIL_LINES: Final[int] = 15
 _JSON_FENCE_RE: Final[re.Pattern[str]] = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
 
 
@@ -92,9 +104,46 @@ class ImportedJobSummary:
     proposed_rules_text: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class ExplicitMode1Pair:
+    """Explicitly paired CSV(s) + PDF input (supports non-matching filenames)."""
+
+    pdf_path: Path
+    csv_path: Path | None = None
+    positions_csv_path: Path | None = None
+    activity_csv_path: Path | None = None
+    csv_profile_id: str | None = None
+    positions_profile_id: str | None = None
+    activity_profile_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OnboardFinishSummary:
+    """Summary returned by strictly orthogonal `caspar onboard finish` (config-only writes)."""
+
+    job_id: str
+    account_id: str
+    created_account: bool
+    saved_profiles: tuple[Path, ...]
+    reconciliation_summary: str
+    warnings: tuple[str, ...] = ()
+
+
 def _new_job_id(prefix: str, month_tag: str | None = None) -> str:
     tag = month_tag if month_tag is not None else utc_now().strftime("%Y-%m")
     return f"{tag}_{prefix}_{uuid.uuid4().hex[:8]}"
+
+
+def _sample_csv_text(csv_path: Path) -> str:
+    """Extract a compact head + tail raw sample of a CSV file for onboarding schema inference."""
+    lines = csv_path.read_bytes().decode("utf-8-sig").splitlines()
+    if len(lines) <= CSV_SAMPLE_HEAD_LINES + CSV_SAMPLE_TAIL_LINES:
+        return "\n".join(f"{idx}: {line}" for idx, line in enumerate(lines, start=1))
+    head = [f"{idx}: {line}" for idx, line in enumerate(lines[:CSV_SAMPLE_HEAD_LINES], start=1)]
+    tail_start = len(lines) - CSV_SAMPLE_TAIL_LINES + 1
+    tail = [f"{idx}: {line}" for idx, line in enumerate(lines[tail_start - 1 :], start=tail_start)]
+    omitted = len(lines) - CSV_SAMPLE_HEAD_LINES - CSV_SAMPLE_TAIL_LINES
+    return "\n".join([*head, f"... ({omitted} middle line(s) omitted) ...", *tail])
 
 
 def _write_bundle(
@@ -112,7 +161,7 @@ def _write_bundle(
     if bundle_format == "md":
         if attachments:
             raise CasparError(
-                "Markdown export format is not supported when PDF attachments are included; use --format zip."
+                "Markdown export format is not supported when binary attachments are included; use --format zip."
             )
         combined = (
             f"{prompt_md.rstrip()}\n\n"
@@ -256,40 +305,549 @@ def _build_few_shot_examples(
     return selected
 
 
+def export_onboard_job(
+    data_dir: Path,
+    config: WorkspaceConfig,
+    *,
+    pdf_path: Path,
+    existing_account_id: str | None = None,
+    new_account: Account | None = None,
+    csv_path: Path | None = None,
+    positions_csv_path: Path | None = None,
+    activity_csv_path: Path | None = None,
+    bundle_format: Literal["zip", "md"] = "md",
+    summary_pages: int = 2,
+    output_path: Path | None = None,
+) -> ExportedJobInfo:
+    """Step 1 (`caspar onboard start`): redact CSV sample(s) + PDF summary text into an offline AI job."""
+    if (existing_account_id is None) == (new_account is None):
+        raise CasparError("Provide either --account <existing_account_id> OR new-account flags, not both.")
+
+    acct_map = {a.account_id: a for a in config.accounts.accounts}
+    member_ids = {m.member_id for m in config.household.members}
+    target_account: Account
+
+    if existing_account_id is not None:
+        if existing_account_id not in acct_map:
+            raise CasparError(f"Account {existing_account_id!r} not found in config/accounts.yaml.")
+        target_account = acct_map[existing_account_id]
+    else:
+        assert new_account is not None
+        if new_account.account_id in acct_map:
+            raise CasparError(
+                f"Account {new_account.account_id!r} already exists in config/accounts.yaml; "
+                "pass --account instead of new-account flags."
+            )
+        for mid in new_account.ownership:
+            if mid not in member_ids:
+                raise CasparError(f"Unknown member_id {mid!r} in --ownership")
+        if (
+            new_account.default_member_attribution != "shared"
+            and new_account.default_member_attribution not in member_ids
+        ):
+            raise CasparError(f"Invalid --default-member {new_account.default_member_attribution!r}")
+        target_account = new_account
+
+    csv_inputs: list[tuple[str, str, Path]] = []  # (alias, role, resolved_path)
+    if positions_csv_path is not None:
+        pos_p = positions_csv_path.expanduser().resolve()
+        if not pos_p.exists():
+            raise CasparError(f"Positions CSV not found: {pos_p}")
+        csv_inputs.append(("positions_csv", "positions", pos_p))
+        if activity_csv_path is not None:
+            act_p = activity_csv_path.expanduser().resolve()
+            if not act_p.exists():
+                raise CasparError(f"Activity CSV not found: {act_p}")
+            csv_inputs.append(("activity_csv", "activity", act_p))
+    elif csv_path is not None:
+        c_p = csv_path.expanduser().resolve()
+        if not c_p.exists():
+            raise CasparError(f"CSV file not found: {c_p}")
+        csv_inputs.append(("transactions_csv", "transactions", c_p))
+    else:
+        raise CasparError("onboard start requires --csv <path> or --positions-csv <path> alongside --pdf <path>.")
+
+    resolved_pdf = pdf_path.expanduser().resolve()
+    pdf_extract = extract_digital_pdf_text(resolved_pdf, summary_pages=summary_pages)
+
+    job_id = _new_job_id("onboard")
+    extra_accts = [new_account] if new_account is not None else []
+    redactor = JobRedactor(job_id, AiJobType.ONBOARD_ACCOUNT.value, config, extra_accounts=extra_accts)
+    if new_account is not None:
+        redactor.set_pending_new_account(new_account)
+
+    acct_token = redactor.account_token(target_account.account_id)
+    pdf_sha = compute_file_sha256(resolved_pdf.read_bytes())
+    redactor.register_file_hash("pdf", pdf_sha)
+    redactor.register_source_file("pdf", str(resolved_pdf))
+    redactor.register_pdf_grounding("pdf", pdf_extract.grounding_numbers, pdf_extract.grounding_dates)
+
+    csv_samples_payload: list[dict[str, object]] = []
+    for alias, role, c_path in csv_inputs:
+        c_sha = compute_file_sha256(c_path.read_bytes())
+        redactor.register_file_hash(alias, c_sha)
+        redactor.register_source_file(alias, str(c_path))
+        redacted_sample = redactor.redact_text(_sample_csv_text(c_path))
+        csv_samples_payload.append(
+            {
+                "csv_alias": alias,
+                "role": role,
+                "redacted_filename_hint": redactor.redact_text(c_path.name),
+                "sample_lines": redacted_sample,
+            }
+        )
+
+    payload: dict[str, object] = {
+        "job_id": job_id,
+        "job_type": AiJobType.ONBOARD_ACCOUNT.value,
+        "schema_version": SCHEMA_VERSION,
+        "account": {
+            "account_token": acct_token,
+            "type": target_account.type.value,
+            "currency": target_account.currency,
+        },
+        "csv_samples": csv_samples_payload,
+        "pdf_summary_pages": {
+            "pages_included": pdf_extract.summary_pages_used,
+            "total_pages": pdf_extract.page_count,
+            "redacted_text": redactor.redact_text(pdf_extract.summary_text),
+        },
+    }
+    schema: dict[str, object] = dict(OnboardAccountResult.model_json_schema())
+    prompt = (
+        "# Caspar Offline AI Job — Account & CSV Profile Onboarding (Step 1 of 2)\n\n"
+        f"- **Job ID:** `{job_id}`\n"
+        "- **Task:** Inspect the redacted CSV sample(s) and redacted PDF summary page(s) to propose:\n"
+        "  1. Exact declarative `csv_profiles[]` matching Caspar's CSV schema (one profile per CSV alias; "
+        "or two profiles with `table_section: 1` and `table_section: 2` if a single brokerage CSV stacks "
+        "holdings and transactions).\n"
+        "  2. Authoritative `pdf_summary` (`period_start`, `period_end`, `currency`, `opening_balance`, "
+        "`closing_balance`, optional `total_credits` / `total_debits`) so Caspar can mathematically prove "
+        "your proposed CSV profile reconciles before saving any config.\n"
+        "- **Rules:**\n"
+        "  1. Output ONLY valid JSON conforming strictly to `schema.json` (no extra properties).\n"
+        f"  2. Use exact `account_token` (`{acct_token}`) and exact `csv_alias` values from `payload.json`.\n"
+        "  3. Prefer Posted/Settlement Date over Transaction Date for `date_column`.\n"
+        "  4. Sign convention: Caspar requires outflows negative (`-`), inflows positive (`+`), "
+        "asset balances positive (`>= 0`), liability/credit-card balances negative (`<= 0`). "
+        "Use `amount_column` + `negate_amount: true|false`, OR paired unsigned `debit_column` + `credit_column`.\n"
+        "  5. For brokerage Activity CSVs, populate `transfer_row_patterns` to auto-tag internal trades, "
+        "reinvestments, and money-market sweeps as `Internal Transfer`.\n"
+        "  6. Copy every number and date in `pdf_summary` verbatim from `pdf_summary_pages.redacted_text`.\n"
+        "  7. **Privacy:** All PII and PDF text were redacted locally; no raw PDF is attached.\n"
+    )
+
+    save_redaction_map(data_dir, redactor.build_map())
+    ext = ".md" if bundle_format == "md" else ".zip"
+    dest = output_path if output_path is not None else (data_dir / "ai_jobs" / "outbox" / f"{job_id}{ext}")
+    written = _write_bundle(dest, bundle_format, prompt, schema, payload)
+    return ExportedJobInfo(
+        job_id=job_id,
+        job_type=AiJobType.ONBOARD_ACCOUNT,
+        output_path=written,
+        item_count=len(csv_inputs),
+        pdf_warning=False,
+    )
+
+
+def _proposal_to_csv_profile(
+    prop: OnboardCsvProfileProposal,
+    account_id: str,
+    rmap: RedactionMap,
+) -> CsvProfile:
+    """Convert an AI onboarding proposal into a strictly validated CsvProfile."""
+    patterns = [detokenize_markdown(p, rmap) for p in prop.filename_patterns]
+    return CsvProfile(
+        profile_id=prop.profile_id,
+        kind=prop.kind,
+        account_id=None if prop.account_column is not None else account_id,
+        account_column=prop.account_column,
+        filename_patterns=patterns,
+        delimiter=prop.delimiter,
+        skip_rows=prop.skip_rows,
+        has_header=prop.has_header,
+        header_row_pattern=prop.header_row_pattern,
+        stop_at_blank_row=prop.stop_at_blank_row,
+        stop_row_pattern=prop.stop_row_pattern,
+        table_section=prop.table_section,
+        ignore_row_patterns=list(prop.ignore_row_patterns),
+        date_column=prop.date_column,
+        date_format=prop.date_format,
+        date_extract_regex=prop.date_extract_regex,
+        description_column=prop.description_column,
+        amount_column=prop.amount_column,
+        negate_amount=prop.negate_amount,
+        debit_column=prop.debit_column,
+        credit_column=prop.credit_column,
+        category_hint_column=prop.category_hint_column,
+        card_member_column=prop.card_member_column,
+        running_balance_column=prop.running_balance_column,
+        currency_column=prop.currency_column,
+        opening_balance_column=prop.opening_balance_column,
+        closing_balance_column=prop.closing_balance_column,
+        transfer_row_patterns=list(prop.transfer_row_patterns),
+        symbol_column=prop.symbol_column,
+        name_column=prop.name_column,
+        quantity_column=prop.quantity_column,
+        unit_price_column=prop.unit_price_column,
+        market_value_column=prop.market_value_column,
+        asset_class_column=prop.asset_class_column,
+        cash_row_patterns=list(prop.cash_row_patterns),
+    )
+
+
+def apply_onboard_job(
+    result_path: Path,
+    data_dir: Path,
+    config: WorkspaceConfig,
+    *,
+    pdf_path: Path,
+    csv_path: Path | None = None,
+    positions_csv_path: Path | None = None,
+    activity_csv_path: Path | None = None,
+    dry_run: bool = False,
+    force: bool = False,
+) -> OnboardFinishSummary:
+    """Step 2 (`caspar onboard finish`): prove CSV profile reconciles with PDF and write config ONLY."""
+    raw_obj = _extract_result_json(result_path)
+    try:
+        result = OnboardAccountResult.model_validate(raw_obj)
+    except PydanticValidationError as exc:
+        raise CasparError(f"Invalid onboard_account JSON:\n{exc}") from exc
+    assert_type(result, OnboardAccountResult)
+
+    rmap = load_redaction_map(data_dir, result.job_id)
+    if rmap.job_type != AiJobType.ONBOARD_ACCOUNT.value:
+        raise CasparError(f"Redaction map job_type ({rmap.job_type!r}) does not match onboard_account.")
+    if rmap.applied:
+        raise CasparError(f"Onboarding job {result.job_id!r} has already been applied; refusing reuse.")
+
+    if result.account_token not in rmap.accounts:
+        raise CasparError(f"Unrecognized account_token {result.account_token!r} for job {result.job_id!r}")
+    account_id = rmap.accounts[result.account_token]
+
+    acct_map = {a.account_id: a for a in config.accounts.accounts}
+    creating_account = rmap.pending_new_account is not None and rmap.pending_new_account.account_id == account_id
+    if creating_account:
+        assert rmap.pending_new_account is not None
+        target_account = rmap.pending_new_account
+        if account_id in acct_map and not force:
+            raise CasparError(f"Account {account_id!r} already exists in config/accounts.yaml.")
+    else:
+        if account_id not in acct_map:
+            raise CasparError(f"Account {account_id!r} not found in config/accounts.yaml.")
+        target_account = acct_map[account_id]
+
+    # Verify supplied files match exact SHA-256 hashes from Step 1
+    supplied_files: dict[str, Path] = {}
+    resolved_pdf = pdf_path.expanduser().resolve()
+    if not resolved_pdf.exists():
+        raise CasparError(f"PDF file not found: {resolved_pdf}")
+    supplied_files["pdf"] = resolved_pdf
+
+    if positions_csv_path is not None:
+        pos_p = positions_csv_path.expanduser().resolve()
+        if not pos_p.exists():
+            raise CasparError(f"Positions CSV not found: {pos_p}")
+        supplied_files["positions_csv"] = pos_p
+        if activity_csv_path is not None:
+            act_p = activity_csv_path.expanduser().resolve()
+            if not act_p.exists():
+                raise CasparError(f"Activity CSV not found: {act_p}")
+            supplied_files["activity_csv"] = act_p
+    elif csv_path is not None:
+        c_p = csv_path.expanduser().resolve()
+        if not c_p.exists():
+            raise CasparError(f"CSV file not found: {c_p}")
+        supplied_files["transactions_csv"] = c_p
+    else:
+        raise CasparError("onboard finish requires --csv <path> or --positions-csv <path> alongside --pdf <path>.")
+
+    if set(supplied_files.keys()) != set(rmap.file_hashes.keys()):
+        raise CasparError(
+            f"File inputs for onboard finish ({sorted(supplied_files.keys())}) do not match "
+            f"files sampled in onboard start ({sorted(rmap.file_hashes.keys())})."
+        )
+    for alias, path_val in supplied_files.items():
+        actual_sha = compute_file_sha256(path_val.read_bytes())
+        expected_sha = rmap.file_hashes[alias]
+        if actual_sha != expected_sha:
+            raise CasparError(
+                f"File mismatch for {alias!r} ({path_val.name}): SHA-256 does not match the file sampled "
+                f"in `caspar onboard start` ({result.job_id}). Pass the exact same file pair."
+            )
+
+    # Gate 1: Verbatim PDF text-layer grounding
+    verify_verbatim_grounding(
+        rmap.pdf_grounding_numbers.get("pdf", ()),
+        rmap.pdf_grounding_dates.get("pdf", ()),
+        amounts=[
+            ("opening_balance", result.pdf_summary.opening_balance),
+            ("closing_balance", result.pdf_summary.closing_balance),
+            ("total_credits", result.pdf_summary.total_credits),
+            ("total_debits", result.pdf_summary.total_debits),
+        ],
+        dates=[
+            ("period_start", result.pdf_summary.period_start),
+            ("period_end", result.pdf_summary.period_end),
+        ],
+        source_label=resolved_pdf.name,
+    )
+
+    # Gate 2: Materialize & validate proposed CSV profiles + collision checks
+    existing_profile_ids = {p.profile_id for p in config.csv_profiles}
+    proposed_profiles: list[tuple[str, CsvProfile]] = []
+    seen_new_ids: set[str] = set()
+    for prop in result.csv_profiles:
+        if prop.csv_alias not in supplied_files or prop.csv_alias == "pdf":
+            raise CasparError(f"Proposed CSV profile references unknown csv_alias {prop.csv_alias!r}")
+        if prop.profile_id in seen_new_ids:
+            raise CasparError(f"Duplicate profile_id {prop.profile_id!r} in onboard result")
+        if prop.profile_id in existing_profile_ids and not force:
+            raise CasparError(
+                f"CSV profile {prop.profile_id!r} already exists in config/csv_profiles/ (pass --force to overwrite)."
+            )
+        seen_new_ids.add(prop.profile_id)
+        try:
+            prof = _proposal_to_csv_profile(prop, account_id, rmap)
+        except PydanticValidationError as exc:
+            raise CasparError(f"Invalid proposed CSV profile {prop.profile_id!r}:\n{exc}") from exc
+        proposed_profiles.append((prop.csv_alias, prof))
+
+    # Ensure each supplied CSV uniquely matches its proposed profile without colliding with existing profiles
+    combined_profiles = [
+        *[p for p in config.csv_profiles if p.profile_id not in seen_new_ids],
+        *[p for _, p in proposed_profiles],
+    ]
+    for alias, prof in proposed_profiles:
+        csv_file = supplied_files[alias]
+        matched = match_csv_profile(csv_file, combined_profiles, required_kind=prof.kind)
+        if matched.profile_id != prof.profile_id:
+            raise CasparError(
+                f"Supplied CSV {csv_file.name!r} matched {matched.profile_id!r} instead of proposed "
+                f"{prof.profile_id!r}; refine filename_patterns."
+            )
+
+    # Gate 3: Full local CSV parse + Cross-Source Arithmetic Reconciliation against PDF summary
+    holdings_pair = next(((a, p) for a, p in proposed_profiles if p.kind == CsvProfileKind.HOLDINGS), None)
+    txns_pair = next(((a, p) for a, p in proposed_profiles if p.kind == CsvProfileKind.TRANSACTIONS), None)
+
+    if holdings_pair is not None:
+        pos_alias, pos_prof = holdings_pair
+        act_path = supplied_files[txns_pair[0]] if txns_pair is not None else None
+        act_prof = txns_pair[1] if txns_pair is not None else None
+        bundle = build_mode1_paired_statement(
+            account=target_account,
+            pdf_path=resolved_pdf,
+            summary=result.pdf_summary,
+            provenance=f"onboard-verify:{result.job_id}",
+            positions_csv_path=supplied_files[pos_alias],
+            positions_profile=pos_prof,
+            activity_csv_path=act_path,
+            activity_profile=act_prof,
+        )
+    elif txns_pair is not None:
+        txn_alias, txn_prof = txns_pair
+        bundle = build_mode1_paired_statement(
+            account=target_account,
+            pdf_path=resolved_pdf,
+            summary=result.pdf_summary,
+            provenance=f"onboard-verify:{result.job_id}",
+            csv_path=supplied_files[txn_alias],
+            csv_profile=txn_prof,
+        )
+    else:
+        raise CasparError("Onboard result must propose at least one transactions or holdings CSV profile.")
+
+    recon = reconcile_statement(bundle.statement, excluded_boundary_txns=bundle.excluded_boundary_txns)
+    if recon.status != ReconciliationStatus.VERIFIED:
+        if recon.status == ReconciliationStatus.UNVERIFIED_NO_BALANCE:
+            raise CasparError(
+                "Onboarding verification requires authoritative PDF balances to prove the CSV profile reconciles "
+                "(missing opening_balance/closing_balance in pdf_summary)."
+            )
+        diag = "\n".join(f"  - {d}" for d in recon.diagnostics)
+        raise CasparError(
+            f"Onboarding reconciliation proof failed for {account_id!r} (delta={recon.delta} "
+            f"{result.pdf_summary.currency}):\n{diag}\n"
+            "No config files were written. Feed this diagnostic back to your AI chat "
+            "and re-run `caspar onboard finish`."
+        )
+
+    saved_paths: list[Path] = []
+    if not dry_run:
+        if creating_account:
+            updated_accounts = [
+                *[a for a in config.accounts.accounts if a.account_id != target_account.account_id],
+                target_account,
+            ]
+            updated_accounts.sort(key=lambda a: a.account_id)
+            write_yaml_atomic(data_dir / "config" / "accounts.yaml", AccountsConfig(accounts=updated_accounts))
+
+        profiles_dir = data_dir / "config" / "csv_profiles"
+        profiles_dir.mkdir(parents=True, exist_ok=True)
+        for _, prof in proposed_profiles:
+            dest_prof = profiles_dir / f"{prof.profile_id}.yaml"
+            write_yaml_atomic(dest_prof, prof)
+            saved_paths.append(dest_prof)
+
+        mark_redaction_map_applied(data_dir, result.job_id)
+
+    profile_transfers = sum(1 for t in bundle.statement.transactions if t.is_profile_transfer)
+    recon_note = (
+        f"VERIFIED (delta={recon.delta} {bundle.statement.currency}): "
+        f"{len(bundle.statement.transactions)} txns ({profile_transfers} auto-tagged internal transfer), "
+        f"{len(bundle.statement.holdings)} holdings"
+    )
+    return OnboardFinishSummary(
+        job_id=result.job_id,
+        account_id=account_id,
+        created_account=creating_account,
+        saved_profiles=tuple(saved_paths),
+        reconciliation_summary=recon_note,
+        warnings=bundle.warnings,
+    )
+
+
 def export_extract_job(
     data_dir: Path,
     config: WorkspaceConfig,
     *,
-    pdf_files: Sequence[Path] | None = None,
+    explicit_pairs: Sequence[ExplicitMode1Pair] | None = None,
+    bundle_format: Literal["zip", "md"] = "md",
+    summary_pages: int = 2,
     output_path: Path | None = None,
 ) -> ExportedJobInfo:
-    """Export an extract_statement AI job bundle (.zip) for pending PDFs."""
-    pdfs = [p.expanduser().resolve() for p in pdf_files] if pdf_files else sorted((data_dir / "inbox").glob("*.pdf"))
-    if not pdfs:
-        raise CasparError("No PDF statements found in inbox/ (or --file) for extract job.")
+    """Export a Mode 1 paired CSV + PDF summary extraction AI job (zero raw binary PDFs exported)."""
+    pairs_to_export: list[ExplicitMode1Pair] = []
+    if explicit_pairs:
+        pairs_to_export.extend(explicit_pairs)
+    else:
+        inbox_dir = data_dir / "inbox"
+        if inbox_dir.exists():
+            discovered, _, _ = discover_inbox_pairs(inbox_dir)
+            for item in discovered:
+                pairs_to_export.append(
+                    ExplicitMode1Pair(
+                        pdf_path=item.pdf_path,
+                        csv_path=item.csv_path,
+                        positions_csv_path=item.positions_csv_path,
+                        activity_csv_path=item.activity_csv_path,
+                    )
+                )
+
+    if not pairs_to_export:
+        raise CasparError(
+            "No Mode 1 CSV + PDF pairs found in inbox/ (or supplied via --csv/--positions-csv + --pdf). "
+            "Place matching stems in inbox/ (e.g. chase_2026-11.csv + chase_2026-11.pdf) or pass explicit pair flags."
+        )
 
     job_id = _new_job_id("extract")
     redactor = JobRedactor(job_id, AiJobType.EXTRACT_STATEMENT.value, config)
+    acct_map = {a.account_id: a for a in config.accounts.accounts}
 
-    attachments: list[tuple[str, Path]] = []
-    attached_names: list[str] = []
-    for idx, pdf_path in enumerate(pdfs, start=1):
-        if not pdf_path.exists():
-            raise CasparError(f"PDF file not found: {pdf_path}")
-        safe_name = f"statement_{idx:02d}.pdf"
-        redactor.register_source_file(safe_name, str(pdf_path))
-        attachments.append((safe_name, pdf_path))
-        attached_names.append(safe_name)
+    pairs_payload: list[dict[str, object]] = []
+    for idx, pair in enumerate(pairs_to_export, start=1):
+        pair_id = f"PAIR_{idx:02d}"
+        pdf_p = pair.pdf_path.expanduser().resolve()
+        pdf_extract = extract_digital_pdf_text(pdf_p, summary_pages=summary_pages)
+        pdf_sha = compute_file_sha256(pdf_p.read_bytes())
 
-    accounts_payload: list[dict[str, object]] = []
-    for acct in sorted(config.accounts.accounts, key=lambda a: a.account_id):
-        if not acct.active:
-            continue
-        accounts_payload.append(
+        csv_p: Path | None = None
+        pos_p: Path | None = None
+        act_p: Path | None = None
+        csv_prof_id: str | None = None
+        pos_prof_id: str | None = None
+        act_prof_id: str | None = None
+        account_id: str
+        pair_kind: str
+
+        if pair.positions_csv_path is not None:
+            pos_p = pair.positions_csv_path.expanduser().resolve()
+            pos_prof = match_csv_profile(
+                pos_p,
+                config.csv_profiles,
+                pair.positions_profile_id,
+                required_kind=CsvProfileKind.HOLDINGS,
+            )
+            if pos_prof.account_id is None or pos_prof.account_id not in acct_map:
+                raise CasparError(f"Holdings profile {pos_prof.profile_id!r} must reference a configured account_id")
+            account_id = pos_prof.account_id
+            pos_prof_id = pos_prof.profile_id
+            pair_kind = "brokerage_positions"
+            if pair.activity_csv_path is not None:
+                act_p = pair.activity_csv_path.expanduser().resolve()
+                act_prof = match_csv_profile(
+                    act_p,
+                    config.csv_profiles,
+                    pair.activity_profile_id,
+                    required_kind=CsvProfileKind.TRANSACTIONS,
+                )
+                act_prof_id = act_prof.profile_id
+                pair_kind = "brokerage_positions_and_activity"
+        elif pair.csv_path is not None:
+            resolved_csv = pair.csv_path.expanduser().resolve()
+            # Check if a single dual-table brokerage CSV matches both a holdings and transactions profile
+            holdings_matches = [p for p in config.csv_profiles if p.kind == CsvProfileKind.HOLDINGS]
+            txns_matches = [p for p in config.csv_profiles if p.kind == CsvProfileKind.TRANSACTIONS]
+            try:
+                dual_pos = match_csv_profile(resolved_csv, holdings_matches, pair.positions_profile_id)
+                dual_act = match_csv_profile(resolved_csv, txns_matches, pair.activity_profile_id)
+                if (
+                    pair.csv_profile_id is None
+                    and dual_pos.table_section is not None
+                    and dual_act.table_section is not None
+                    and dual_pos.account_id == dual_act.account_id
+                    and dual_pos.account_id is not None
+                ):
+                    pos_p = resolved_csv
+                    act_p = resolved_csv
+                    pos_prof_id = dual_pos.profile_id
+                    act_prof_id = dual_act.profile_id
+                    account_id = dual_pos.account_id
+                    pair_kind = "brokerage_dual_table_csv"
+                else:
+                    raise CasparError("not dual")
+            except CasparError:
+                c_prof = match_csv_profile(resolved_csv, config.csv_profiles, pair.csv_profile_id)
+                if c_prof.account_id is None or c_prof.account_id not in acct_map:
+                    raise CasparError(
+                        f"CSV profile {c_prof.profile_id!r} must reference a configured account_id"
+                    ) from None
+                csv_p = resolved_csv
+                account_id = c_prof.account_id
+                csv_prof_id = c_prof.profile_id
+                pair_kind = "brokerage_positions" if c_prof.kind == CsvProfileKind.HOLDINGS else "transactions"
+        else:
+            raise CasparError(f"Mode 1 pair for {pdf_p.name!r} requires a CSV or Positions CSV.")
+
+        acct = acct_map[account_id]
+        acct_tok = redactor.account_token(account_id)
+        redactor.register_file_hash(f"{pair_id}:pdf", pdf_sha)
+        redactor.register_pdf_grounding(pair_id, pdf_extract.grounding_numbers, pdf_extract.grounding_dates)
+        redactor.register_paired_input(
+            pair_id,
             {
-                "account_token": redactor.account_token(acct.account_id),
-                "type": acct.type.value,
+                "account_id": account_id,
+                "pdf_path": str(pdf_p),
+                "csv_path": str(csv_p) if csv_p is not None else None,
+                "positions_csv_path": str(pos_p) if pos_p is not None else None,
+                "activity_csv_path": str(act_p) if act_p is not None else None,
+                "csv_profile_id": csv_prof_id,
+                "positions_profile_id": pos_prof_id,
+                "activity_profile_id": act_prof_id,
+            },
+        )
+        pairs_payload.append(
+            {
+                "pair_id": pair_id,
+                "account_token": acct_tok,
+                "account_type": acct.type.value,
                 "currency": acct.currency,
+                "pair_kind": pair_kind,
+                "pages_included": pdf_extract.summary_pages_used,
+                "total_pages": pdf_extract.page_count,
+                "redacted_pdf_summary_text": redactor.redact_text(pdf_extract.summary_text),
             }
         )
 
@@ -297,36 +855,39 @@ def export_extract_job(
         "job_id": job_id,
         "job_type": AiJobType.EXTRACT_STATEMENT.value,
         "schema_version": SCHEMA_VERSION,
-        "attached_files": attached_names,
-        "accounts": accounts_payload,
+        "mode": "mode1_paired_csv_pdf_summary",
+        "pairs": pairs_payload,
     }
     schema: dict[str, object] = dict(ExtractStatementResult.model_json_schema())
     prompt = (
-        "# Caspar Offline AI Job — Extract Statement\n\n"
+        "# Caspar Offline AI Job — Mode 1 Paired PDF Summary Extraction\n\n"
         f"- **Job ID:** `{job_id}`\n"
-        "- **Task:** Extract structured statement metadata, opening/closing balances, brokerage holdings "
-        "(if any), and transactions from each attached PDF.\n"
+        "- **Task:** Extract ONLY the authoritative statement summary anchors (`period_start`, `period_end`, "
+        "`currency`, `opening_balance`, `closing_balance`, and optional `total_credits` / `total_debits`) "
+        "from each redacted PDF summary text in `payload.json`.\n"
+        "- **Do NOT extract individual transaction rows or holdings:** Caspar parses those deterministically "
+        "from your paired CSV(s) and cross-reconciles them against the balances you extract here.\n"
         "- **Rules:**\n"
         "  1. Output ONLY valid JSON conforming strictly to `schema.json` (no extra properties).\n"
-        "  2. Use exact `account_token` values from `payload.json` and exact `source_file` names "
-        "from `attached_files`.\n"
-        "  3. Preserve exact signs: outflows negative (`-`), inflows positive (`+`); "
-        "liability balances negative (`-`), asset balances positive (`+`).\n"
-        "  4. Ensure arithmetic consistency: `opening_balance + sum(transactions) == closing_balance` "
-        "(or `sum(holdings.market_value) == closing_balance`).\n"
-        "  5. **Privacy Note:** Caspar redacted all exported metadata; note that raw bank PDFs "
-        "may still visually contain printed names/account numbers on the PDF pages.\n"
+        "  2. Use exact `pair_id` and `account_token` values from `payload.json`; leave `transactions: []` "
+        "and `holdings: []`.\n"
+        "  3. Preserve Caspar signs: asset balances positive (`>= 0`), "
+        "liability/credit-card balances negative (`<= 0`).\n"
+        "  4. Copy every balance, total, and date verbatim from `redacted_pdf_summary_text` (Caspar verifies "
+        "every digit and date against the PDF's local text layer).\n"
+        "  5. **Privacy:** All PDF summary text was extracted and PII-redacted locally; zero raw PDFs are attached.\n"
     )
 
     save_redaction_map(data_dir, redactor.build_map())
-    dest = output_path if output_path is not None else (data_dir / "ai_jobs" / "outbox" / f"{job_id}.zip")
-    written = _write_bundle(dest, "zip", prompt, schema, payload, attachments=attachments)
+    ext = ".md" if bundle_format == "md" else ".zip"
+    dest = output_path if output_path is not None else (data_dir / "ai_jobs" / "outbox" / f"{job_id}{ext}")
+    written = _write_bundle(dest, bundle_format, prompt, schema, payload)
     return ExportedJobInfo(
         job_id=job_id,
         job_type=AiJobType.EXTRACT_STATEMENT,
         output_path=written,
-        item_count=len(pdfs),
-        pdf_warning=True,
+        item_count=len(pairs_payload),
+        pdf_warning=False,
     )
 
 
@@ -544,13 +1105,23 @@ def export_reconcile_job(
             }
         )
 
-    attachments: list[tuple[str, Path]] = []
-    archived_pdf = data_dir / stmt.source_file
-    has_pdf = stmt.source_format == SourceFormat.PDF_AI and archived_pdf.exists()
-    if has_pdf:
-        attachments.append(("statement.pdf", archived_pdf))
+    # If the statement is backed by a digital PDF (either companion PDF or source PDF), include redacted text excerpt
+    pdf_excerpt_redacted: str | None = None
+    pdf_candidates: list[Path] = [
+        data_dir / comp.path for comp in stmt.companion_files if comp.path.lower().endswith(".pdf")
+    ]
+    if stmt.source_file.lower().endswith(".pdf"):
+        pdf_candidates.append(data_dir / stmt.source_file)
+    for pdf_candidate in pdf_candidates:
+        if pdf_candidate.exists():
+            try:
+                pdf_ext = extract_digital_pdf_text(pdf_candidate, summary_pages=2)
+                pdf_excerpt_redacted = redactor.redact_text(pdf_ext.summary_text)
+                redactor.register_pdf_grounding(stmt_tok, pdf_ext.grounding_numbers, pdf_ext.grounding_dates)
+            except CasparError:
+                pdf_excerpt_redacted = None
+            break
 
-    actual_format: Literal["zip", "md"] = "zip" if attachments else bundle_format
     payload: dict[str, object] = {
         "job_id": job_id,
         "job_type": AiJobType.RECONCILE_STATEMENT.value,
@@ -570,6 +1141,7 @@ def export_reconcile_job(
         "deterministic_diagnostics": [redactor.redact_text(d) for d in recon.diagnostics],
         "transactions": txns_payload,
         "holdings": holdings_payload,
+        "redacted_pdf_summary_text": pdf_excerpt_redacted,
     }
     schema: dict[str, object] = dict(ReconcileStatementResult.model_json_schema())
     prompt = (
@@ -581,19 +1153,20 @@ def export_reconcile_job(
         "- **Rules:**\n"
         "  1. Output ONLY valid JSON conforming strictly to `schema.json`.\n"
         "  2. Reference existing rows ONLY by their exact `item_token` (`LINE_XXXX` / `HOLD_XXXX`).\n"
-        "  3. Caspar will apply your patches in memory and re-verify exact math before committing.\n"
+        "  3. Caspar will apply your patches in memory and re-verify exact math (and verbatim PDF grounding "
+        "for any updated statement balances) before committing.\n"
     )
 
     save_redaction_map(data_dir, redactor.build_map())
-    ext = ".md" if actual_format == "md" else ".zip"
+    ext = ".md" if bundle_format == "md" else ".zip"
     dest = output_path if output_path is not None else (data_dir / "ai_jobs" / "outbox" / f"{job_id}{ext}")
-    written = _write_bundle(dest, actual_format, prompt, schema, payload, attachments=attachments)
+    written = _write_bundle(dest, bundle_format, prompt, schema, payload)
     return ExportedJobInfo(
         job_id=job_id,
         job_type=AiJobType.RECONCILE_STATEMENT,
         output_path=written,
         item_count=len(stmt_txns) + len(stmt_holdings),
-        pdf_warning=has_pdf,
+        pdf_warning=False,
     )
 
 
@@ -761,6 +1334,11 @@ def import_ai_job(
         )
 
     match job_type:
+        case AiJobType.ONBOARD_ACCOUNT:
+            raise CasparError(
+                "Use `caspar onboard finish <result-path> --csv <csv> --pdf <pdf>` "
+                "(or `--positions-csv` / `--activity-csv`) to apply onboard_account jobs."
+            )
         case AiJobType.EXTRACT_STATEMENT:
             return _import_extract(
                 raw_obj,
@@ -797,16 +1375,145 @@ def _import_extract(
         raise CasparError(f"Invalid extract_statement JSON:\n{exc}") from exc
     assert_type(result, ExtractStatementResult)
 
-    details: list[str] = []
-    # Validate all tokens and source files upfront before committing anything
-    staged: list[tuple[ParsedStatement, Path | None]] = []
+    acct_map = {a.account_id: a for a in config.accounts.accounts}
+    prof_map = {p.profile_id: p for p in config.csv_profiles}
+
+    # (parsed_statement, primary_path, companion_paths, excluded_boundary_txns, warnings)
+    staged: list[
+        tuple[
+            ParsedStatement,
+            Path | None,
+            tuple[Path, ...],
+            tuple[ParsedTransaction, ...],
+            tuple[str, ...],
+        ]
+    ] = []
+
     for item in result.statements:
         if item.account_token not in rmap.accounts:
             raise CasparError(f"Unrecognized account_token {item.account_token!r} in extract result")
         account_id = rmap.accounts[item.account_token]
-        if item.source_file not in rmap.source_files:
-            raise CasparError(f"Unrecognized source_file {item.source_file!r} in extract result")
+        if account_id not in acct_map:
+            raise CasparError(f"Account {account_id!r} not found in config/accounts.yaml")
+        account = acct_map[account_id]
+
+        # Mode 1 Paired CSV + PDF extraction (primary path)
+        if item.pair_id is not None:
+            if item.pair_id not in rmap.paired_inputs:
+                raise CasparError(f"Unrecognized pair_id {item.pair_id!r} in extract result")
+            pair_meta = rmap.paired_inputs[item.pair_id]
+            expected_account_id = pair_meta.get("account_id")
+            if expected_account_id != account_id:
+                raise CasparError(
+                    f"Account token mismatch for {item.pair_id}: expected {expected_account_id!r}, got {account_id!r}"
+                )
+            pdf_raw = pair_meta.get("pdf_path")
+            if not pdf_raw:
+                raise CasparError(f"Missing pdf_path in redaction map for {item.pair_id}")
+            pdf_path = Path(pdf_raw)
+            if not pdf_path.exists():
+                raise CasparError(f"Paired PDF no longer exists at {pdf_path}")
+            expected_pdf_sha = rmap.file_hashes.get(f"{item.pair_id}:pdf")
+            actual_pdf_sha = compute_file_sha256(pdf_path.read_bytes())
+            if expected_pdf_sha is not None and actual_pdf_sha != expected_pdf_sha:
+                raise CasparError(
+                    f"Paired PDF {pdf_path.name!r} changed since `caspar export-ai extract` (SHA-256 mismatch)."
+                )
+
+            # Mandatory verbatim PDF text-layer grounding — NEVER bypassed by --accept-mismatch
+            verify_verbatim_grounding(
+                rmap.pdf_grounding_numbers.get(item.pair_id, ()),
+                rmap.pdf_grounding_dates.get(item.pair_id, ()),
+                amounts=[
+                    ("opening_balance", item.opening_balance),
+                    ("closing_balance", item.closing_balance),
+                    ("total_credits", item.total_credits),
+                    ("total_debits", item.total_debits),
+                ],
+                dates=[
+                    ("period_start", item.period_start),
+                    ("period_end", item.period_end),
+                ],
+                source_label=pdf_path.name,
+            )
+
+            summary_anchor = PdfSummaryAnchor(
+                period_start=item.period_start,
+                period_end=item.period_end,
+                currency=item.currency,
+                opening_balance=item.opening_balance,
+                closing_balance=item.closing_balance,
+                total_credits=item.total_credits,
+                total_debits=item.total_debits,
+            )
+
+            csv_raw = pair_meta.get("csv_path")
+            pos_raw = pair_meta.get("positions_csv_path")
+            act_raw = pair_meta.get("activity_csv_path")
+            csv_p = Path(csv_raw) if csv_raw is not None else None
+            pos_p = Path(pos_raw) if pos_raw is not None else None
+            act_p = Path(act_raw) if act_raw is not None else None
+            csv_prof_id = pair_meta.get("csv_profile_id")
+            pos_prof_id = pair_meta.get("positions_profile_id")
+            act_prof_id = pair_meta.get("activity_profile_id")
+
+            csv_prof = prof_map.get(csv_prof_id) if csv_prof_id else None
+            pos_prof = prof_map.get(pos_prof_id) if pos_prof_id else None
+            act_prof = prof_map.get(act_prof_id) if act_prof_id else None
+
+            if csv_prof_id and csv_prof is None:
+                raise CasparError(f"CSV profile {csv_prof_id!r} no longer exists in config/csv_profiles/")
+            if pos_prof_id and pos_prof is None:
+                raise CasparError(f"Positions CSV profile {pos_prof_id!r} no longer exists in config/csv_profiles/")
+            if act_prof_id and act_prof is None:
+                raise CasparError(f"Activity CSV profile {act_prof_id!r} no longer exists in config/csv_profiles/")
+
+            bundle = build_mode1_paired_statement(
+                account=account,
+                pdf_path=pdf_path,
+                summary=summary_anchor,
+                provenance=f"mode1-ai:{result.job_id}",
+                csv_path=csv_p,
+                csv_profile=csv_prof,
+                positions_csv_path=pos_p,
+                positions_profile=pos_prof,
+                activity_csv_path=act_p,
+                activity_profile=act_prof,
+            )
+            staged.append(
+                (
+                    bundle.statement,
+                    bundle.primary_path,
+                    bundle.companion_paths,
+                    bundle.excluded_boundary_txns,
+                    bundle.warnings,
+                )
+            )
+            continue
+
+        # Fallback: direct source_file extraction entry
+        if item.source_file is None or item.source_file not in rmap.source_files:
+            raise CasparError(
+                "Extract statement item must specify a recognized pair_id or source_file "
+                f"(got pair_id={item.pair_id!r}, source_file={item.source_file!r})"
+            )
         orig_path = Path(rmap.source_files[item.source_file])
+        if item.source_file in rmap.pdf_grounding_numbers:
+            verify_verbatim_grounding(
+                rmap.pdf_grounding_numbers[item.source_file],
+                rmap.pdf_grounding_dates.get(item.source_file, ()),
+                amounts=[
+                    ("opening_balance", item.opening_balance),
+                    ("closing_balance", item.closing_balance),
+                    ("total_credits", item.total_credits),
+                    ("total_debits", item.total_debits),
+                ],
+                dates=[
+                    ("period_start", item.period_start),
+                    ("period_end", item.period_end),
+                ],
+                source_label=orig_path.name if orig_path.exists() else item.source_file,
+            )
         if orig_path.exists():
             sha = compute_file_sha256(orig_path.read_bytes())
             display_name = orig_path.name
@@ -824,6 +1531,8 @@ def _import_extract(
             currency=item.currency,
             opening_balance=item.opening_balance,
             closing_balance=item.closing_balance,
+            total_credits=item.total_credits,
+            total_debits=item.total_debits,
             transactions=[
                 ParsedTransaction(
                     posted_date=t.posted_date,
@@ -852,23 +1561,27 @@ def _import_extract(
             ],
             provenance=f"ai-extract:{result.job_id}",
         )
-        staged.append((parsed, orig_path if orig_path.exists() else None))
+        staged.append((parsed, orig_path if orig_path.exists() else None, (), (), ()))
 
-    # Pre-check every statement's reconciliation before writing any statement so multi-PDF imports are atomic
-    for parsed, _ in staged:
+    # Pre-check every statement's dedup + reconciliation before writing anything so multi-statement imports are atomic
+    for parsed, _, _, excluded_txns, _ in staged:
         if store.has_statement_sha256(parsed.file_sha256):
             raise CasparError(f"Duplicate statement rejected: {parsed.source_file!r} was already ingested.")
-        recon = reconcile_statement(parsed)
+        for comp in parsed.companion_files:
+            if store.has_statement_sha256(comp.sha256):
+                raise CasparError(f"Duplicate companion file rejected: {comp.path!r} was already ingested.")
+        recon = reconcile_statement(parsed, excluded_boundary_txns=excluded_txns)
         if recon.status == ReconciliationStatus.MISMATCH and not accept_mismatch:
             diag = "\n".join(f"  - {d}" for d in recon.diagnostics)
             raise CasparError(
-                f"PDF extraction reconciliation mismatch on {parsed.source_file!r} "
+                f"Mode 1 reconciliation mismatch on {parsed.source_file!r} "
                 f"(delta={recon.delta} {parsed.currency}):\n{diag}\n"
-                "Paste this mismatch back into your AI chat to correct result.json, "
+                "Verify the PDF summary figures or CSV period coverage, "
                 "or pass --accept-mismatch and follow up with `caspar export-ai reconcile`."
             )
 
-    for idx, (parsed, src_path) in enumerate(staged):
+    details: list[str] = []
+    for idx, (parsed, src_path, comp_paths, excluded_txns, extra_warns) in enumerate(staged):
         is_last = idx == len(staged) - 1
         summary = commit_parsed_statement(
             parsed,
@@ -876,6 +1589,9 @@ def _import_extract(
             data_dir,
             config,
             store,
+            companion_paths=comp_paths,
+            excluded_boundary_txns=excluded_txns,
+            extra_warnings=extra_warns,
             accept_mismatch=accept_mismatch,
             dry_run=dry_run,
             ai_job_id_to_commit=result.job_id if is_last else None,
@@ -885,6 +1601,8 @@ def _import_extract(
             f"Committed {summary.source_file} ({summary.statement_id}, {summary.reconciliation_status.value}): "
             f"+{summary.transactions_added} txns, +{summary.holdings_added} holdings"
         )
+        for warn in summary.warnings:
+            details.append(f"  Warning: {warn}")
 
     return ImportedJobSummary(
         job_id=result.job_id,
@@ -1096,6 +1814,17 @@ def _import_reconcile(
                         updated_holds.append(h)
                 staged_holdings = updated_holds
             case ReconcilePatchOp.UPDATE_STATEMENT_BALANCES:
+                if result.statement_token in rmap.pdf_grounding_numbers:
+                    verify_verbatim_grounding(
+                        rmap.pdf_grounding_numbers[result.statement_token],
+                        rmap.pdf_grounding_dates.get(result.statement_token, ()),
+                        amounts=[
+                            ("opening_balance", patch.opening_balance),
+                            ("closing_balance", patch.closing_balance),
+                        ],
+                        dates=[],
+                        source_label=Path(stmt.source_file).name,
+                    )
                 if patch.opening_balance is not None:
                     opening_bal = patch.opening_balance
                 if patch.closing_balance is not None:
@@ -1114,6 +1843,8 @@ def _import_reconcile(
         currency=stmt.currency,
         opening_balance=opening_bal,
         closing_balance=closing_bal,
+        total_credits=stmt.total_credits,
+        total_debits=stmt.total_debits,
         transactions=[
             ParsedTransaction(
                 posted_date=t.posted_date,
