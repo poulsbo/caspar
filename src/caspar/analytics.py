@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final, assert_never
 
 from caspar.models import (
     LOW_CONFIDENCE_THRESHOLD,
+    STALE_STATEMENT_DAYS,
     STALE_VALUATION_DAYS,
     AccountType,
     BalanceSnapshot,
@@ -154,6 +155,7 @@ class CashFlowSummary:
     current: MonthlyCashFlowPoint
     trend: tuple[MonthlyCashFlowPoint, ...]
     categories: tuple[CategoryBehaviorRow, ...]
+    coverage_notes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,18 +266,25 @@ def _compute_net_worth_for_month_core(
                 config.fx_rates.fx_rates,
             )
             as_of = latest.as_of_date
-            is_stale = (
-                latest.source == BalanceSource.MANUAL and (cutoff - latest.as_of_date).days > STALE_VALUATION_DAYS
-            )
-            if is_stale:
-                status_label = f"Stale >{STALE_VALUATION_DAYS}d"
-            elif latest.source == BalanceSource.MANUAL:
-                status_label = "Manual"
-            elif latest.statement_id is not None and latest.statement_id in statements_by_id:
-                st = statements_by_id[latest.statement_id].reconciliation_status
-                status_label = "Verified" if st == ReconciliationStatus.VERIFIED else st.value.title()
+            age_days = (cutoff - latest.as_of_date).days
+            if latest.source == BalanceSource.MANUAL:
+                is_stale = age_days > STALE_VALUATION_DAYS
+                status_label = f"Stale >{STALE_VALUATION_DAYS}d" if is_stale else "Manual"
             else:
-                status_label = "Statement"
+                if latest.statement_id is not None and latest.statement_id in statements_by_id:
+                    st = statements_by_id[latest.statement_id].reconciliation_status
+                    base_label = "Verified" if st == ReconciliationStatus.VERIFIED else st.value.title()
+                else:
+                    base_label = "Statement"
+                if age_days > STALE_STATEMENT_DAYS:
+                    is_stale = True
+                    status_label = f"Stale >{STALE_STATEMENT_DAYS}d"
+                elif latest.as_of_date.strftime("%Y-%m") < month:
+                    is_stale = False
+                    status_label = f"{base_label} (Prior Month)"
+                else:
+                    is_stale = False
+                    status_label = base_label
         else:
             native_bal = Decimal("0")
             usd_bal = Decimal("0")
@@ -577,8 +586,9 @@ def compute_cash_flow(
     include_one_offs: bool,
     config: WorkspaceConfig,
     transactions: Sequence[TransactionRecord],
+    statements: Sequence[StatementRecord] = (),
 ) -> CashFlowSummary:
-    """Compute monthly cash flow, trend table, and anomalies-first Category Behavior (Median +/- MAD)."""
+    """Compute monthly cash flow, trend table, coverage notes, and anomalies-first Category Behavior."""
     _validate_scope(scope, config)
     overrides_by_txn = {o.txn_id: o for o in config.overrides.overrides}
     life_event_by_txn = build_life_event_txn_index(config)
@@ -639,6 +649,12 @@ def compute_cash_flow(
         outflows = Decimal("0")
         savings_contrib = Decimal("0")
         for _, usd_amt, cat_id, _, _ in resolved_by_month.get(m_key, []):
+            if cat_id == "uncategorized":
+                if usd_amt > Decimal("0"):
+                    inflows += usd_amt
+                else:
+                    outflows += -usd_amt
+                continue
             cat = categories_by_id.get(cat_id)
             kind = cat.kind if cat is not None else CategoryKind.EXPENSE
             if kind == CategoryKind.INCOME:
@@ -675,12 +691,16 @@ def compute_cash_flow(
         for _, usd_amt, cat_id, _, is_one_off in resolved_by_month.get(m_key, []):
             if is_one_off:
                 continue
+            if cat_id == "uncategorized" and usd_amt > Decimal("0"):
+                continue
             cat = categories_by_id.get(cat_id)
             if cat is not None and cat.kind == CategoryKind.EXPENSE:
                 hist_spend[(m_key, cat_id)] = hist_spend.get((m_key, cat_id), Decimal("0")) + (-usd_amt)
 
     current_spend_by_cat: dict[str, Decimal] = {}
     for _, usd_amt, cat_id, _, _ in resolved_by_month.get(month, []):
+        if cat_id == "uncategorized" and usd_amt > Decimal("0"):
+            continue
         cat = categories_by_id.get(cat_id)
         if cat is not None and cat.kind == CategoryKind.EXPENSE:
             current_spend_by_cat[cat_id] = current_spend_by_cat.get(cat_id, Decimal("0")) + (-usd_amt)
@@ -759,11 +779,29 @@ def compute_cash_flow(
 
     cat_rows.sort(key=_cat_sort_key)
 
+    # Option A statement coverage disclosure: flag active accounts whose latest statement closed before month-end
+    cutoff = end_of_month(month)
+    stmts_by_acct: dict[str, list[StatementRecord]] = {}
+    for stmt in statements:
+        stmts_by_acct.setdefault(stmt.account_id, []).append(stmt)
+
+    coverage_notes: list[str] = []
+    for acct in sorted(config.accounts.accounts, key=lambda a: a.account_id):
+        if not acct.active or _scope_weight(acct.ownership, scope) == Decimal("0"):
+            continue
+        acct_stmts = stmts_by_acct.get(acct.account_id)
+        if not acct_stmts:
+            continue
+        latest_end = max(s.period_end for s in acct_stmts)
+        if latest_end < cutoff:
+            coverage_notes.append(f"{acct.name} (through {latest_end.isoformat()})")
+
     return CashFlowSummary(
         month=month,
         current=current_point,
         trend=trend_points,
         categories=tuple(cat_rows),
+        coverage_notes=tuple(coverage_notes),
     )
 
 

@@ -111,8 +111,10 @@ def render_markdown_report(
     lines.append(f"- **Generated:** `{now_str}`")
     status_parts = [f"{k}: {v}" for k, v in sorted(statement_status_counts.items())]
     stmt_health = ", ".join(status_parts) if status_parts else "none"
+    stale_count = sum(1 for a in nw.financial_accounts if a.is_stale) + sum(1 for v in nw.virtual_entries if v.is_stale)
+    stale_piece = f" · Stale snapshots: {stale_count}" if stale_count > 0 else ""
     lines.append(
-        f"- **Data Health:** Statements ({stmt_health}) · "
+        f"- **Data Health:** Statements ({stmt_health}){stale_piece} · "
         f"Low-confidence AI (<0.75): {len(attention.low_confidence_txns)} · "
         f"Uncategorized ({month}): {len(attention.uncategorized_txns)}"
     )
@@ -239,6 +241,13 @@ def render_markdown_report(
     if cf.current.excluded_one_offs > Decimal("0"):
         lines.append(f"| Excluded One-Offs | {_fmt_money(cf.current.excluded_one_offs)} |")
     lines.append("")
+    if cf.coverage_notes:
+        notes_str = "; ".join(cf.coverage_notes)
+        lines.append(
+            f"_Statement coverage note: latest imported statements close before month-end for {notes_str}; "
+            f"later {month} activity will backfill when subsequent statements are imported._"
+        )
+        lines.append("")
 
     lines.append("### Recent Monthly Cash Flow Trend")
     lines.append("")
@@ -382,7 +391,7 @@ def generate_report(
     target_month = month if month is not None else resolve_latest_month(config, balances, transactions)
     nw = compute_net_worth(target_month, member_scope, config, balances, statements)
     h_rollup = compute_holdings_rollup(target_month, member_scope, config, holdings, nw)
-    cf = compute_cash_flow(target_month, member_scope, include_one_offs, config, transactions)
+    cf = compute_cash_flow(target_month, member_scope, include_one_offs, config, transactions, statements=statements)
     attention = compute_needs_attention(target_month, config, statements, transactions)
     monthly_review = store.get_monthly_review(target_month)
 

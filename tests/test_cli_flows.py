@@ -1287,3 +1287,52 @@ def test_mode1_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     assert "ocrmypdf" in capsys.readouterr().err
 
     assert run_cli(["validate"]) == 0
+
+
+def test_report_sign_safe_uncategorized_stale_statements_and_coverage_note(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Report routes uncategorized cash flow by sign, flags >45d stale statements, and discloses mid-month coverage."""
+    data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
+
+    # 1. Checking statement from August only (>45d stale when reporting November)
+    old_checking = data_dir / "inbox" / "chase_checking_2026-08.csv"
+    old_checking.write_text(
+        "Date,Description,Amount,Opening,Closing\n2026-08-15,AUGUST PAYROLL,3000.00,1000.00,4000.00\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["ingest"]) == 0
+
+    # 2. Credit card OFX closing mid-month (2026-11-18) with uncategorized inflow (+$200) and outflow (-$50)
+    cc_ofx = data_dir / "inbox" / "sapphire_2026-11.ofx"
+    cc_ofx.write_text(
+        "OFXHEADER:100\n\n<OFX><CREDITCARDMSGSRSV1><CCSTMTTRNRS><CCSTMTRS>"
+        "<CURDEF>USD<CCACCTFROM><ACCTID>44556677</CCACCTFROM>"
+        "<BANKTRANLIST><DTSTART>20261019<DTEND>20261118"
+        "<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20261105<TRNAMT>200.00<NAME>CASHBACK REWARD CREDIT</STMTTRN>"
+        "<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261110<TRNAMT>-50.00<NAME>CORNER CAFE</STMTTRN>"
+        "</BANKTRANLIST><LEDGERBAL><BALAMT>-50.00<DTASOF>20261118</LEDGERBAL>"
+        "</CCSTMTRS></CCSTMTTRNRS></CREDITCARDMSGSRSV1></OFX>\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["ingest"]) == 0
+
+    report_path = data_dir / "reports" / "nov_check.md"
+    assert run_cli(["report", "--month", "2026-11", "--output", str(report_path)]) == 0
+    md = report_path.read_text(encoding="utf-8")
+
+    # Priority (a): statement-backed Chase Joint Checking (Aug 15) flagged Stale >45d in table & Data Health Banner
+    assert "Stale snapshots: 1" in md
+    assert "| Chase Joint Checking |" in md
+    assert "| Stale >45d |" in md
+
+    # Priority (b): uncategorized +$200 routed to Inflows and -$50 to Outflows (never negative Outflows!)
+    assert "| Operating Inflows | $200.00 |" in md
+    assert "| Operating Outflows | $50.00 |" in md
+    assert "| **Net Cash Flow** | **+$150.00** |" in md
+    assert "| Uncategorized | $50.00 |" in md
+
+    # Option A coverage disclosure for accounts closing before 2026-11-30
+    assert "Statement coverage note:" in md
+    assert "Sapphire Reserve (through 2026-11-18)" in md

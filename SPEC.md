@@ -11,13 +11,18 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** ar
 
 ## 1. Scope, Mental Model & Fixed Conventions
 
-### 1.1 Purpose
-Caspar is a local-first, single-household personal finance CLI that:
+### 1.1 Purpose & Priority Hierarchy
+Caspar is a local-first, single-household personal finance CLI governed by an explicit four-tier priority order:
+- **(a) Current Balances & Positions (Priority 1):** Latest verified account balances, cross-brokerage equity/ETF holdings, and manual virtual `Assets`/`Liabilities` valuations in USD, with stale-snapshot visibility.
+- **(b) Cash Flow (Priority 2):** Calendar-month operating inflows, outflows, net cash flow, and savings rate derived from CSV (or OFX/QFX) transactions—with matched transfers and one-off life events excluded, sign-based routing for uncategorized items, and transparent statement-coverage notes when an account's latest statement closed before month-end.
+- **(c) Categorization & Attribution (Priority 3):** Deterministic rules, non-clobbered human overrides, and optional offline AI batch classification.
+- **(d) Anomaly Detection (Priority 4):** Rolling category baselines using median and **Median Absolute Deviation (MAD)** plus optional qualitative AI monthly review.
+
+To deliver these priorities, Caspar:
 1. Maintains a durable household data workspace combining small, human-edited **YAML** configuration/override files with a single ACID **SQLite 3** ledger database.
 2. Deterministically parses periodic **CSV** (transaction activity and brokerage positions), **OFX**, and **QFX** exports from banks, credit cards, and brokerages, and cross-reconciles them against authoritative **paired PDF statement summaries** (**Mode 1: Paired CSV + PDF**).
 3. Defers **2-step new-account onboarding**, **PDF summary extraction** (via locally extracted, PII-redacted digital text layers), **unmatched transaction categorization**, **AI-assisted reconciliation**, and **qualitative monthly review** to an optional, stateless **Offline Batch AI Job** protocol (`onboard` and `export-ai` ↔ `import-ai`) with built-in, non-switchable PII redaction, verbatim source-text grounding, and mandatory deterministic reconciliation.
-4. Computes **static financial state** (USD net worth, liquidity breakdown, proportional member ownership, cross-brokerage holdings rollup, and manual physical assets & liabilities) and **cash flow behavior** (monthly inflows/outflows, transfer exclusion, one-off life-event isolation, rolling category baselines using median and **Median Absolute Deviation (MAD)**).
-5. Emits a concise terminal summary and a **single-file GitHub-Flavored Markdown report**.
+4. Emits a concise terminal summary and a **single-file GitHub-Flavored Markdown report**.
 
 ### 1.2 Conceptual Mental Model (Not Double-Entry)
 Caspar is deliberately **not** a double-entry ledger. Its behavioral model consists of two decoupled tracks linked only during per-statement reconciliation and one-off life-event tagging:
@@ -491,7 +496,9 @@ For a target month `M` (evaluated as of the last day of `M`):
   - **Gross Assets** = Liquid Cash + Taxable Investments + Retirement + Real & Manual Assets
   - **Net Worth** = Gross Assets + Liabilities
 - **Deltas:** Month-over-Month (MoM) dollar and percentage delta vs. `M - 1` (omitting percentage as `N/A` if prior Net Worth was `0`, and reporting sign transitions truthfully when prior Net Worth was negative).
-- **Stale Valuation Flag:** Any `manual` balance snapshot or any virtual **`Assets`** / **`Liabilities`** entry whose latest `as_of_date` is more than **90 days** before `end_of_month(M)` MUST be flagged as stale in reports.
+- **Stale Snapshot & Valuation Flags:**
+  - Any `manual` balance snapshot or virtual **`Assets`** / **`Liabilities`** entry whose latest `as_of_date` is more than **90 days** before `end_of_month(M)` MUST be flagged as `Stale >90d` in reports.
+  - Any active statement-backed institution account whose latest balance snapshot is more than **45 days** before `end_of_month(M)` MUST be flagged as `Stale >45d` in reports (and counted among stale snapshots in the header Data Health Banner). If its latest snapshot is from an earlier month than `M` within 45 days, its status MUST disclose `(Prior Month)`.
 
 ### 6.5 Cross-Brokerage Holdings Rollup
 - For each `brokerage` and `retirement` account with holdings snapshots on or before `end_of_month(M)`, select the latest `as_of_date` per account (`<= end_of_month(M)`).
@@ -503,21 +510,22 @@ For a target month `M` (evaluated as of the last day of `M`):
   - If holdings snapshots are from an earlier month than `M`, disclose truthfully `"Latest available holdings as of YYYY-MM-DD"` rather than reporting a misleading delta.
 
 ### 6.6 Cash Flow & Rolling Category Behavior (Median ± MAD)
-For target month `M` and member scope:
+For target calendar month `M` (`YYYY-MM`) and member scope:
 - **Member Attribution Filter for Transactions:**
   - `everyone`: include all transactions (weight `1`).
   - `shared`: include transactions whose effective attribution is `shared` (weight `1`).
   - `<member_id>`: include transactions attributed to `<member_id>` (weight `1`), or if attributed to a list of $k$ explicit members containing `<member_id>`, weight `1 / k`.
 - **Operating Filter:** Exclude all transactions where `is_internal_transfer == true`. Unless `--include-one-offs` is set, also exclude transactions with a non-null `life_event_id` OR `is_one_off_exception == true`.
-- **Headline Cash Flow Metrics:**
-  - `Operating Inflows`: sum of USD amounts for included transactions with `effective_category.kind == "income"`.
-  - `Operating Outflows`: positive magnitude of net spending across included `expense` categories (refunds in an expense category offset that category's gross outflows).
+- **Headline Cash Flow Metrics (Sign-Safe for Uncategorized Items):**
+  - `Operating Inflows`: sum of USD amounts for included transactions with `effective_category.kind == "income"`, **plus** positive (`> 0`) USD amounts for included `Uncategorized` transactions.
+  - `Operating Outflows`: positive magnitude of net spending across explicitly categorized `expense` categories (refunds in an explicit expense category offset that category's gross outflows), **plus** positive magnitude of negative (`< 0`) USD amounts for included `Uncategorized` transactions.
   - `Savings & Investment Contributions`: net USD outflows categorized as `savings_investment`.
   - `Net Cash Flow`: `Operating Inflows - Operating Outflows`.
   - `Savings Rate`: `Net Cash Flow / Operating Inflows` (`N/A` if `Operating Inflows <= 0`).
   - Track `Excluded One-Off Total` explicitly for report disclosure.
+- **Statement Coverage Disclosure:** Because individual accounts (especially credit cards) may close mid-month rather than on the last day of `M`, whenever any active statement-backed account in scope has committed statements whose latest `period_end < end_of_month(M)`, Caspar MUST emit a concise coverage note under Cash Flow listing each such account and its latest covered date so partial-month coverage is transparent.
 - **Category Behavior & Rolling Median ± MAD (Median Absolute Deviation) Baseline:**
-  - For each `expense` category, compute `current_spend` for month `M` (positive USD spend, net of refunds in that category).
+  - For each `expense` category, compute `current_spend` for month `M` (positive USD spend, net of refunds in that category; for `Uncategorized`, sum only negative outflows so uncategorized inflows routed to `Operating Inflows` do not produce negative category spend).
   - Gather historical monthly spend for the **prior 3 to 6 completed months** (`M - 6` through `M - 1` with ledger data, excluding one-offs and transfers).
   - If fewer than **3** prior months exist: status is `insufficient_history`.
   - Otherwise:
@@ -545,17 +553,17 @@ For every transaction, effective category and effective member attribution MUST 
 `caspar report` MUST emit a single, self-contained **GitHub-Flavored Markdown** file readable without any external assets, scripts, or internet access. It MUST contain the following 5 sections in order:
 
 1. **Header & Metadata**
-   - Title (`# Caspar Household Financial Report — <Month Label>`), Member Scope, One-Off Mode (`Excluded from Operating Baseline` vs. `Included`), Generated UTC timestamp, Reporting Currency (`USD`), and a compact **Data Health Banner** (statement reconciliation status counts, low-confidence AI classification count, uncategorized transaction count).
+   - Title (`# Caspar Household Financial Report — <Month Label>`), Member Scope, One-Off Mode (`Excluded from Operating Baseline` vs. `Included`), Generated UTC timestamp, Reporting Currency (`USD`), and a compact **Data Health Banner** (statement reconciliation status counts, stale snapshot count when `> 0`, low-confidence AI classification count, uncategorized transaction count).
 2. **Static State: Net Worth & Balance Sheet**
    - **KPI Summary Table:** Household Net Worth (USD), MoM Dollar & % Delta, Liquid Cash, Invested (Taxable + Retirement), Real & Manual Assets (virtual `Assets`), Liabilities (credit cards, statement-backed loans, and virtual `Liabilities`).
    - **Asset Mix Breakdown Table:** Bucket, USD Amount, `% of Gross Assets`.
-   - **Financial Accounts Table:** Account, Institution, Type, Ownership/Weight, Native Balance, USD Balance, As-Of Date, Status (`Verified` / `Stale >90d` / `Manual`).
+   - **Financial Accounts Table:** Account, Institution, Type, Ownership/Weight, Native Balance, USD Balance, As-Of Date, Status (`Verified` / `Verified (Prior Month)` / `Stale >45d` / `Stale >90d` / `Manual` / `No Snapshot`).
    - **Virtual Accounts Table (`Assets` & `Liabilities`):** Account (`Assets` or `Liabilities`), Entry Name, Category, Ownership/Weight, Native Value, USD Value, As-Of Date, Status (`Current` / `Stale >90d`), with subtotals for `Assets` and `Liabilities` (omitted cleanly with a brief note if both virtual accounts have zero entries).
 3. **Cross-Brokerage Holdings Rollup**
    - Rollup reconciliation note (USD delta or `"Latest available holdings as of YYYY-MM-DD"` disclosure).
    - **Holdings Table:** Symbol, Name, Asset Class, Total Shares, USD Market Value, `% of Portfolio`, Accounts (or a clean `"No holdings attributed to this selection"` disclosure if empty).
 4. **Cash Flow & Category Behavior**
-   - **Cash Flow KPI Table:** Operating Inflows, Operating Outflows, Net Cash Flow, Savings Rate, Excluded One-Offs (if any).
+   - **Cash Flow KPI Table:** Operating Inflows, Operating Outflows, Net Cash Flow, Savings Rate, Excluded One-Offs (if any), followed by a concise **Statement Coverage Note** whenever any active statement-backed account in scope closed before `end_of_month(M)`.
    - **Recent Monthly Cash Flow Trend Table:** Up to 6–8 months (`Month`, `Inflows`, `Outflows`, `Net`, `Savings Rate`).
    - **Category Behavior Table (Anomalies First):** Category, Current Month (USD), Typical Rolling Band (`Low – High`), Status, Excluded One-Offs.
    - **Evidence Subsection for Flagged Categories:** For each `Above Band` or `Uncategorized` category, list its contributing transactions (`Date`, `Merchant`, `Account`, `Native Amount`, `USD Amount`, `Source: Override | Rule | AI | Uncategorized`).
@@ -585,18 +593,19 @@ An implementation is conformant only when automated tests pass covering at minim
 1. **End-to-End Workspace Lifecycle & Config Resolution:** `~/.config/caspar.yaml` resolution & precedence (`--data-dir` > `CASPAR_DATA_DIR` > `~/.config/caspar.yaml`), `init` → `ingest` (CSV + OFX/QFX, including zero-match and multi-profile-match failure cases) → `validate` → `export-ai` → `import-ai` → `override` / `rule` / `asset` / `liability` → `report` → `export-csv`, verified against a realistic multi-member, multi-currency synthetic household dataset.
 2. **2-Step Orthogonal Account Onboarding (`caspar onboard start` ↔ `caspar onboard finish`):** Proves onboarding a brand-new account via CLI flags with non-matching CSV + PDF filenames (both credit card and brokerage Positions + Activity CSVs) redacts all new-account identifiers and member names in Step 1, rejects wrong file pairs or unreconciled/ungrounded AI proposals with zero disk writes while staying retryable, and on verified reconciliation atomically writes `config/accounts.yaml` and `config/csv_profiles/*.yaml` with **zero** writes to `ledger/caspar.db` and **zero** file moves from `inbox/`.
 3. **Mode 1 Paired CSV + PDF Ingestion, Hardened CSV Parsing & Verbatim PDF Grounding:** Proves both auto-stem pairing and explicit non-matching filename pairing for banking/card (`Transactions CSV + PDF`) and brokerage (`Positions CSV + optional Activity CSV + PDF`), including header banners, disclaimer footers, dual-table CSV sections, settlement-adjusted dates, `Debit`/`Credit` pairs, `transfer_row_patterns` auto-tagging as `Internal Transfer`, dormant 0-transaction statements, verbatim PDF text-layer grounding rejection of fabricated digits, encrypted/scanned PDF rejection, and atomic archival of all paired files together.
-4. **Virtual `Assets` & `Liabilities` + Life-Event Integration:** Proves home/vehicle entries in virtual `Assets` and manual debts in virtual `Liabilities` contribute smoothly to Net Worth with proportional member ownership, stale-valuation `> 90d` flags, and historical preservation when values are updated or zeroed out; and linked life-event cash outflows are excluded from operating cash flow by default and included under `--include-one-offs`.
-5. **Exact Decimal, Reconciliation Diagnostics & AI-Assisted Reconciliation:** Penny-level bank/card reconciliation pass & fail (`±\$0.01`), optional `total_credits`/`total_debits` and per-row running-balance verification, automated deterministic diagnostics (sign inversion, missing/duplicate row, date-boundary cutoff, running-balance localization, missing brokerage cash sweep), `export-ai reconcile` → `import-ai` patch verification (both passing and still-mismatched rollback), statement-authoritative brokerage holding pricing & `qty * price` checks, invalid/missing FX rate rejection, internal transfer pairing, and zero-MAD rolling baseline behavior.
+4. **Virtual `Assets` & `Liabilities` + Life-Event Integration:** Proves home/vehicle entries in virtual `Assets` and manual debts in virtual `Liabilities` contribute smoothly to Net Worth with proportional member ownership, stale-valuation `> 90d` flags (and statement-backed `> 45d` stale snapshot flags), and historical preservation when values are updated or zeroed out; and linked life-event cash outflows are excluded from operating cash flow by default and included under `--include-one-offs`.
+5. **Exact Decimal, Reconciliation Diagnostics & AI-Assisted Reconciliation:** Penny-level bank/card reconciliation pass & fail (`±\$0.01`), optional `total_credits`/`total_debits` and per-row running-balance verification, automated deterministic diagnostics (sign inversion, missing/duplicate row, date-boundary cutoff, running-balance localization, missing brokerage cash sweep), `export-ai reconcile` → `import-ai` patch verification (both passing and still-mismatched rollback), statement-authoritative brokerage holding pricing & `qty * price` checks, invalid/missing FX rate rejection, internal transfer pairing, sign-safe uncategorized cash flow, statement coverage disclosure, and zero-MAD rolling baseline behavior.
 6. **Override Non-Clobbering, Precedence & Few-Shot Examples:** Proves re-running `ingest`, adding/toggling rules, and running `import-ai categorize` NEVER overwrite `config/overrides.yaml`; strict precedence (`Override > Active Rule > AI > Uncategorized`) holds; and `export-ai categorize` includes bounded, redacted post-override `few_shot_examples[]` reflecting effective overrides.
 7. **Built-In PII Redaction & Single-Use Map Verification:** Automated leakage tests proving exported bundles (`onboard` and `export-ai`, including locally extracted PDF text) contain **zero** configured real member names, account names, institution names, account identifiers/last-4s, virtual asset/liability names, emails, phone numbers, unrecognized account-like numerals, raw binary PDFs, or local redaction maps; Pass 1 vs. Pass 2 tokenization (`ACCT_*`, `ASSET_*`, `LIABILITY_*`, `MEMBER_*`, `EMAIL_01`, `PHONE_01`, `NUM_01`) is consistent; redaction maps are never reused across distinct jobs; and `import-ai` / `onboard finish` unambiguously resolve tokens and reject unknown tokens or already-applied `job_id`s atomically.
 8. **ACID Atomicity & Duplicate Guards:** Re-ingesting a duplicate primary or companion-PDF SHA-256 fails cleanly; importing a malformed, ungrounded, or unreconciled AI JSON leaves `ledger/caspar.db` and `config/` completely unchanged; identical legitimate same-day charges within one statement are preserved while overlapping-period duplicates across statements are dropped.
-9. **Markdown Report Golden Verification:** Generated single-file Markdown report contains all 5 required sections (including Financial Accounts + Virtual `Assets`/`Liabilities` tables and computed Needs Attention tables), accurate USD + native formatting, anomalies-first ordering, stale-valuation badges, and clean empty-state disclosures.
+9. **Markdown Report Golden Verification:** Generated single-file Markdown report contains all 5 required sections (including Financial Accounts + Virtual `Assets`/`Liabilities` tables and computed Needs Attention tables), accurate USD + native formatting, anomalies-first ordering, stale-valuation/snapshot badges, statement coverage disclosures, and clean empty-state disclosures.
 
 ---
 
 ## 9. Potential Future Enhancements (Non-Normative)
 
 The following capabilities are explicitly deferred beyond Mode 1 and noted for potential future spec revisions:
+- **Deterministic Transaction-Level Anomaly Flagging:** Lightweight statistical/rule-based transaction-level anomaly detection (e.g., potential duplicate charges within a short window, single-transaction merchant/category outliers, or sudden recurring subscription jumps) surfaced directly in `caspar report` without requiring an AI review run.
 - **PDF-Only Full Statement Extraction (Mode 3):** Full transaction-table and holdings-table extraction from redacted digital PDF text layers for PDF-only institutions or history older than bank CSV download windows (still gated by verbatim text-layer grounding and penny reconciliation).
 - **Opt-In Scanned / Raw PDF Visual Fallback:** Explicit opt-in attachment of image-only PDFs (with privacy warning) when local OCR is unavailable.
 - **Automatic PDF Page-Chunking:** Splitting long (>8–10 page) PDF statements into indexed chunks during full PDF extraction to avoid LLM output truncation on very large credit-card statements.

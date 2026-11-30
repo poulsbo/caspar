@@ -16,6 +16,7 @@ MIN_FX_RATE: Final[Decimal] = Decimal("0.000001")
 MAX_FX_RATE: Final[Decimal] = Decimal("1000000")
 LOW_CONFIDENCE_THRESHOLD: Final[Decimal] = Decimal("0.75")
 HIGH_CONFIDENCE_THRESHOLD: Final[Decimal] = Decimal("0.85")
+STALE_STATEMENT_DAYS: Final[int] = 45
 STALE_VALUATION_DAYS: Final[int] = 90
 RESERVED_MEMBER_IDS: Final[frozenset[str]] = frozenset({"everyone", "shared"})
 RESERVED_ACCOUNT_IDS: Final[frozenset[str]] = frozenset({"assets", "liabilities"})
