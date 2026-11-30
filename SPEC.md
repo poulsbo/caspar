@@ -124,10 +124,11 @@ Caspar defines two built-in virtual accounts—**`Assets`** and **`Liabilities`*
   - `txn_id` MUST be immutable once created so overrides, transfer pairs, and AI job results never lose referential integrity.
   - Duplicate transactions within the same account sharing an identical `dedup_fingerprint` MUST NOT be double-inserted across overlapping statement periods. Identical same-day/same-amount/same-merchant charges appearing multiple times within a *single* statement MUST be distinguished by an occurrence index within that statement so legitimate duplicate charges are preserved.
 
-### 2.9 Human Overrides (Physically Separate YAML & Authoritative)
-- Fields (per overridden `txn_id` in `config/overrides.yaml`): `txn_id` (unique key), `override_category_id` (nullable), `override_member_ids` (nullable: `shared` or list of `member_id`s), `is_one_off_exception` (boolean, default `false`), `override_life_event_id` (nullable), `notes` (optional), `updated_at`.
+### 2.9 Human Overrides & Manual Payment Links (Physically Separate YAML & Authoritative)
+- **Transaction Override Fields** (per overridden `txn_id` in `config/overrides.yaml`): `txn_id` (unique key), `override_category_id` (nullable), `override_member_ids` (nullable: `shared` or list of `member_id`s), `is_one_off_exception` (boolean, default `false`), `override_life_event_id` (nullable), `notes` (optional), `updated_at`.
+- **Manual Credit-Card Statement Payment Links** (optional `statement_payment_links[]` list in `config/overrides.yaml`): `statement_id` (unique key referencing a `credit_card` statement), `txn_ids[]` (non-empty list of distinct payment `txn_id`s), `notes` (optional), `updated_at`.
 - Invariants:
-  - `txn_id` MUST reference an existing transaction in `ledger/caspar.db`.
+  - Every `txn_id` and `statement_id` MUST reference an existing record in `ledger/caspar.db`; each manual payment link's `statement_id` MUST belong to a `credit_card` account, and `txn_ids[]` MUST NOT include both legs of the same transfer pair (`transfer_pair_id`).
   - Automated ingestion, rule re-application, and AI job imports MUST NEVER overwrite, clear, or delete any entry in `config/overrides.yaml`.
   - Negative outflows MUST NOT be assigned a category with `kind == "income"`. Positive inflows MAY be assigned `income`, `expense` (representing refunds/credits), `savings_investment`, or `transfer`.
 
@@ -337,12 +338,14 @@ Caspar provides a dedicated 2-step offline-AI workflow to onboard a new account 
 - Prints a concise terminal summary and writes a **single-file GitHub-Flavored Markdown report** (default: `reports/report_<YYYY-MM>.md`, or `reports/report_<YYYY-MM>_<member>.md` when filtered) adhering strictly to Section 7.
 
 #### `caspar export-csv <out-dir>`
-- Exports all ledger tables from `ledger/caspar.db` into deterministically sorted, RFC 4180 UTF-8 CSV files inside `<out-dir>` (`statements.csv`, `balances.csv`, `holdings.csv`, `transactions.csv`) for human inspection or plain-text backup.
+- Exports all ledger tables from `ledger/caspar.db` into deterministically sorted, RFC 4180 UTF-8 CSV files inside `<out-dir>` (`statements.csv`, `balances.csv`, `holdings.csv`, `transactions.csv`, `statement_payment_links.csv`) for human inspection or plain-text backup.
 
 #### Lightweight Data-Management & Inspection Subcommands
 Caspar SHOULD provide thin, validated CLI helpers equivalent to inspecting CSVs or editing the corresponding YAML files in `config/` directly:
 - `caspar inspect-csv <path>` (read-only inspector printing detected framing boundaries, header row, column names, and a brief head/tail preview for manual profile troubleshooting)
 - `caspar override set <txn_id> [--category <category_id>] [--member shared|<member_id>...] [--one-off true|false] [--life-event <event_id>] [--notes <text>]`
+- `caspar payment-link set <statement_id> --txn <txn_id> [--txn <txn_id2> ...] [--notes <text>]` (manually links one or more payment transactions to a credit card statement in `config/overrides.yaml`, overriding automatic matching)
+- `caspar payment-link remove <statement_id>` / `caspar payment-link list`
 - `caspar rule add --type <type> --pattern <pattern> [--category <category_id>] [--member ...] [--notes <text>]`
 - `caspar rule toggle <rule_id> --active true|false` / `caspar rule list`
 - `caspar asset set <entry_id> --value <decimal>=0 --date <YYYY-MM-DD> [--name <name>] [--currency <CCY>] [--ownership ...] [--life-event <event_id>] [--notes <text>]`
@@ -469,8 +472,8 @@ Every exported job includes:
   4. **Running-Balance Localization:** When the source CSV/OFX includes a running balance column, walk chronologically and report the *first exact row* where `prior_running_balance + txn.amount != row_running_balance`.
   5. **Brokerage Diagnostics:** List every holding violating `quantity * unit_price ≈ market_value` with its exact row delta; if no `CASH` holding is present and $\Delta_{\text{portfolio}} > 0$, explicitly report `"Possible omitted cash sweep position equal to <delta>"`.
 
-### 6.3 Internal Transfer Matching
-- Two transactions $a$ and $b$ in **different accounts** MAY be deterministically paired as internal transfers when:
+### 6.3 Internal Transfer Matching & Credit Card Statement-to-Payment Linking
+- **Transaction-to-Transaction Transfer Pairing:** Two transactions $a$ and $b$ in **different accounts** MAY be deterministically paired as internal transfers when:
   1. Neither is already paired,
   2. They have opposite signs ($a.\text{amount\_usd} \times b.\text{amount\_usd} < 0$),
   3. $|a.\text{amount\_usd} + b.\text{amount\_usd}| \le \max(0.05,\ 0.005 \times |a.\text{amount\_usd}|)$ (`\$0.01` for same-currency USD transfers),
@@ -478,6 +481,15 @@ Every exported job includes:
   5. Both accounts are household accounts and overrides/rules do not mark either as external income/expense.
 - Any transaction explicitly classified into `Internal Transfer` by an override or active rule MUST have `is_internal_transfer = true`.
 - Matched internal transfers MUST be excluded from operating inflows, operating outflows, and category spending totals.
+- **Credit Card Statement-to-Payment Settlement Linking:**
+  - Every `credit_card` statement with a non-null `closing_balance` tracks settlement against subsequent payment event(s) (`due_amount = |closing_balance|` when `closing_balance < 0`; status is `not_due` when `closing_balance >= 0`).
+  - **Strict Precedence:** Authoritative manual links in `config/overrides.yaml` (`statement_payment_links[]`) ALWAYS override automatic matching for that `statement_id` and MUST NEVER be overwritten by subsequent ingests.
+  - **Conservative Automatic Matching (35-Day Settlement Window):** For each unlinked `credit_card` statement with `closing_balance < 0`, Caspar MUST attempt exact deterministic matching within `[period_end, period_end + 35 days]` across 1 to 3 payment transactions (supporting both single autopay and multi-payment prepayments), refusing to guess whenever multiple distinct subsets match:
+    1. **Tier 1 (Transfer-Paired Funding Outflows):** Funding-account (`checking`, `savings`, `brokerage`) outflows already transfer-paired with a post-close positive payment inflow on that exact `credit_card` account (excluding transactions belonging to `statement_id` itself).
+    2. **Tier 2 (Hinted Funding Outflows Before Next Card Statement):** Unpaired negative outflows in `checking`/`savings`/`brokerage` accounts (not already linked to another statement and not overridden/ruled as external expense) whose description/merchant hints at a card payment or the card's institution/name, when a unique 1–3 payment subset equals `due_amount` within `\$0.01` (or FX tolerance).
+    3. **Tier 3 (Card-Side Payment Fallback):** Unpaired post-close positive payment inflows on that `credit_card` account (with payment hint) when the funding bank account is not tracked in Caspar.
+  - **Cash Flow Protection:** Any transaction linked (auto or manual) as a credit card statement payment MUST be marked `is_internal_transfer = true` (unless explicitly overridden to a non-transfer category), preventing bank-side card payments from inflating operating outflows before the next credit card statement is imported.
+  - **Settlement Statuses:** `paid_in_full` (`|due - paid| <= 0.01`), `partial` (`paid < due - 0.01`), `overpaid` (`paid > due + 0.01`), `pending` (no linked payments yet, `<= 35` days past `period_end`), `unpaid_overdue` (no linked payments yet, `> 35` days past `period_end`), `not_due` (`closing_balance >= 0`). Statement settlement is non-blocking at ingest time; `unpaid_overdue`, `partial`, and `overpaid` statements MUST be surfaced in **Needs Attention** with exact settlement delta.
 
 ### 6.4 Net Worth, Virtual Accounts & Proportional Member Ownership
 For a target month `M` (evaluated as of the last day of `M`):
@@ -571,6 +583,7 @@ For every transaction, effective category and effective member attribution MUST 
    - **Computed Needs Attention Tables** (derived directly from current state):
      - Non-`verified` statements (`statement_id`, account, period, status, delta), if any.
      - Un-overridden AI classifications with `confidence < 0.75` and `Uncategorized` transactions for the target month (`txn_id`, date, merchant, amount, current category, confidence), if any.
+     - **Credit Card Statement Payments** table (when credit card statements exist): `statement_id`, account, closing date, statement due, linked paid amount, delta, link source (`auto` | `manual`), settlement status, and linked payment transaction ID(s), flagging `unpaid_overdue`, `partial`, or `overpaid` statements with manual linking guidance.
    - **Optional AI Monthly Digest & Anomalies:** If a `monthly_review` AI job was imported for the target month, render its de-tokenized calm narrative bullets and any AI-flagged `anomalies[]` here.
    - **FX Snapshot & Active Rules Footer:** Cached FX rates used, active rule count, and any life events in the target month.
 

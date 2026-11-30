@@ -15,6 +15,7 @@ from pydantic import ValidationError as PydanticValidationError
 from caspar.models import (
     USD,
     AccountsConfig,
+    AccountType,
     AssetsLiabilitiesConfig,
     CasparError,
     CasparUsageError,
@@ -491,6 +492,40 @@ def validate_workspace(data_dir: Path) -> list[str]:
             errors.append(
                 f"config/overrides.yaml ({ov.txn_id}): unknown override_life_event_id {ov.override_life_event_id!r}"
             )
+
+    # Manual credit-card statement payment links cross-store validation
+    account_types = {a.account_id: a.type for a in config.accounts.accounts}
+    stmt_map = {s.statement_id: s for s in statements}
+    seen_link_stmts: set[str] = set()
+    for plink in config.overrides.statement_payment_links:
+        if plink.statement_id in seen_link_stmts:
+            errors.append(f"config/overrides.yaml: duplicate statement_payment_links entry for {plink.statement_id!r}")
+        seen_link_stmts.add(plink.statement_id)
+        stmt_opt = stmt_map.get(plink.statement_id)
+        if stmt_opt is None:
+            errors.append(
+                f"config/overrides.yaml (payment link {plink.statement_id!r}): "
+                "statement_id not found in ledger/caspar.db"
+            )
+            continue
+        if account_types.get(stmt_opt.account_id) != AccountType.CREDIT_CARD:
+            errors.append(
+                f"config/overrides.yaml (payment link {plink.statement_id!r}): account {stmt_opt.account_id!r} "
+                "is not a credit_card account"
+            )
+        linked_set = set(plink.txn_ids)
+        for tid in plink.txn_ids:
+            txn_opt = txn_map.get(tid)
+            if txn_opt is None:
+                errors.append(
+                    f"config/overrides.yaml (payment link {plink.statement_id!r}): txn_id {tid!r} "
+                    "not found in ledger/caspar.db"
+                )
+            elif txn_opt.transfer_pair_id is not None and txn_opt.transfer_pair_id in linked_set:
+                errors.append(
+                    f"config/overrides.yaml (payment link {plink.statement_id!r}): cannot link both legs "
+                    f"of the same transfer ({tid!r} and {txn_opt.transfer_pair_id!r})"
+                )
 
     # Check non-USD FX coverage for existing snapshots/txns/virtual entries
     non_usd_dates: list[tuple[str, object]] = []

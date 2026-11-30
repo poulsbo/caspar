@@ -18,6 +18,8 @@ LOW_CONFIDENCE_THRESHOLD: Final[Decimal] = Decimal("0.75")
 HIGH_CONFIDENCE_THRESHOLD: Final[Decimal] = Decimal("0.85")
 STALE_STATEMENT_DAYS: Final[int] = 45
 STALE_VALUATION_DAYS: Final[int] = 90
+CC_PAYMENT_WINDOW_DAYS: Final[int] = 35
+CC_PAYMENT_MAX_SUBSET: Final[int] = 3
 RESERVED_MEMBER_IDS: Final[frozenset[str]] = frozenset({"everyone", "shared"})
 RESERVED_ACCOUNT_IDS: Final[frozenset[str]] = frozenset({"assets", "liabilities"})
 CURRENCY_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Z]{3}$")
@@ -409,8 +411,48 @@ class TransactionOverride(StrictModel):
     updated_at: datetime
 
 
+class StatementPaymentLinkSource(StrEnum):
+    AUTO = "auto"
+    MANUAL = "manual"
+
+
+class StatementPaymentStatus(StrEnum):
+    PAID_IN_FULL = "paid_in_full"
+    PARTIAL = "partial"
+    OVERPAID = "overpaid"
+    PENDING = "pending"
+    UNPAID_OVERDUE = "unpaid_overdue"
+    NOT_DUE = "not_due"
+
+
+class ManualStatementPaymentLink(StrictModel):
+    statement_id: str = Field(min_length=1)
+    txn_ids: list[str] = Field(min_length=1)
+    notes: str | None = None
+    updated_at: datetime
+
+    @field_validator("txn_ids")
+    @classmethod
+    def _validate_unique_txns(cls, value: list[str]) -> list[str]:
+        cleaned = [v.strip() for v in value if v.strip()]
+        if not cleaned:
+            raise ValueError("txn_ids must contain at least one transaction ID")
+        if len(set(cleaned)) != len(cleaned):
+            raise ValueError("txn_ids must not contain duplicates")
+        return cleaned
+
+
+class StatementPaymentLinkRecord(StrictModel):
+    statement_id: str = Field(min_length=1)
+    txn_id: str = Field(min_length=1)
+    source: StatementPaymentLinkSource
+    notes: str | None = None
+    linked_at: datetime
+
+
 class OverridesConfig(StrictModel):
     overrides: list[TransactionOverride] = Field(default_factory=list)
+    statement_payment_links: list[ManualStatementPaymentLink] = Field(default_factory=list)
 
 
 class LifeEvent(StrictModel):

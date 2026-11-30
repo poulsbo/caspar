@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Final, assert_never
 
 from caspar.models import (
+    CC_PAYMENT_WINDOW_DAYS,
     LOW_CONFIDENCE_THRESHOLD,
     STALE_STATEMENT_DAYS,
     STALE_VALUATION_DAYS,
@@ -21,11 +22,15 @@ from caspar.models import (
     ClassificationOrigin,
     HoldingSnapshot,
     ReconciliationStatus,
+    StatementPaymentLinkRecord,
+    StatementPaymentLinkSource,
+    StatementPaymentStatus,
     StatementRecord,
     TransactionRecord,
     WorkspaceConfig,
 )
 from caspar.reconcile import (
+    BANK_RECON_TOLERANCE,
     build_life_event_txn_index,
     convert_to_usd,
     resolve_effective_classification,
@@ -159,10 +164,28 @@ class CashFlowSummary:
 
 
 @dataclass(frozen=True, slots=True)
+class CreditCardPaymentRow:
+    statement_id: str
+    account_id: str
+    account_name: str
+    period_end: date
+    currency: str
+    statement_balance: Decimal
+    linked_paid_amount: Decimal
+    delta: Decimal
+    status: StatementPaymentStatus
+    link_source: StatementPaymentLinkSource | None
+    linked_txn_ids: tuple[str, ...]
+    linked_dates: tuple[date, ...]
+    notes: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class NeedsAttentionSummary:
     unverified_statements: tuple[StatementRecord, ...]
     low_confidence_txns: tuple[CategoryEvidenceItem, ...]
     uncategorized_txns: tuple[CategoryEvidenceItem, ...]
+    unmatched_cc_payments: tuple[CreditCardPaymentRow, ...] = ()
 
 
 def end_of_month(month: str) -> date:
@@ -805,11 +828,112 @@ def compute_cash_flow(
     )
 
 
+def compute_credit_card_payments(
+    month: str | None,
+    scope: str,
+    config: WorkspaceConfig,
+    statements: Sequence[StatementRecord],
+    transactions: Sequence[TransactionRecord],
+    payment_links: Sequence[StatementPaymentLinkRecord],
+) -> tuple[CreditCardPaymentRow, ...]:
+    """Compute credit-card statement-to-payment settlement rows up to end_of_month(month) (or all if month is None)."""
+    _validate_scope(scope, config)
+    cutoff = end_of_month(month) if month is not None else date.today()
+    accounts_by_id = {a.account_id: a for a in config.accounts.accounts}
+    txns_by_id = {t.txn_id: t for t in transactions}
+
+    links_by_stmt: dict[str, list[StatementPaymentLinkRecord]] = {}
+    for link in payment_links:
+        links_by_stmt.setdefault(link.statement_id, []).append(link)
+
+    rows: list[CreditCardPaymentRow] = []
+    for stmt in sorted(statements, key=lambda s: (s.period_end, s.statement_id), reverse=True):
+        acct = accounts_by_id.get(stmt.account_id)
+        if acct is None or acct.type != AccountType.CREDIT_CARD:
+            continue
+        if _scope_weight(acct.ownership, scope) == Decimal("0"):
+            continue
+        if month is not None and stmt.period_end > cutoff:
+            continue
+        if stmt.closing_balance is None:
+            continue
+
+        due = abs(stmt.closing_balance) if stmt.closing_balance < Decimal("0") else Decimal("0")
+        stmt_links = links_by_stmt.get(stmt.statement_id, [])
+        linked_txns: list[TransactionRecord] = []
+        source: StatementPaymentLinkSource | None = None
+        note_text: str | None = None
+        for link in stmt_links:
+            txn_opt = txns_by_id.get(link.txn_id)
+            if txn_opt is not None:
+                linked_txns.append(txn_opt)
+                source = link.source
+                if link.notes:
+                    note_text = link.notes
+
+        paid = Decimal("0")
+        for txn in linked_txns:
+            if txn.currency == stmt.currency:
+                paid += abs(txn.amount)
+            else:
+                txn_usd = abs(
+                    convert_to_usd(
+                        txn.amount,
+                        txn.currency,
+                        txn.posted_date,
+                        config.fx_rates.fx_rates,
+                        settled_usd_amount=txn.settled_usd_amount,
+                    )
+                )
+                stmt_rate = convert_to_usd(Decimal("1"), stmt.currency, stmt.period_end, config.fx_rates.fx_rates)
+                paid += txn_usd / stmt_rate
+
+        delta = due - paid
+        if due == Decimal("0"):
+            status = StatementPaymentStatus.NOT_DUE
+        elif linked_txns:
+            if abs(delta) <= BANK_RECON_TOLERANCE:
+                status = StatementPaymentStatus.PAID_IN_FULL
+            elif delta > BANK_RECON_TOLERANCE:
+                status = StatementPaymentStatus.PARTIAL
+            else:
+                status = StatementPaymentStatus.OVERPAID
+        else:
+            age_days = (cutoff - stmt.period_end).days
+            status = (
+                StatementPaymentStatus.UNPAID_OVERDUE
+                if age_days > CC_PAYMENT_WINDOW_DAYS
+                else StatementPaymentStatus.PENDING
+            )
+
+        linked_txns.sort(key=lambda t: (t.posted_date, t.txn_id))
+        rows.append(
+            CreditCardPaymentRow(
+                statement_id=stmt.statement_id,
+                account_id=stmt.account_id,
+                account_name=acct.name,
+                period_end=stmt.period_end,
+                currency=stmt.currency,
+                statement_balance=due,
+                linked_paid_amount=paid,
+                delta=delta,
+                status=status,
+                link_source=source,
+                linked_txn_ids=tuple(t.txn_id for t in linked_txns),
+                linked_dates=tuple(t.posted_date for t in linked_txns),
+                notes=note_text,
+            )
+        )
+
+    return tuple(rows)
+
+
 def compute_needs_attention(
     month: str,
     config: WorkspaceConfig,
     statements: Sequence[StatementRecord],
     transactions: Sequence[TransactionRecord],
+    cc_payments: Sequence[CreditCardPaymentRow] = (),
 ) -> NeedsAttentionSummary:
     """Compute stateless Needs Attention items directly from current ledger state."""
     overrides_by_txn = {o.txn_id: o for o in config.overrides.overrides}
@@ -853,10 +977,22 @@ def compute_needs_attention(
         ):
             low_conf.append(item)
 
+    unmatched_cc = tuple(
+        row
+        for row in cc_payments
+        if row.status
+        in (
+            StatementPaymentStatus.UNPAID_OVERDUE,
+            StatementPaymentStatus.PARTIAL,
+            StatementPaymentStatus.OVERPAID,
+        )
+    )
+
     return NeedsAttentionSummary(
         unverified_statements=unverified,
         low_confidence_txns=tuple(low_conf),
         uncategorized_txns=tuple(uncategorized),
+        unmatched_cc_payments=unmatched_cc,
     )
 
 

@@ -8,10 +8,12 @@ from typing import TYPE_CHECKING, assert_never
 
 from caspar.analytics import (
     CashFlowSummary,
+    CreditCardPaymentRow,
     HoldingsRollupSummary,
     NeedsAttentionSummary,
     NetWorthSummary,
     compute_cash_flow,
+    compute_credit_card_payments,
     compute_holdings_rollup,
     compute_needs_attention,
     compute_net_worth,
@@ -21,6 +23,7 @@ from caspar.models import (
     USD,
     BehaviorStatus,
     ReconciliationStatus,
+    StatementPaymentStatus,
     StoredMonthlyReview,
     WorkspaceConfig,
 )
@@ -28,6 +31,7 @@ from caspar.reconcile import quantize_usd
 from caspar.workspace import utc_now
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from caspar.storage import LedgerStore
@@ -83,6 +87,24 @@ def _scope_display_label(scope: str, config: WorkspaceConfig) -> str:
     return scope
 
 
+def _fmt_cc_payment_status(status: StatementPaymentStatus) -> str:
+    match status:
+        case StatementPaymentStatus.PAID_IN_FULL:
+            return "Paid in Full"
+        case StatementPaymentStatus.PARTIAL:
+            return "Partial"
+        case StatementPaymentStatus.OVERPAID:
+            return "Overpaid"
+        case StatementPaymentStatus.PENDING:
+            return "Pending"
+        case StatementPaymentStatus.UNPAID_OVERDUE:
+            return "Unpaid >35d"
+        case StatementPaymentStatus.NOT_DUE:
+            return "No Balance Due"
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
 def render_markdown_report(
     month: str,
     scope: str,
@@ -94,6 +116,7 @@ def render_markdown_report(
     attention: NeedsAttentionSummary,
     monthly_review: StoredMonthlyReview | None,
     statement_status_counts: dict[str, int],
+    cc_payments: Sequence[CreditCardPaymentRow] = (),
 ) -> str:
     """Render the complete 5-section GitHub-Flavored Markdown report."""
     lines: list[str] = []
@@ -332,7 +355,36 @@ def render_markdown_report(
             )
         lines.append("")
 
-    if not attention.unverified_statements and not attention_txns:
+    if cc_payments:
+        lines.append("### Credit Card Statement Payments")
+        lines.append("")
+        lines.append(
+            "| Statement ID | Account | Closed | Statement Due | Linked Paid | "
+            "Delta | Source | Status | Payment Txn(s) |"
+        )
+        lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- |")
+        for row in cc_payments:
+            src_s = f"`{row.link_source.value}`" if row.link_source is not None else "—"
+            txns_s = ", ".join(f"`{tid}`" for tid in row.linked_txn_ids) if row.linked_txn_ids else "—"
+            status_s = _fmt_cc_payment_status(row.status)
+            if row.notes:
+                status_s = f"{status_s} ({row.notes})"
+            lines.append(
+                f"| `{row.statement_id}` | {row.account_name} | {row.period_end.isoformat()} | "
+                f"{_fmt_money(row.statement_balance, row.currency)} | "
+                f"{_fmt_money(row.linked_paid_amount, row.currency)} | "
+                f"{_fmt_money(row.delta, row.currency, signed=True)} | "
+                f"{src_s} | {status_s} | {txns_s} |"
+            )
+        if attention.unmatched_cc_payments:
+            lines.append("")
+            lines.append(
+                "_Link or adjust unmatched/partial credit card statement payments with "
+                "`caspar payment-link set <statement_id> --txn <txn_id>`._"
+            )
+        lines.append("")
+
+    if not attention.unverified_statements and not attention_txns and not attention.unmatched_cc_payments:
         lines.append(
             "_All statements are verified and no low-confidence or uncategorized transactions need attention._"
         )
@@ -387,12 +439,16 @@ def generate_report(
     statements = store.get_statements()
     holdings = store.get_holdings()
     transactions = store.get_transactions()
+    payment_links = store.get_statement_payment_links()
 
     target_month = month if month is not None else resolve_latest_month(config, balances, transactions)
     nw = compute_net_worth(target_month, member_scope, config, balances, statements)
     h_rollup = compute_holdings_rollup(target_month, member_scope, config, holdings, nw)
     cf = compute_cash_flow(target_month, member_scope, include_one_offs, config, transactions, statements=statements)
-    attention = compute_needs_attention(target_month, config, statements, transactions)
+    cc_payments = compute_credit_card_payments(
+        target_month, member_scope, config, statements, transactions, payment_links
+    )
+    attention = compute_needs_attention(target_month, config, statements, transactions, cc_payments=cc_payments)
     monthly_review = store.get_monthly_review(target_month)
 
     status_counts: dict[str, int] = {}
@@ -411,6 +467,7 @@ def generate_report(
         attention,
         monthly_review,
         status_counts,
+        cc_payments=cc_payments,
     )
 
     if output_path is not None:
@@ -426,6 +483,9 @@ def generate_report(
     above_count = sum(1 for c in cf.categories if c.status == BehaviorStatus.ABOVE_BAND)
     unverified_count = sum(1 for s in statements if s.reconciliation_status != ReconciliationStatus.VERIFIED)
     mom_piece = f" (MoM {_fmt_money(nw.mom_delta, signed=True)})" if nw.mom_delta is not None else ""
+    cc_piece = (
+        f", {len(attention.unmatched_cc_payments)} unmatched CC payment(s)" if attention.unmatched_cc_payments else ""
+    )
     summary = (
         f"Caspar Report — {target_month} [{member_scope}]\n"
         f"  Net Worth:       {_fmt_money(nw.net_worth)}{mom_piece}\n"
@@ -434,7 +494,7 @@ def generate_report(
         f"  Needs Attention: {above_count} above-band categories, "
         f"{len(attention.uncategorized_txns)} uncategorized, "
         f"{len(attention.low_confidence_txns)} low-confidence AI, "
-        f"{unverified_count} non-verified statements\n"
+        f"{unverified_count} non-verified statements{cc_piece}\n"
         f"  Report Written:  {dest}"
     )
     return dest, summary

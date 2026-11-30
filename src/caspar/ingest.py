@@ -40,6 +40,7 @@ from caspar.reconcile import (
     find_transfer_pairs,
     match_rule_for_transaction,
     normalize_merchant,
+    reconcile_credit_card_payments,
     reconcile_statement,
     resolve_holding_unit_price,
 )
@@ -387,6 +388,18 @@ def commit_parsed_statement(
 
     all_txns_for_transfers = [*store.get_transactions(), *new_txns]
     transfer_pairs = find_transfer_pairs(all_txns_for_transfers, config)
+    pair_lookup: dict[str, str] = {}
+    for txn_a, txn_b in transfer_pairs:
+        pair_lookup[txn_a] = txn_b
+        pair_lookup[txn_b] = txn_a
+    txns_post_transfer = [
+        t.model_copy(update={"is_internal_transfer": True, "transfer_pair_id": pair_lookup[t.txn_id]})
+        if t.txn_id in pair_lookup
+        else t
+        for t in all_txns_for_transfers
+    ]
+    all_stmts_post = [*store.get_statements(), statement_rec]
+    cc_links, cc_transfer_txns = reconcile_credit_card_payments(all_stmts_post, txns_post_transfer, config, now)
 
     archived_path: Path | None = None
     companion_archived: list[Path] = []
@@ -396,6 +409,9 @@ def commit_parsed_statement(
             for txn_a, txn_b in transfer_pairs:
                 store.update_transaction_transfer(conn, txn_a, True, txn_b)
                 store.update_transaction_transfer(conn, txn_b, True, txn_a)
+            for tid in cc_transfer_txns:
+                store.mark_transaction_internal_transfer(conn, tid)
+            store.replace_statement_payment_links(conn, cc_links)
             if ai_job_id_to_commit is not None and ai_job_type is not None:
                 store.record_committed_ai_job(conn, ai_job_id_to_commit, ai_job_type, now)
 

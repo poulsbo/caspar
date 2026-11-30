@@ -60,6 +60,7 @@ from caspar.reconcile import (
     find_transfer_pairs,
     match_rule_for_transaction,
     normalize_merchant,
+    reconcile_credit_card_payments,
     reconcile_statement,
     resolve_effective_classification,
     resolve_holding_unit_price,
@@ -1925,12 +1926,28 @@ def _import_reconcile(
     if not dry_run:
         now = utc_now()
         other_txns = [t for t in store.get_transactions() if t.statement_id != statement_id]
-        pairs = find_transfer_pairs([*other_txns, *final_txns], config)
+        combined_txns = [*other_txns, *final_txns]
+        pairs = find_transfer_pairs(combined_txns, config)
+        pair_lookup: dict[str, str] = {}
+        for txn_a, txn_b in pairs:
+            pair_lookup[txn_a] = txn_b
+            pair_lookup[txn_b] = txn_a
+        txns_post = [
+            t.model_copy(update={"is_internal_transfer": True, "transfer_pair_id": pair_lookup[t.txn_id]})
+            if t.txn_id in pair_lookup
+            else t
+            for t in combined_txns
+        ]
+        other_stmts = [s for s in store.get_statements() if s.statement_id != statement_id]
+        cc_links, cc_transfer_txns = reconcile_credit_card_payments([*other_stmts, final_stmt], txns_post, config, now)
         with store.transaction() as conn:
             store.replace_statement_bundle(conn, final_stmt, final_balances, staged_holdings, final_txns)
             for txn_a, txn_b in pairs:
                 store.update_transaction_transfer(conn, txn_a, True, txn_b)
                 store.update_transaction_transfer(conn, txn_b, True, txn_a)
+            for tid in cc_transfer_txns:
+                store.mark_transaction_internal_transfer(conn, tid)
+            store.replace_statement_payment_links(conn, cc_links)
             store.record_committed_ai_job(conn, result.job_id, AiJobType.RECONCILE_STATEMENT.value, now)
 
     return ImportedJobSummary(

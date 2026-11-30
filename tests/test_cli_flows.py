@@ -1336,3 +1336,123 @@ def test_report_sign_safe_uncategorized_stale_statements_and_coverage_note(
     # Option A coverage disclosure for accounts closing before 2026-11-30
     assert "Statement coverage note:" in md
     assert "Sapphire Reserve (through 2026-11-18)" in md
+
+
+def test_credit_card_statement_payment_auto_and_manual_linking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Credit card statements auto-match bank payments, exclude them from spend, and allow manual linking."""
+    data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
+
+    # 1. Three Sapphire card statements (Sep -$500 partial refund case, Oct -$350 1-pay, Nov -$300 2-pay split)
+    for stem, start, end, amt, bal in (
+        ("sapphire_2026-09", "20260819", "20260918", "-500.00", "-500.00"),
+        ("sapphire_2026-10", "20260919", "20261018", "-350.00", "-350.00"),
+        ("sapphire_2026-11", "20261019", "20261118", "-300.00", "-300.00"),
+    ):
+        (data_dir / "inbox" / f"{stem}.ofx").write_text(
+            "OFXHEADER:100\n\n<OFX><CREDITCARDMSGSRSV1><CCSTMTTRNRS><CCSTMTRS>"
+            "<CURDEF>USD<CCACCTFROM><ACCTID>44556677</CCACCTFROM>"
+            f"<BANKTRANLIST><DTSTART>{start}<DTEND>{end}"
+            f"<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>{end}<TRNAMT>{amt}<NAME>RETAIL PURCHASE</STMTTRN>"
+            f"</BANKTRANLIST><LEDGERBAL><BALAMT>{bal}<DTASOF>{end}</LEDGERBAL>"
+            "</CCSTMTRS></CCSTMTTRNRS></CREDITCARDMSGSRSV1></OFX>\n",
+            encoding="utf-8",
+        )
+    assert run_cli(["ingest"]) == 0
+
+    # 2. Checking statements containing:
+    #    - Oct 12: -$450.00 autopay for Sep -$500 statement (reduced by $50 post-close return -> must NOT guess!)
+    #    - Nov 10: -$350.00 autopay for Oct -$350 statement (single exact auto-match BEFORE Dec card statement!)
+    #    - Nov 25 (-$100) + Dec 08 (-$200): 2-payment prepayment split for Nov -$300 statement (exact subset match!)
+    (data_dir / "inbox" / "chase_checking_2026-10.csv").write_text(
+        "Date,Description,Amount,Opening,Closing\n"
+        "2026-10-01,ACME PAYROLL,5000.00,10000.00,14550.00\n"
+        "2026-10-12,CHASE SAPPHIRE AUTOPAY,-450.00,10000.00,14550.00\n",
+        encoding="utf-8",
+    )
+    (data_dir / "inbox" / "chase_checking_2026-11.csv").write_text(
+        "Date,Description,Amount,Opening,Closing\n"
+        "2026-11-01,ACME PAYROLL,5000.00,14550.00,19100.00\n"
+        "2026-11-10,CHASE SAPPHIRE AUTOPAY,-350.00,14550.00,19100.00\n"
+        "2026-11-25,CHASE CARD PAYMENT,-100.00,14550.00,19100.00\n",
+        encoding="utf-8",
+    )
+    (data_dir / "inbox" / "chase_checking_2026-12.csv").write_text(
+        "Date,Description,Amount,Opening,Closing\n2026-12-08,CHASE CARD PAYMENT,-200.00,19100.00,18900.00\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["ingest"]) == 0
+
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    cc_stmts = {s.period_end.isoformat(): s for s in store.get_statements() if s.account_id == "sapphire_card"}
+    sep_stmt = cc_stmts["2026-09-18"]
+    oct_stmt = cc_stmts["2026-10-18"]
+    nov_stmt = cc_stmts["2026-11-18"]
+
+    links_by_stmt: dict[str, list[str]] = {}
+    for lnk in store.get_statement_payment_links():
+        links_by_stmt.setdefault(lnk.statement_id, []).append(lnk.txn_id)
+
+    # Oct auto-matched 1 payment (-$350); Nov auto-matched 2 prepayments (-$100 + -$200); Sep NOT guessed!
+    assert len(links_by_stmt.get(oct_stmt.statement_id, [])) == 1
+    assert len(links_by_stmt.get(nov_stmt.statement_id, [])) == 2
+    assert sep_stmt.statement_id not in links_by_stmt
+
+    # Auto-linked checking payments are immediately marked internal transfers (not counted as November operating spend)
+    txns_by_id = {t.txn_id: t for t in store.get_transactions()}
+    oct_pay_txn = txns_by_id[links_by_stmt[oct_stmt.statement_id][0]]
+    assert oct_pay_txn.is_internal_transfer is True
+
+    # November report surfaces Sep statement as Unpaid >35d and shows Oct/Nov Paid in Full
+    nov_report = data_dir / "reports" / "nov_cc.md"
+    assert run_cli(["report", "--month", "2026-11", "--output", str(nov_report)]) == 0
+    md_before = nov_report.read_text(encoding="utf-8")
+    assert "### Credit Card Statement Payments" in md_before
+    assert "Unpaid >35d" in md_before
+    assert "Paid in Full" in md_before
+    # Operating Outflows in Nov = ONLY the $300 Sapphire retail purchase (NOT $350 + $100 bank payments!)
+    assert "| Operating Outflows | $300.00 |" in md_before
+
+    # Manually link Sep -$500 statement to Oct 12 -$450 checking autopay with note -> Partial (+$50.00 delta)
+    sep_pay_txn = next(t for t in store.get_transactions() if t.amount == Decimal("-450.00"))
+    capsys.readouterr()
+    assert (
+        run_cli(
+            [
+                "payment-link",
+                "set",
+                sep_stmt.statement_id,
+                "--txn",
+                sep_pay_txn.txn_id,
+                "--notes",
+                "Post-close $50 return",
+            ]
+        )
+        == 0
+    )
+    assert "partial" in capsys.readouterr().out.lower()
+    assert run_cli(["validate"]) == 0
+
+    # Verify payment-link list, report reflection, internal-transfer marking, and CSV export
+    capsys.readouterr()
+    assert run_cli(["payment-link", "list"]) == 0
+    list_out = capsys.readouterr().out
+    assert "partial [manual]" in list_out
+    assert "paid_in_full [auto]" in list_out
+
+    assert run_cli(["report", "--month", "2026-11", "--output", str(nov_report)]) == 0
+    md_after = nov_report.read_text(encoding="utf-8")
+    assert "Partial (Post-close $50 return)" in md_after
+    reloaded_sep_pay = next(t for t in store.get_transactions() if t.txn_id == sep_pay_txn.txn_id)
+    assert reloaded_sep_pay.is_internal_transfer is True
+
+    csv_out = tmp_path / "csv_cc"
+    assert run_cli(["export-csv", str(csv_out)]) == 0
+    assert (csv_out / "statement_payment_links.csv").exists()
+
+    # Remove manual link cleanly
+    assert run_cli(["payment-link", "remove", sep_stmt.statement_id]) == 0
+    assert run_cli(["validate"]) == 0

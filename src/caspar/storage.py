@@ -21,6 +21,8 @@ from caspar.models import (
     ReconciliationStatus,
     ReviewAnomalyItem,
     SourceFormat,
+    StatementPaymentLinkRecord,
+    StatementPaymentLinkSource,
     StatementRecord,
     StoredMonthlyReview,
     TransactionRecord,
@@ -30,7 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
     from pathlib import Path
 
-SCHEMA_VERSION: Final[int] = 2
+SCHEMA_VERSION: Final[int] = 3
 
 _DDL: Final[str] = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -128,6 +130,17 @@ CREATE TABLE IF NOT EXISTS monthly_reviews (
     anomalies_json TEXT NOT NULL,
     imported_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS statement_payment_links (
+    statement_id TEXT NOT NULL REFERENCES statements(statement_id) ON DELETE CASCADE,
+    txn_id TEXT NOT NULL REFERENCES transactions(txn_id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    notes TEXT,
+    linked_at TEXT NOT NULL,
+    PRIMARY KEY (statement_id, txn_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_stmt_pay_links_txn ON statement_payment_links(txn_id);
 """
 
 
@@ -295,17 +308,18 @@ class LedgerStore:
                 )
             else:
                 found = int(_req_str(existing, "value"))
-                if found == 1:
-                    col_rows = conn.execute("PRAGMA table_info(statements)").fetchall()
-                    existing_cols = {str(r["name"]) for r in col_rows}
-                    if "companion_files_json" not in existing_cols:
-                        conn.execute(
-                            "ALTER TABLE statements ADD COLUMN companion_files_json TEXT NOT NULL DEFAULT '[]'"
-                        )
-                    if "total_credits" not in existing_cols:
-                        conn.execute("ALTER TABLE statements ADD COLUMN total_credits TEXT")
-                    if "total_debits" not in existing_cols:
-                        conn.execute("ALTER TABLE statements ADD COLUMN total_debits TEXT")
+                if found < SCHEMA_VERSION:
+                    if found == 1:
+                        col_rows = conn.execute("PRAGMA table_info(statements)").fetchall()
+                        existing_cols = {str(r["name"]) for r in col_rows}
+                        if "companion_files_json" not in existing_cols:
+                            conn.execute(
+                                "ALTER TABLE statements ADD COLUMN companion_files_json TEXT NOT NULL DEFAULT '[]'"
+                            )
+                        if "total_credits" not in existing_cols:
+                            conn.execute("ALTER TABLE statements ADD COLUMN total_credits TEXT")
+                        if "total_debits" not in existing_cols:
+                            conn.execute("ALTER TABLE statements ADD COLUMN total_debits TEXT")
                     conn.execute(
                         "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'",
                         (str(SCHEMA_VERSION),),
@@ -714,6 +728,60 @@ class LedgerStore:
             (1 if is_internal_transfer else 0, transfer_pair_id, txn_id),
         )
 
+    def mark_transaction_internal_transfer(
+        self,
+        conn: sqlite3.Connection,
+        txn_id: str,
+    ) -> None:
+        conn.execute(
+            "UPDATE transactions SET is_internal_transfer = 1 WHERE txn_id = ?",
+            (txn_id,),
+        )
+
+    def get_statement_payment_links(self) -> list[StatementPaymentLinkRecord]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT statement_id, txn_id, source, notes, linked_at
+                FROM statement_payment_links
+                ORDER BY statement_id ASC, txn_id ASC
+                """
+            ).fetchall()
+            return [
+                StatementPaymentLinkRecord(
+                    statement_id=_req_str(r, "statement_id"),
+                    txn_id=_req_str(r, "txn_id"),
+                    source=StatementPaymentLinkSource(_req_str(r, "source")),
+                    notes=_opt_str(r, "notes"),
+                    linked_at=datetime.fromisoformat(_req_str(r, "linked_at")),
+                )
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    def replace_statement_payment_links(
+        self,
+        conn: sqlite3.Connection,
+        links: Sequence[StatementPaymentLinkRecord],
+    ) -> None:
+        conn.execute("DELETE FROM statement_payment_links")
+        for link in links:
+            conn.execute(
+                """
+                INSERT INTO statement_payment_links (statement_id, txn_id, source, notes, linked_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    link.statement_id,
+                    link.txn_id,
+                    link.source.value,
+                    link.notes,
+                    link.linked_at.isoformat(),
+                ),
+            )
+
     def update_transaction_auto(
         self,
         conn: sqlite3.Connection,
@@ -932,6 +1000,24 @@ class LedgerStore:
             ],
         )
         written.append(txn_path)
+
+        pay_links = self.get_statement_payment_links()
+        pay_path = out_dir / "statement_payment_links.csv"
+        _write_csv(
+            pay_path,
+            ["statement_id", "txn_id", "source", "notes", "linked_at"],
+            [
+                [
+                    link.statement_id,
+                    link.txn_id,
+                    link.source.value,
+                    link.notes or "",
+                    link.linked_at.isoformat(),
+                ]
+                for link in pay_links
+            ],
+        )
+        written.append(pay_path)
         return written
 
 

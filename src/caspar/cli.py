@@ -22,6 +22,7 @@ from caspar.ai_jobs import (
     export_review_job,
     import_ai_job,
 )
+from caspar.analytics import compute_credit_card_payments
 from caspar.ingest import ingest_mode1_manual, ingest_path
 from caspar.models import (
     USD,
@@ -36,6 +37,7 @@ from caspar.models import (
     LifeEvent,
     LifeEventsConfig,
     LifeEventType,
+    ManualStatementPaymentLink,
     MemoryRule,
     OverridesConfig,
     PdfSummaryAnchor,
@@ -51,6 +53,7 @@ from caspar.models import (
     VirtualLiabilityEntry,
 )
 from caspar.parsers import inspect_csv_file
+from caspar.reconcile import reconcile_credit_card_payments
 from caspar.report import generate_report
 from caspar.storage import LedgerStore
 from caspar.workspace import (
@@ -366,6 +369,32 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ov_set.add_argument("--one-off", default=None, help="'true' or 'false'")
     p_ov_set.add_argument("--life-event", default=None, help="Linked life event_id")
     p_ov_set.add_argument("--notes", default=None, help="Optional override notes")
+
+    # payment-link (credit card statement-to-payment settlement links)
+    p_pl = sub.add_parser(
+        "payment-link",
+        help="Inspect or manually link payment transaction(s) to a credit card statement balance",
+    )
+    pl_sub = p_pl.add_subparsers(dest="payment_link_cmd", required=True)
+    p_pl_set = pl_sub.add_parser(
+        "set",
+        help="Manually link one or more payment transactions to a credit card statement (overrides auto-match)",
+    )
+    p_pl_set.add_argument("statement_id", help="Credit card statement_id to settle")
+    p_pl_set.add_argument(
+        "--txn",
+        dest="txn_ids",
+        action="append",
+        required=True,
+        help="Payment txn_id (repeat --txn for multiple prepayments)",
+    )
+    p_pl_set.add_argument("--notes", default=None, help="Optional settlement note (e.g. post-close refund)")
+    p_pl_rm = pl_sub.add_parser(
+        "remove",
+        help="Remove a manual payment link from config/overrides.yaml and re-run automatic matching",
+    )
+    p_pl_rm.add_argument("statement_id", help="Credit card statement_id to unlink")
+    pl_sub.add_parser("list", help="List credit card statements and their linked payment status")
 
     # rule
     p_rule = sub.add_parser("rule", help="Manage deterministic Household Memory rules")
@@ -851,7 +880,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 updated_at=utc_now(),
             )
             existing[txn_id] = new_ov
-            updated_cfg = OverridesConfig(overrides=[existing[k] for k in sorted(existing.keys())])
+            updated_cfg = OverridesConfig(
+                overrides=[existing[k] for k in sorted(existing.keys())],
+                statement_payment_links=list(config.overrides.statement_payment_links),
+            )
             # Validate cross-store before writing
             txns_by_id = {t.txn_id: t for t in store.get_transactions()}
             if txn_id not in txns_by_id:
@@ -863,6 +895,117 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 raise CasparError("Override validation failed:\n" + "\n".join(issues))
             _info(f"Saved override for {txn_id} in config/overrides.yaml")
             return 0
+
+        if cmd == "payment-link":
+            pl_cmd = str(args.payment_link_cmd)
+            if pl_cmd == "list":
+                rows = compute_credit_card_payments(
+                    None,
+                    "everyone",
+                    config,
+                    store.get_statements(),
+                    store.get_transactions(),
+                    store.get_statement_payment_links(),
+                )
+                if not rows:
+                    _info("No credit card statements found in ledger.")
+                    return 0
+                for row in rows:
+                    src_s = row.link_source.value if row.link_source is not None else "none"
+                    txns_s = ",".join(row.linked_txn_ids) if row.linked_txn_ids else "-"
+                    note_s = f" ({row.notes})" if row.notes else ""
+                    _info(
+                        f"{row.statement_id} | {row.account_name} | closed={row.period_end} | "
+                        f"due={row.statement_balance:.2f} | paid={row.linked_paid_amount:.2f} | "
+                        f"delta={row.delta:+.2f} {row.currency} | {row.status.value} [{src_s}] | "
+                        f"txns={txns_s}{note_s}"
+                    )
+                return 0
+
+            if pl_cmd == "set":
+                stmt_id = str(args.statement_id)
+                txn_id_list = [str(t) for t in args.txn_ids]
+                existing_links = {lnk.statement_id: lnk for lnk in config.overrides.statement_payment_links}
+                try:
+                    new_link = ManualStatementPaymentLink(
+                        statement_id=stmt_id,
+                        txn_ids=txn_id_list,
+                        notes=str(args.notes) if args.notes is not None else None,
+                        updated_at=utc_now(),
+                    )
+                except PydanticValidationError as exc:
+                    raise CasparUsageError(f"Invalid payment-link arguments:\n{exc}") from exc
+                existing_links[stmt_id] = new_link
+                updated_ov_cfg = OverridesConfig(
+                    overrides=list(config.overrides.overrides),
+                    statement_payment_links=[existing_links[k] for k in sorted(existing_links.keys())],
+                )
+                write_yaml_atomic(data_dir / "config" / "overrides.yaml", updated_ov_cfg)
+                issues = validate_workspace(data_dir)
+                if issues:
+                    write_yaml_atomic(data_dir / "config" / "overrides.yaml", config.overrides)
+                    raise CasparError("Payment link validation failed:\n" + "\n".join(issues))
+
+                refreshed_cfg = load_workspace_config(data_dir)
+                now = utc_now()
+                cc_links, cc_transfer_txns = reconcile_credit_card_payments(
+                    store.get_statements(),
+                    store.get_transactions(),
+                    refreshed_cfg,
+                    now,
+                )
+                with store.transaction() as conn:
+                    for tid in cc_transfer_txns:
+                        store.mark_transaction_internal_transfer(conn, tid)
+                    store.replace_statement_payment_links(conn, cc_links)
+
+                rows = compute_credit_card_payments(
+                    None,
+                    "everyone",
+                    refreshed_cfg,
+                    store.get_statements(),
+                    store.get_transactions(),
+                    cc_links,
+                )
+                matched_row = next((r for r in rows if r.statement_id == stmt_id), None)
+                if matched_row is not None:
+                    _info(
+                        f"Linked {len(txn_id_list)} payment txn(s) to {stmt_id}: "
+                        f"due={matched_row.statement_balance:.2f}, paid={matched_row.linked_paid_amount:.2f}, "
+                        f"delta={matched_row.delta:+.2f} {matched_row.currency} ({matched_row.status.value})"
+                    )
+                else:
+                    _info(f"Saved manual payment link for {stmt_id} in config/overrides.yaml")
+                return 0
+
+            if pl_cmd == "remove":
+                stmt_id = str(args.statement_id)
+                remaining_links = [
+                    lnk for lnk in config.overrides.statement_payment_links if lnk.statement_id != stmt_id
+                ]
+                if len(remaining_links) == len(config.overrides.statement_payment_links):
+                    raise CasparError(
+                        f"No manual payment link found for statement {stmt_id!r} in config/overrides.yaml"
+                    )
+                updated_ov_cfg = OverridesConfig(
+                    overrides=list(config.overrides.overrides),
+                    statement_payment_links=remaining_links,
+                )
+                write_yaml_atomic(data_dir / "config" / "overrides.yaml", updated_ov_cfg)
+                refreshed_cfg = load_workspace_config(data_dir)
+                now = utc_now()
+                cc_links, cc_transfer_txns = reconcile_credit_card_payments(
+                    store.get_statements(),
+                    store.get_transactions(),
+                    refreshed_cfg,
+                    now,
+                )
+                with store.transaction() as conn:
+                    for tid in cc_transfer_txns:
+                        store.mark_transaction_internal_transfer(conn, tid)
+                    store.replace_statement_payment_links(conn, cc_links)
+                _info(f"Removed manual payment link for {stmt_id} and refreshed automatic matching.")
+                return 0
 
         if cmd == "rule":
             r_cmd = str(args.rule_cmd)

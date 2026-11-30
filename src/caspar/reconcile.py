@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import re
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_EVEN, Decimal
 from typing import TYPE_CHECKING, Final, Literal, assert_never, assert_type
 
 from caspar.models import (
+    CC_PAYMENT_MAX_SUBSET,
+    CC_PAYMENT_WINDOW_DAYS,
     USD,
     Account,
+    AccountType,
     AssetClass,
     CasparError,
     ClassificationOrigin,
@@ -23,6 +27,8 @@ from caspar.models import (
     PriceSource,
     ReconciliationStatus,
     RuleType,
+    StatementPaymentLinkRecord,
+    StatementPaymentLinkSource,
     TransactionOverride,
     TransactionRecord,
     WorkspaceConfig,
@@ -603,3 +609,270 @@ def build_life_event_txn_index(config: WorkspaceConfig) -> dict[str, str]:
         for txn_id in event.linked_txn_ids:
             mapping[txn_id] = event.event_id
     return mapping
+
+
+_CC_PAYMENT_KEYWORDS: Final[tuple[str, ...]] = (
+    "payment",
+    "autopay",
+    "auto pay",
+    "epay",
+    "credit card",
+    "card pay",
+    "bill pay",
+    "billpay",
+    "pmt",
+)
+_CC_HINT_STOPWORDS: Final[frozenset[str]] = frozenset(
+    {"bank", "card", "credit", "account", "joint", "reserve", "checking", "savings", "personal", "business"}
+)
+_FUNDING_ACCOUNT_TYPES: Final[frozenset[AccountType]] = frozenset(
+    {AccountType.CHECKING, AccountType.SAVINGS, AccountType.BROKERAGE}
+)
+
+
+def _has_cc_payment_hint(txn: TransactionRecord, cc_account: Account) -> bool:
+    """Return True if a transaction looks like a payment toward cc_account."""
+    if txn.is_internal_transfer or txn.auto_category_id == "internal_transfer":
+        return True
+    haystack = f"{txn.normalized_merchant} {txn.raw_description}".lower()
+    if any(kw in haystack for kw in _CC_PAYMENT_KEYWORDS):
+        return True
+    acct_tokens = re.findall(r"[a-z0-9]{4,}", f"{cc_account.institution} {cc_account.name}".lower())
+    return any(tok not in _CC_HINT_STOPWORDS and tok in haystack for tok in acct_tokens)
+
+
+def _find_unique_exact_subset(
+    candidates: Sequence[tuple[TransactionRecord, Decimal]],
+    target: Decimal,
+    tol: Decimal,
+) -> list[TransactionRecord] | None:
+    """Find a unique subset of 1..CC_PAYMENT_MAX_SUBSET candidates summing to target within tol."""
+    bounded = candidates[:24]
+    max_k = min(CC_PAYMENT_MAX_SUBSET, len(bounded))
+    for k in range(1, max_k + 1):
+        matches: list[list[TransactionRecord]] = []
+        for combo in itertools.combinations(bounded, k):
+            total = sum((amt for _, amt in combo), Decimal("0"))
+            if abs(total - target) <= tol:
+                matches.append([t for t, _ in combo])
+                if len(matches) > 1:
+                    break
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            return None  # Ambiguous — never guess; let user manually link
+    return None
+
+
+def reconcile_credit_card_payments(
+    statements: Sequence[StatementRecord],
+    transactions: Sequence[TransactionRecord],
+    config: WorkspaceConfig,
+    now: datetime,
+) -> tuple[list[StatementPaymentLinkRecord], set[str]]:
+    """Match credit card statement closing balances to bank/brokerage (or card-side) payment events.
+
+    Precedence: authoritative manual links in config/overrides.yaml ALWAYS win over automatic matching.
+    Returns (all_links_to_persist, txn_ids_to_mark_internal_transfer).
+    """
+    account_map = {a.account_id: a for a in config.accounts.accounts}
+    stmt_map = {s.statement_id: s for s in statements}
+    txn_map = {t.txn_id: t for t in transactions}
+    overrides_by_txn = {o.txn_id: o for o in config.overrides.overrides}
+    life_event_by_txn = build_life_event_txn_index(config)
+
+    def _can_mark_transfer(txn: TransactionRecord) -> bool:
+        ov = overrides_by_txn.get(txn.txn_id)
+        return not (
+            ov is not None and ov.override_category_id is not None and ov.override_category_id != "internal_transfer"
+        )
+
+    def _has_explicit_non_transfer_classification(txn: TransactionRecord) -> bool:
+        eff = resolve_effective_classification(txn, config, overrides_by_txn, life_event_by_txn)
+        return eff.origin in (ClassificationOrigin.OVERRIDE, ClassificationOrigin.RULE) and (
+            eff.category_id != "internal_transfer"
+        )
+
+    links: list[StatementPaymentLinkRecord] = []
+    transfer_txn_ids: set[str] = set()
+    manual_statement_ids: set[str] = set()
+    used_txn_ids: set[str] = set()
+
+    # 1. Apply authoritative manual links from config/overrides.yaml
+    for manual in config.overrides.statement_payment_links:
+        if manual.statement_id not in stmt_map:
+            continue
+        manual_statement_ids.add(manual.statement_id)
+        for tid in manual.txn_ids:
+            txn_opt = txn_map.get(tid)
+            if txn_opt is None:
+                continue
+            links.append(
+                StatementPaymentLinkRecord(
+                    statement_id=manual.statement_id,
+                    txn_id=tid,
+                    source=StatementPaymentLinkSource.MANUAL,
+                    notes=manual.notes,
+                    linked_at=manual.updated_at,
+                )
+            )
+            used_txn_ids.add(tid)
+            if _can_mark_transfer(txn_opt):
+                transfer_txn_ids.add(tid)
+            if txn_opt.transfer_pair_id is not None:
+                used_txn_ids.add(txn_opt.transfer_pair_id)
+                paired = txn_map.get(txn_opt.transfer_pair_id)
+                if paired is not None and _can_mark_transfer(paired):
+                    transfer_txn_ids.add(paired.txn_id)
+
+    # 2. Conservative deterministic auto-matching for unlinked credit-card statements with balance due (< 0)
+    cc_statements = [
+        s
+        for s in statements
+        if s.statement_id not in manual_statement_ids
+        and s.account_id in account_map
+        and account_map[s.account_id].type == AccountType.CREDIT_CARD
+        and s.closing_balance is not None
+        and s.closing_balance < Decimal("0")
+    ]
+    cc_statements.sort(key=lambda s: (s.period_end, s.statement_id))
+
+    def _txn_amount_for_stmt(txn: TransactionRecord, target_stmt: StatementRecord) -> Decimal:
+        if txn.currency == target_stmt.currency:
+            return abs(txn.amount)
+        return abs(
+            convert_to_usd(
+                txn.amount,
+                txn.currency,
+                txn.posted_date,
+                config.fx_rates.fx_rates,
+                settled_usd_amount=txn.settled_usd_amount,
+            )
+        )
+
+    for stmt in cc_statements:
+        assert stmt.closing_balance is not None
+        cc_account = account_map[stmt.account_id]
+        due_native = abs(stmt.closing_balance)
+        due_usd = abs(
+            convert_to_usd(
+                stmt.closing_balance,
+                stmt.currency,
+                stmt.period_end,
+                config.fx_rates.fx_rates,
+            )
+        )
+        win_start = stmt.period_end
+        win_end = stmt.period_end + timedelta(days=CC_PAYMENT_WINDOW_DAYS)
+
+        # Tier 1: Transfer-paired funding-account outflows whose paired leg is a post-close inflow on this card
+        tier1_native: list[tuple[TransactionRecord, Decimal]] = []
+        tier1_usd: list[tuple[TransactionRecord, Decimal]] = []
+        for txn in transactions:
+            if txn.txn_id in used_txn_ids or txn.amount >= Decimal("0"):
+                continue
+            acct = account_map.get(txn.account_id)
+            if acct is None or acct.type not in _FUNDING_ACCOUNT_TYPES:
+                continue
+            if txn.transfer_pair_id is None:
+                continue
+            cc_leg = txn_map.get(txn.transfer_pair_id)
+            if (
+                cc_leg is None
+                or cc_leg.txn_id in used_txn_ids
+                or cc_leg.account_id != stmt.account_id
+                or cc_leg.statement_id == stmt.statement_id
+                or cc_leg.amount <= Decimal("0")
+            ):
+                continue
+            in_window = (win_start <= cc_leg.posted_date <= win_end) or (win_start <= txn.posted_date <= win_end)
+            if not in_window:
+                continue
+            amt = _txn_amount_for_stmt(txn, stmt)
+            if txn.currency == stmt.currency:
+                tier1_native.append((txn, amt))
+            else:
+                tier1_usd.append((txn, amt))
+
+        matched: list[TransactionRecord] | None = None
+        if tier1_native:
+            matched = _find_unique_exact_subset(tier1_native, due_native, BANK_RECON_TOLERANCE)
+        if matched is None and tier1_usd:
+            matched = _find_unique_exact_subset(tier1_usd, due_usd, max(Decimal("0.05"), Decimal("0.005") * due_usd))
+
+        # Tier 2: Hinted unpaired funding-account outflows (e.g. next card statement not yet imported)
+        if matched is None:
+            tier2_native: list[tuple[TransactionRecord, Decimal]] = []
+            tier2_usd: list[tuple[TransactionRecord, Decimal]] = []
+            for txn in transactions:
+                if txn.txn_id in used_txn_ids or txn.amount >= Decimal("0"):
+                    continue
+                acct = account_map.get(txn.account_id)
+                if acct is None or acct.type not in _FUNDING_ACCOUNT_TYPES:
+                    continue
+                if not (win_start <= txn.posted_date <= win_end):
+                    continue
+                if txn.transfer_pair_id is not None:
+                    paired = txn_map.get(txn.transfer_pair_id)
+                    if paired is not None and paired.account_id != stmt.account_id:
+                        continue
+                if _has_explicit_non_transfer_classification(txn):
+                    continue
+                if not _has_cc_payment_hint(txn, cc_account):
+                    continue
+                amt = _txn_amount_for_stmt(txn, stmt)
+                if txn.currency == stmt.currency:
+                    tier2_native.append((txn, amt))
+                else:
+                    tier2_usd.append((txn, amt))
+
+            if tier2_native:
+                matched = _find_unique_exact_subset(tier2_native, due_native, BANK_RECON_TOLERANCE)
+            if matched is None and tier2_usd:
+                matched = _find_unique_exact_subset(
+                    tier2_usd, due_usd, max(Decimal("0.05"), Decimal("0.005") * due_usd)
+                )
+
+        # Tier 3: Card-side positive payment inflows (when funding bank account is untracked)
+        if matched is None:
+            tier3_native: list[tuple[TransactionRecord, Decimal]] = []
+            for txn in transactions:
+                if txn.txn_id in used_txn_ids or txn.amount <= Decimal("0"):
+                    continue
+                if txn.account_id != stmt.account_id or txn.statement_id == stmt.statement_id:
+                    continue
+                if txn.transfer_pair_id is not None:
+                    continue
+                if not (win_start < txn.posted_date <= win_end):
+                    continue
+                if _has_explicit_non_transfer_classification(txn):
+                    continue
+                if not _has_cc_payment_hint(txn, cc_account):
+                    continue
+                tier3_native.append((txn, abs(txn.amount)))
+
+            if tier3_native:
+                matched = _find_unique_exact_subset(tier3_native, due_native, BANK_RECON_TOLERANCE)
+
+        if matched is not None:
+            for txn in matched:
+                links.append(
+                    StatementPaymentLinkRecord(
+                        statement_id=stmt.statement_id,
+                        txn_id=txn.txn_id,
+                        source=StatementPaymentLinkSource.AUTO,
+                        notes=None,
+                        linked_at=now,
+                    )
+                )
+                used_txn_ids.add(txn.txn_id)
+                if _can_mark_transfer(txn):
+                    transfer_txn_ids.add(txn.txn_id)
+                if txn.transfer_pair_id is not None:
+                    used_txn_ids.add(txn.transfer_pair_id)
+                    paired = txn_map.get(txn.transfer_pair_id)
+                    if paired is not None and _can_mark_transfer(paired):
+                        transfer_txn_ids.add(paired.txn_id)
+
+    links.sort(key=lambda item: (item.statement_id, item.txn_id))
+    return links, transfer_txn_ids
