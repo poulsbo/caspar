@@ -1,4 +1,4 @@
-"""Statement ingestion pipeline (Mode 1 Paired CSV+PDF, CSV, OFX, QFX) with ACID commits."""
+"""Statement ingestion pipeline (Mode 1 Paired CSV+PDF and standalone CSV) with ACID commits."""
 
 from __future__ import annotations
 
@@ -31,7 +31,6 @@ from caspar.parsers import (
     match_csv_profile,
     parse_csv_statement,
     parse_csv_statements,
-    parse_ofx_statement,
 )
 from caspar.reconcile import (
     build_dedup_fingerprints,
@@ -539,11 +538,10 @@ def ingest_path(
     store: LedgerStore,
     *,
     explicit_profile_id: str | None = None,
-    explicit_account_id: str | None = None,
     accept_mismatch: bool = False,
     dry_run: bool = False,
 ) -> IngestRunSummary:
-    """Ingest standalone deterministic CSV/OFX/QFX statements and detect Mode 1 CSV+PDF pairs in inbox/."""
+    """Ingest standalone deterministic CSV statements and detect Mode 1 CSV+PDF pairs in inbox/."""
     scan_target = target.expanduser().resolve() if target is not None else (data_dir / "inbox")
     if not scan_target.exists():
         raise CasparError(f"Ingest path does not exist: {scan_target}")
@@ -582,18 +580,6 @@ def ingest_path(
                     dry_run=dry_run,
                 )
                 committed.append(summary)
-        elif suffix in (".ofx", ".qfx"):
-            parsed_ofx = parse_ofx_statement(file_path, config, explicit_account_id)
-            summary = commit_parsed_statement(
-                parsed_ofx,
-                file_path,
-                data_dir,
-                config,
-                store,
-                accept_mismatch=accept_mismatch,
-                dry_run=dry_run,
-            )
-            committed.append(summary)
 
     return IngestRunSummary(
         committed=tuple(committed),

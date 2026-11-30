@@ -248,10 +248,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_onb_fin.add_argument("--force", action="store_true", help="Allow overwriting existing profile/account config")
 
     # ingest
-    p_ing = sub.add_parser("ingest", help="Deterministically ingest CSV/OFX/QFX or zero-AI Mode 1 CSV+PDF pairs")
+    p_ing = sub.add_parser("ingest", help="Deterministically ingest CSV or zero-AI Mode 1 CSV+PDF pairs")
     p_ing.add_argument("path", nargs="?", default=None, help="Optional file or folder (defaults to inbox/)")
     p_ing.add_argument("--profile", default=None, help="Explicit CSV profile ID")
-    p_ing.add_argument("--account", default=None, help="Explicit account ID for OFX/QFX")
     p_ing.add_argument("--pdf", dest="pdf_path", default=None, help="Mode 1 zero-AI fast path: paired statement PDF")
     p_ing.add_argument("--csv", dest="csv_path", default=None, help="Mode 1 zero-AI fast path: paired CSV")
     p_ing.add_argument(
@@ -704,7 +703,6 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 config,
                 store,
                 explicit_profile_id=args.profile,
-                explicit_account_id=args.account,
                 accept_mismatch=bool(args.accept_mismatch),
                 dry_run=bool(args.dry_run),
             )

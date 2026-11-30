@@ -153,8 +153,6 @@ class CategoryKind(StrEnum):
 class SourceFormat(StrEnum):
     CSV = "csv"
     CSV_PDF_PAIR = "csv_pdf_pair"
-    OFX = "ofx"
-    QFX = "qfx"
     PDF_AI = "pdf_ai"
 
 
@@ -668,7 +666,7 @@ class TransactionRecord(StrictModel):
 
 
 class ParsedTransaction(StrictModel):
-    """Canonical transaction parsed from CSV, OFX/QFX, or AI extraction."""
+    """Canonical transaction parsed from CSV or AI extraction."""
 
     posted_date: date
     amount: ExactDecimal
@@ -682,7 +680,7 @@ class ParsedTransaction(StrictModel):
 
 
 class ParsedHolding(StrictModel):
-    """Canonical holding parsed from Positions CSV, OFX/QFX, or AI extraction."""
+    """Canonical holding parsed from Positions CSV or AI extraction."""
 
     symbol: str = Field(min_length=1)
     name: str = Field(min_length=1)

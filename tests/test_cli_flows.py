@@ -165,12 +165,12 @@ def test_config_resolution_init_and_no_cwd_fallback(
     assert run_cli(["init", str(real_ws)]) == 0
 
 
-def test_ingest_csv_ofx_transfers_dedup_and_ambiguous_profile(
+def test_ingest_csv_transfers_dedup_holdings_and_ambiguous_profile(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Ingest verifies CSV/OFX parsing, multi-profile failure, SHA-256 & txn dedup, transfer pairing, and PDF notice."""
+    """Ingest verifies bank/card/holdings CSV parsing, ambiguous profiles, dedup, transfer pairing, and PDF notice."""
     data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
 
     # Create a checking CSV with 2 identical legitimate same-day coffees, payroll, and a card payment transfer
@@ -202,31 +202,49 @@ def test_ingest_csv_ofx_transfers_dedup_and_ambiguous_profile(
     assert "multiple profiles" in capsys.readouterr().err.lower()
     ambig_path.unlink()
 
-    # Add credit-card OFX (SGML 1.x) containing the matching +500 payment + Trader Joe's grocery spend
-    cc_ofx = data_dir / "inbox" / "sapphire_2026-11.ofx"
-    cc_ofx.write_text(
-        "OFXHEADER:100\n\n<OFX><CREDITCARDMSGSRSV1><CCSTMTTRNRS><CCSTMTRS>"
-        "<CURDEF>USD<CCACCTFROM><ACCTID>44556677</CCACCTFROM>"
-        "<BANKTRANLIST><DTSTART>20261101<DTEND>20261130"
-        "<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261110<TRNAMT>-120.00<NAME>TRADER JOE'S #124</STMTTRN>"
-        "<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20261116<TRNAMT>500.00<NAME>PAYMENT THANK YOU</STMTTRN>"
-        "</BANKTRANLIST><LEDGERBAL><BALAMT>-120.00<DTASOF>20261130</LEDGERBAL>"
-        "</CCSTMTRS></CCSTMTTRNRS></CREDITCARDMSGSRSV1></OFX>\n",
+    # Add credit-card CSV profile & statement containing matching +500 payment + Trader Joe's grocery spend
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "sapphire_card.yaml",
+        CsvProfile(
+            profile_id="sapphire_card",
+            account_id="sapphire_card",
+            filename_patterns=["sapphire_*.csv"],
+            date_column="Date",
+            date_format="%Y-%m-%d",
+            description_column="Description",
+            amount_column="Amount",
+            opening_balance_column="Opening",
+            closing_balance_column="Closing",
+        ),
+    )
+    cc_csv = data_dir / "inbox" / "sapphire_2026-11.csv"
+    cc_csv.write_text(
+        "Date,Description,Amount,Opening,Closing\n"
+        "2026-11-10,TRADER JOE'S #124,-120.00,-500.00,-120.00\n"
+        "2026-11-16,PAYMENT THANK YOU,500.00,-500.00,-120.00\n",
         encoding="utf-8",
     )
 
-    # Add brokerage OFX (holdings with omitted UNITPRICE on VTI to test derived statement pricing + cash sweep)
-    brok_ofx = data_dir / "inbox" / "vanguard_2026-11.qfx"
-    brok_ofx.write_text(
-        "<OFX><SECLISTMSGSRSV1><SECLIST><STOCKINFO><SECINFO>"
-        "<SECID><UNIQUEID>922908769</SECID><SECNAME>Vanguard Total Stock ETF</SECNAME><TICKER>VTI</TICKER>"
-        "</SECINFO></STOCKINFO></SECLIST></SECLISTMSGSRSV1>"
-        "<INVSTMTMSGSRSV1><INVSTMTTRNRS><INVSTMTRS><DTASOF>20261130<CURDEF>USD"
-        "<INVACCTFROM><ACCTID>VG-778899</INVACCTFROM>"
-        "<INVPOSLIST><POSSTOCK><INVPOS><SECID><UNIQUEID>922908769</SECID>"
-        "<UNITS>100<MKTVAL>28500.00</INVPOS></POSSTOCK></INVPOSLIST>"
-        "<INVBAL><AVAILCASH>1500.00</INVBAL>"
-        "</INVSTMTRS></INVSTMTTRNRS></INVSTMTMSGSRSV1></OFX>\n",
+    # Add brokerage holdings CSV profile (omitted unit_price_column to verify derived statement pricing + cash sweep)
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "vanguard_holdings.yaml",
+        CsvProfile(
+            profile_id="vanguard_holdings",
+            account_id="vanguard_taxable",
+            kind=CsvProfileKind.HOLDINGS,
+            filename_patterns=["vanguard_holdings_*.csv"],
+            symbol_column="Symbol",
+            name_column="Name",
+            quantity_column="Shares",
+            market_value_column="MarketValue",
+            cash_row_patterns=[r"VMFXX"],
+        ),
+    )
+    brok_csv = data_dir / "inbox" / "vanguard_holdings_2026-11.csv"
+    brok_csv.write_text(
+        "Symbol,Name,Shares,MarketValue\n"
+        "VTI,Vanguard Total Stock ETF,100,28500.00\n"
+        "VMFXX,Federal Money Market,1500,1500.00\n",
         encoding="utf-8",
     )
 
@@ -1304,19 +1322,48 @@ def test_report_sign_safe_uncategorized_stale_statements_and_coverage_note(
     )
     assert run_cli(["ingest"]) == 0
 
-    # 2. Credit card OFX closing mid-month (2026-11-18) with uncategorized inflow (+$200) and outflow (-$50)
-    cc_ofx = data_dir / "inbox" / "sapphire_2026-11.ofx"
-    cc_ofx.write_text(
-        "OFXHEADER:100\n\n<OFX><CREDITCARDMSGSRSV1><CCSTMTTRNRS><CCSTMTRS>"
-        "<CURDEF>USD<CCACCTFROM><ACCTID>44556677</CCACCTFROM>"
-        "<BANKTRANLIST><DTSTART>20261019<DTEND>20261118"
-        "<STMTTRN><TRNTYPE>CREDIT<DTPOSTED>20261105<TRNAMT>200.00<NAME>CASHBACK REWARD CREDIT</STMTTRN>"
-        "<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>20261110<TRNAMT>-50.00<NAME>CORNER CAFE</STMTTRN>"
-        "</BANKTRANLIST><LEDGERBAL><BALAMT>-50.00<DTASOF>20261118</LEDGERBAL>"
-        "</CCSTMTRS></CCSTMTTRNRS></CREDITCARDMSGSRSV1></OFX>\n",
+    # 2. Credit card Mode 1 pair closing mid-month (2026-11-18) with uncategorized inflow (+$200) and outflow (-$50)
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "sapphire_card.yaml",
+        CsvProfile(
+            profile_id="sapphire_card",
+            account_id="sapphire_card",
+            filename_patterns=["sapphire_*.csv"],
+            date_column="Date",
+            date_format="%Y-%m-%d",
+            description_column="Description",
+            amount_column="Amount",
+            opening_balance_column="Opening",
+            closing_balance_column="Closing",
+        ),
+    )
+    cc_csv = data_dir / "inbox" / "sapphire_2026-11.csv"
+    cc_csv.write_text(
+        "Date,Description,Amount,Opening,Closing\n"
+        "2026-11-05,CASHBACK REWARD CREDIT,200.00,-200.00,-50.00\n"
+        "2026-11-10,CORNER CAFE,-50.00,-200.00,-50.00\n",
         encoding="utf-8",
     )
-    assert run_cli(["ingest"]) == 0
+    cc_pdf = data_dir / "inbox" / "sapphire_2026-11.pdf"
+    cc_pdf.write_bytes(_build_minimal_pdf(["Sapphire Reserve 2026-10-19 to 2026-11-18 Closing Balance $50.00"]))
+    assert (
+        run_cli(
+            [
+                "ingest",
+                "--csv",
+                str(cc_csv),
+                "--pdf",
+                str(cc_pdf),
+                "--period",
+                "2026-10-19..2026-11-18",
+                "--opening",
+                "-200.00",
+                "--closing",
+                "-50.00",
+            ]
+        )
+        == 0
+    )
 
     report_path = data_dir / "reports" / "nov_check.md"
     assert run_cli(["report", "--month", "2026-11", "--output", str(report_path)]) == 0
@@ -1346,19 +1393,29 @@ def test_credit_card_statement_payment_auto_and_manual_linking(
     """Credit card statements auto-match bank payments, exclude them from spend, and allow manual linking."""
     data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
 
-    # 1. Three Sapphire card statements (Sep -$500 partial refund case, Oct -$350 1-pay, Nov -$300 2-pay split)
-    for stem, start, end, amt, bal in (
-        ("sapphire_2026-09", "20260819", "20260918", "-500.00", "-500.00"),
-        ("sapphire_2026-10", "20260919", "20261018", "-350.00", "-350.00"),
-        ("sapphire_2026-11", "20261019", "20261118", "-300.00", "-300.00"),
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "sapphire_card.yaml",
+        CsvProfile(
+            profile_id="sapphire_card",
+            account_id="sapphire_card",
+            filename_patterns=["sapphire_*.csv"],
+            date_column="Date",
+            date_format="%Y-%m-%d",
+            description_column="Description",
+            amount_column="Amount",
+            opening_balance_column="Opening",
+            closing_balance_column="Closing",
+        ),
+    )
+
+    # 1. Three Sapphire card CSV statements (Sep -$500 partial refund case, Oct -$350 1-pay, Nov -$300 2-pay split)
+    for stem, end, amt, bal in (
+        ("sapphire_2026-09", "2026-09-18", "-500.00", "-500.00"),
+        ("sapphire_2026-10", "2026-10-18", "-350.00", "-350.00"),
+        ("sapphire_2026-11", "2026-11-18", "-300.00", "-300.00"),
     ):
-        (data_dir / "inbox" / f"{stem}.ofx").write_text(
-            "OFXHEADER:100\n\n<OFX><CREDITCARDMSGSRSV1><CCSTMTTRNRS><CCSTMTRS>"
-            "<CURDEF>USD<CCACCTFROM><ACCTID>44556677</CCACCTFROM>"
-            f"<BANKTRANLIST><DTSTART>{start}<DTEND>{end}"
-            f"<STMTTRN><TRNTYPE>DEBIT<DTPOSTED>{end}<TRNAMT>{amt}<NAME>RETAIL PURCHASE</STMTTRN>"
-            f"</BANKTRANLIST><LEDGERBAL><BALAMT>{bal}<DTASOF>{end}</LEDGERBAL>"
-            "</CCSTMTRS></CCSTMTTRNRS></CREDITCARDMSGSRSV1></OFX>\n",
+        (data_dir / "inbox" / f"{stem}.csv").write_text(
+            f"Date,Description,Amount,Opening,Closing\n{end},RETAIL PURCHASE,{amt},0.00,{bal}\n",
             encoding="utf-8",
         )
     assert run_cli(["ingest"]) == 0

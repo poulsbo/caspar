@@ -17,13 +17,12 @@ A lightweight, local-first, single-household personal finance CLI built around h
 flowchart TD
     subgraph Inputs["Raw Periodic Statements"]
         CSV["Bank, Card & Brokerage CSVs (Transactions / Positions)"]
-        OFX["Bank / Card / Brokerage OFX & QFX"]
         PDF["Digital Statement PDFs (Authoritative Summary Anchors)"]
     end
 
     subgraph Engine["Caspar Python CLI (uv, Strictly Typed)"]
         PdfText["Local Digital PDF Text Layer & Grounding Index"]
-        Ingest["Deterministic CSV/OFX Ingest, Mode 1 Pairing & Dedup"]
+        Ingest["Deterministic CSV Ingest, Mode 1 Pairing & Dedup"]
         Reconcile["Verbatim Grounding, Math Reconciliation, Diagnostics, FX & Transfers"]
         RulesEngine["Deterministic Rules & Override Precedence"]
         AIExport["AI Job Exporter (Built-in PII Redaction, Zero Raw PDFs)"]
@@ -45,7 +44,6 @@ flowchart TD
 
     CSV --> Ingest
     CSV --> AIExport
-    OFX --> Ingest
     PDF --> PdfText
     PdfText --> AIExport
     PdfText --> Ingest
@@ -109,7 +107,7 @@ uv run caspar onboard finish ~/caspar-data/ai_jobs/inbox/onboard_result.json \
 
 ### Ingest Statements & Generate Reports
 ```bash
-# Deterministic ingest of standalone CSV / OFX / QFX (detects Mode 1 CSV+PDF pairs in inbox/)
+# Deterministic ingest of standalone CSVs (detects Mode 1 CSV+PDF pairs in inbox/)
 uv run caspar ingest
 
 # Zero-AI Mode 1 fast path for a CSV + PDF pair when typing summary balances directly

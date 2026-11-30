@@ -14,13 +14,13 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** ar
 ### 1.1 Purpose & Priority Hierarchy
 Caspar is a local-first, single-household personal finance CLI governed by an explicit four-tier priority order:
 - **(a) Current Balances & Positions (Priority 1):** Latest verified account balances, cross-brokerage equity/ETF holdings, and manual virtual `Assets`/`Liabilities` valuations in USD, with stale-snapshot visibility.
-- **(b) Cash Flow (Priority 2):** Calendar-month operating inflows, outflows, net cash flow, and savings rate derived from CSV (or OFX/QFX) transactions—with matched transfers and one-off life events excluded, sign-based routing for uncategorized items, and transparent statement-coverage notes when an account's latest statement closed before month-end.
+- **(b) Cash Flow (Priority 2):** Calendar-month operating inflows, outflows, net cash flow, and savings rate derived from CSV transactions—with matched transfers and one-off life events excluded, sign-based routing for uncategorized items, and transparent statement-coverage notes when an account's latest statement closed before month-end.
 - **(c) Categorization & Attribution (Priority 3):** Deterministic rules, non-clobbered human overrides, and optional offline AI batch classification.
 - **(d) Anomaly Detection (Priority 4):** Rolling category baselines using median and **Median Absolute Deviation (MAD)** plus optional qualitative AI monthly review.
 
 To deliver these priorities, Caspar:
 1. Maintains a durable household data workspace combining small, human-edited **YAML** configuration/override files with a single ACID **SQLite 3** ledger database.
-2. Deterministically parses periodic **CSV** (transaction activity and brokerage positions), **OFX**, and **QFX** exports from banks, credit cards, and brokerages, and cross-reconciles them against authoritative **paired PDF statement summaries** (**Mode 1: Paired CSV + PDF**).
+2. Deterministically parses periodic **CSV** exports (transaction activity and brokerage positions) from banks, credit cards, and brokerages, and cross-reconciles them against authoritative **paired PDF statement summaries** (**Mode 1: Paired CSV + PDF**).
 3. Defers **2-step new-account onboarding**, **PDF summary extraction** (via locally extracted, PII-redacted digital text layers), **unmatched transaction categorization**, **AI-assisted reconciliation**, and **qualitative monthly review** to an optional, stateless **Offline Batch AI Job** protocol (`onboard` and `export-ai` ↔ `import-ai`) with built-in, non-switchable PII redaction, verbatim source-text grounding, and mandatory deterministic reconciliation.
 4. Emits a concise terminal summary and a **single-file GitHub-Flavored Markdown report**.
 
@@ -97,9 +97,9 @@ Caspar defines two built-in virtual accounts—**`Assets`** and **`Liabilities`*
 - Invariant: `Uncategorized` and `Internal Transfer` MUST always exist and MUST NOT be deleted.
 
 ### 2.5 Statements (Ingestion Provenance)
-- Fields: `statement_id`, `account_id`, `source_file` (relative archived path), `source_format` (`csv` | `csv_pdf_pair` | `ofx` | `qfx` | `pdf_ai`), `file_sha256`, optional `companion_files[]` (additional archived relative paths and SHA-256 digests for Mode 1 paired CSV+PDF or multi-CSV brokerage bundles), `period_start`, `period_end`, `currency`, `opening_balance` (optional if source format omits it), `closing_balance` (optional if source format omits it), optional `total_credits` and `total_debits` (if printed on the statement summary), `reconciliation_status` (`verified` | `mismatch` | `manual` | `unverified_no_balance`), `reconciliation_delta` (decimal in native currency, `0.00` when verified), `provenance` (e.g., deterministic profile ID(s), `ofx-parser`, or AI job IDs), `ingested_at`.
+- Fields: `statement_id`, `account_id`, `source_file` (relative archived path), `source_format` (`csv` | `csv_pdf_pair` | `pdf_ai`), `file_sha256`, optional `companion_files[]` (additional archived relative paths and SHA-256 digests for Mode 1 paired CSV+PDF or multi-CSV brokerage bundles), `period_start`, `period_end`, `currency`, `opening_balance` (optional if source format omits it), `closing_balance` (optional if source format omits it), optional `total_credits` and `total_debits` (if printed on the statement summary), `reconciliation_status` (`verified` | `mismatch` | `manual` | `unverified_no_balance`), `reconciliation_delta` (decimal in native currency, `0.00` when verified), `provenance` (e.g., deterministic profile ID(s) or AI job IDs), `ingested_at`.
 - Invariants:
-  - `file_sha256` (and any companion PDF SHA-256 for paired statements) MUST be unique across committed statements; attempting to re-ingest a primary CSV/OFX/QFX or paired PDF whose SHA-256 is already recorded MUST be rejected without mutating the ledger.
+  - `file_sha256` (and any companion PDF SHA-256 for paired statements) MUST be unique across committed statements; attempting to re-ingest a primary CSV or paired PDF whose SHA-256 is already recorded MUST be rejected without mutating the ledger.
   - `period_start <= period_end`.
 
 ### 2.6 Balance Snapshots
@@ -109,7 +109,7 @@ Caspar defines two built-in virtual accounts—**`Assets`** and **`Liabilities`*
 ### 2.7 Holding Snapshots & Statement-Authoritative Pricing
 - Fields: `holding_id`, `account_id`, `statement_id` (nullable), `as_of_date`, `symbol` (normalized uppercase ticker, or `CASH`), `name`, `asset_class` (`etf` | `equity` | `mutual_fund` | `bond` | `cash` | `other`), `quantity` (decimal `>= 0`), `unit_price` (decimal `>= 0`, native currency), `price_source` (`statement` | `derived_from_statement` | `manual`), `market_value` (decimal `>= 0`, native currency), `currency`.
 - Pricing & Reconciliation Invariants:
-  - **Statement-Authoritative Pricing:** Equity, ETF, mutual fund, and bond prices MUST be sourced exclusively from periodic brokerage statements (OFX/QFX investment positions, brokerage position CSVs, or `extract_statement` PDF AI jobs) as of each statement's `as_of_date`. Caspar MUST NOT fetch external market quotes and MUST NOT retroactively re-price a statement's holdings using prices from another statement or date, so holdings always reconcile strictly to the brokerage statement's printed closing balance.
+  - **Statement-Authoritative Pricing:** Equity, ETF, mutual fund, and bond prices MUST be sourced exclusively from periodic brokerage statements (brokerage position CSVs or `extract_statement` PDF AI jobs) as of each statement's `as_of_date`. Caspar MUST NOT fetch external market quotes and MUST NOT retroactively re-price a statement's holdings using prices from another statement or date, so holdings always reconcile strictly to the brokerage statement's printed closing balance.
   - **Derived Unit Price:** If a brokerage statement reports `quantity` (`> 0`) and `market_value` but omits an explicit `unit_price`, Caspar MUST derive `unit_price = market_value / quantity` (in high-precision decimal arithmetic) and record `price_source = derived_from_statement`.
   - Holdings from a statement snapshot represent the complete position set for that account on `as_of_date`.
 
@@ -290,7 +290,7 @@ Caspar provides a dedicated 2-step offline-AI workflow to onboard a new account 
   - On any failure: writes **zero files**, prints exact deterministic diagnostics (sign inversion, date-boundary leakage, column mismatch, or ungrounded PDF value), keeps `<job_id>` active for retry, and exits `1`.
   - On pass: unless `--dry-run`, atomically appends the new account to `config/accounts.yaml` (if new), atomically writes each `config/csv_profiles/<profile_id>.yaml`, marks `<job_id>` applied, and prints the saved configuration summary.
 
-#### `caspar ingest [<path>] [--profile <profile_id>] [--account <account_id>] [--pdf <path>] [--positions-csv <path>] [--activity-csv <path>] [--period YYYY-MM-DD..YYYY-MM-DD] [--opening <dec>] [--closing <dec>] [--as-of YYYY-MM-DD] [--accept-mismatch] [--dry-run]`
+#### `caspar ingest [<path>] [--profile <profile_id>] [--pdf <path>] [--csv <path>] [--positions-csv <path>] [--activity-csv <path>] [--period YYYY-MM-DD..YYYY-MM-DD] [--opening <dec>] [--closing <dec>] [--as-of YYYY-MM-DD] [--accept-mismatch] [--dry-run]`
 - Scans `inbox/` (or `<path>` if provided) for statement files, or ingests an explicitly supplied CSV + PDF bundle (supporting **non-matching filenames** via `--csv`/`--positions-csv`/`--activity-csv` + `--pdf`).
 - **Mode 1 Pairing Detection in `inbox/`:**
   - Automatically detects matching CSV + PDF pairs sharing a filename stem (e.g., `<stem>.csv` + `<stem>.pdf`, or `<stem>_positions.csv` [+ `<stem>_activity.csv`] + `<stem>.pdf`).
@@ -300,11 +300,10 @@ Caspar provides a dedicated 2-step offline-AI workflow to onboard a new account 
   - If `--profile <profile_id>` is supplied, uses that profile (failing with exit `1` if unknown).
   - Otherwise matches filename against `filename_patterns` across all `config/csv_profiles/*.yaml`.
   - MUST fail with exit `1` and an actionable error if **zero** profiles match OR if **multiple** profiles match (listing all conflicting `profile_id`s and advising the user to pass `--profile <profile_id>` or narrow the filename patterns).
-- **OFX / QFX:** Parses checking, savings, credit-card, and brokerage OFX/QFX statements; maps to an account via `--account` or configured `account_identifiers` match (failing with exit `1` if zero or multiple accounts match).
 - **Unpaired PDF:** Reports each unpaired PDF found in `inbox/` and advises pairing it with its CSV (Mode 1) or checking future PDF-only support.
 - **Processing Pipeline per Deterministic / Paired Statement:**
   1. Compute SHA-256 of primary file (and paired PDF when present); reject if already present in `ledger/caspar.db`.
-  2. Parse statement metadata, balances, holdings (if brokerage Positions CSV or OFX/QFX), and transactions (allowing `0` transactions cleanly when `opening_balance == closing_balance`).
+  2. Parse statement metadata, balances, holdings (if brokerage Positions CSV), and transactions (allowing `0` transactions cleanly when `opening_balance == closing_balance`).
   3. Run automated deterministic reconciliation and diagnostics (Section 6.2). If a mismatch exceeds tolerance:
      - Default: roll back without mutating `ledger/caspar.db`, print the exact delta and deterministic diagnostic findings, and advise running `caspar export-ai reconcile` (or `--accept-mismatch`), then exit `1`.
      - With `--accept-mismatch`: commit with `reconciliation_status=manual` and record `reconciliation_delta` (surfaced automatically in the report's Needs Attention section).
@@ -457,7 +456,7 @@ Every exported job includes:
   - Status is `verified` if $|\Delta| \le 0.01$ (native currency); otherwise `mismatch`.
   - **Dormant / Zero-Activity Statements:** A statement with `0` transactions where `|closing_balance - opening_balance| <= 0.01` MUST reconcile cleanly as `verified` (not treated as a parse failure).
   - **Optional Printed Summary Totals:** When `total_credits` and/or `total_debits` are extracted from the statement summary, Caspar MUST also verify `sum(positive txns)` against `|total_credits|` and `|sum(negative txns)|` against `|total_debits|` (within `\$0.01`) to detect offsetting errors.
-  - **Per-Row Running Balance Chain:** When the source CSV/OFX includes a running balance column, Caspar MUST verify chronological running-balance consistency and flag any row where `prior_running_balance + txn.amount != row_running_balance`.
+  - **Per-Row Running Balance Chain:** When the source CSV includes a running balance column, Caspar MUST verify chronological running-balance consistency and flag any row where `prior_running_balance + txn.amount != row_running_balance`.
   - **Non-Monotonic Order Permitted:** Transaction rows MUST NOT be required to appear in globally monotonic date order (real credit-card statements group by cardholder or section).
 - **Brokerage Holdings Statements** (when `holdings` and `closing_balance` are present):
   - Portfolio check: $\Delta_{\text{portfolio}} = \text{closing\_balance} - \sum_{h \in \text{holdings}} h.\text{market\_value}$. Status is `verified` if $|\Delta_{\text{portfolio}}| \le 0.05$ (`0.01` when cash sweep is included as a `CASH` holding).
@@ -469,7 +468,7 @@ Every exported job includes:
   1. **Global or Single-Row Sign Inversion:** Check whether negating *all* transaction amounts (common credit-card CSV sign inversion) or flipping the sign of any single transaction (magnitude $\approx |\Delta| / 2$) resolves the mismatch within tolerance; report exact candidate row(s).
   2. **Single Missing / Duplicate / Subtotal Row:** Check whether any single transaction (or pair of identical transactions) has magnitude matching $|\Delta|$ within tolerance, flagging probable duplicate or spurious subtotal rows.
   3. **Date-Boundary Cutoff Check:** Check whether transactions posted within `±3` days of `period_start` or `period_end` (including excluded CSV rows just outside the statement window) sum to $\Delta$ (or $-\Delta$), indicating statement cutoff or transaction-vs-posted-date leakage.
-  4. **Running-Balance Localization:** When the source CSV/OFX includes a running balance column, walk chronologically and report the *first exact row* where `prior_running_balance + txn.amount != row_running_balance`.
+  4. **Running-Balance Localization:** When the source CSV includes a running balance column, walk chronologically and report the *first exact row* where `prior_running_balance + txn.amount != row_running_balance`.
   5. **Brokerage Diagnostics:** List every holding violating `quantity * unit_price ≈ market_value` with its exact row delta; if no `CASH` holding is present and $\Delta_{\text{portfolio}} > 0$, explicitly report `"Possible omitted cash sweep position equal to <delta>"`.
 
 ### 6.3 Internal Transfer Matching & Credit Card Statement-to-Payment Linking
@@ -592,7 +591,7 @@ For every transaction, effective category and effective member attribution MUST 
 ## 8. Behavioral Acceptance Criteria
 
 Static analysis, typing, and engineering standards live in [`AGENTS.md`](AGENTS.md). An implementation conforms to this specification only when automated behavioral tests pass covering at minimum:
-1. **End-to-End Workspace Lifecycle & Config Resolution:** `~/.config/caspar.yaml` resolution & precedence (`--data-dir` > `CASPAR_DATA_DIR` > `~/.config/caspar.yaml`), `init` → `ingest` (CSV + OFX/QFX, including zero-match and multi-profile-match failure cases) → `validate` → `export-ai` → `import-ai` → `override` / `payment-link` / `rule` / `asset` / `liability` → `report` → `export-csv`, verified against a realistic multi-member, multi-currency synthetic household dataset.
+1. **End-to-End Workspace Lifecycle & Config Resolution:** `~/.config/caspar.yaml` resolution & precedence (`--data-dir` > `CASPAR_DATA_DIR` > `~/.config/caspar.yaml`), `init` → `ingest` (CSV and Mode 1 CSV+PDF, including zero-match and multi-profile-match failure cases) → `validate` → `export-ai` → `import-ai` → `override` / `payment-link` / `rule` / `asset` / `liability` → `report` → `export-csv`, verified against a realistic multi-member, multi-currency synthetic household dataset.
 2. **2-Step Orthogonal Account Onboarding (`caspar onboard start` ↔ `caspar onboard finish`):** Proves onboarding a brand-new account via CLI flags with non-matching CSV + PDF filenames (both credit card and brokerage Positions + Activity CSVs) redacts all new-account identifiers and member names in Step 1, rejects wrong file pairs or unreconciled/ungrounded AI proposals with zero disk writes while staying retryable, and on verified reconciliation atomically writes `config/accounts.yaml` and `config/csv_profiles/*.yaml` with **zero** writes to `ledger/caspar.db` and **zero** file moves from `inbox/`.
 3. **Mode 1 Paired CSV + PDF Ingestion, Hardened CSV Parsing & Verbatim PDF Grounding:** Proves both auto-stem pairing and explicit non-matching filename pairing for banking/card (`Transactions CSV + PDF`) and brokerage (`Positions CSV + optional Activity CSV + PDF`), including header banners, disclaimer footers, dual-table CSV sections, settlement-adjusted dates, `Debit`/`Credit` pairs, `transfer_row_patterns` auto-tagging as `Internal Transfer`, dormant 0-transaction statements, verbatim PDF text-layer grounding rejection of fabricated digits, encrypted/scanned PDF rejection, and atomic archival of all paired files together.
 4. **Virtual `Assets` & `Liabilities` + Life-Event Integration:** Proves home/vehicle entries in virtual `Assets` and manual debts in virtual `Liabilities` contribute smoothly to Net Worth with proportional member ownership, stale-valuation `> 90d` flags (and statement-backed `> 45d` stale snapshot flags), and historical preservation when values are updated or zeroed out; and linked life-event cash outflows are excluded from operating cash flow by default and included under `--include-one-offs`.
@@ -608,6 +607,7 @@ Static analysis, typing, and engineering standards live in [`AGENTS.md`](AGENTS.
 
 The following capabilities are explicitly deferred beyond Mode 1 and noted for potential future spec revisions:
 - **Deterministic Transaction-Level Anomaly Flagging:** Lightweight statistical/rule-based transaction-level anomaly detection (e.g., potential duplicate charges within a short window, single-transaction merchant/category outliers, or sudden recurring subscription jumps) surfaced directly in `caspar report` without requiring an AI review run.
+- **OFX / QFX Statement Adapter:** Optional full-fidelity OFX/QFX ingestion (including investment activity and multi-account files) via a dedicated standards-compliant parser if a recurring institution does not provide usable CSV exports.
 - **PDF-Only Full Statement Extraction (Mode 3):** Full transaction-table and holdings-table extraction from redacted digital PDF text layers for PDF-only institutions or history older than bank CSV download windows (still gated by verbatim text-layer grounding and penny reconciliation).
 - **Opt-In Scanned / Raw PDF Visual Fallback:** Explicit opt-in attachment of image-only PDFs (with privacy warning) when local OCR is unavailable.
 - **Automatic PDF Page-Chunking:** Splitting long (>8–10 page) PDF statements into indexed chunks during full PDF extraction to avoid LLM output truncation on very large credit-card statements.
