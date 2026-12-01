@@ -109,6 +109,7 @@ uv run caspar onboard finish ~/caspar-data/ai_jobs/inbox/onboard_result.json \
 ```bash
 # Deterministic ingest of standalone CSVs (detects Mode 1 CSV+PDF pairs in inbox/)
 uv run caspar ingest
+uv run caspar ingest Portfolio_Positions_Nov-30-2026.csv --as-of 2026-11-30
 
 # Zero-AI Mode 1 fast path for a CSV + PDF pair when typing summary balances directly
 uv run caspar ingest --csv card_nov.csv --pdf card_nov.pdf \
@@ -126,6 +127,7 @@ All AI jobs apply **built-in, non-switchable two-pass PII redaction** with singl
 # 1. Export a PII-redacted bundle (.md or .zip)
 uv run caspar export-ai extract                          # Mode 1 CSV+PDF pairs in inbox/ (default: .md)
 uv run caspar export-ai extract --csv a.csv --pdf b.pdf  # Explicit non-matching CSV + PDF pair
+uv run caspar export-ai extract --pdf oct.pdf --csv history.csv --account cma --account spouse_ira  # Consolidated PDF + coarse PDF-only account
 uv run caspar export-ai categorize --format md           # Unmatched txns + post-override few-shot examples
 uv run caspar export-ai reconcile --statement <stmt_id>  # AI-assisted reconciliation for mismatched statements
 uv run caspar export-ai review --month 2026-11           # Optional calm monthly narrative digest

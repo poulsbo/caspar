@@ -187,6 +187,7 @@ def reconcile_statement(
     statement: ParsedStatement,
     *,
     excluded_boundary_txns: Sequence[ParsedTransaction] = (),
+    account_type: AccountType | None = None,
 ) -> ReconciliationResult:
     """Run deterministic statement reconciliation and automated mismatch diagnostics."""
     diagnostics: list[str] = []
@@ -224,6 +225,21 @@ def reconcile_statement(
             diagnostics=tuple(diagnostics),
         )
         return assert_type(result, ReconciliationResult)
+
+    # 1b. Brokerage / retirement statements without holdings (Activity CSV + PDF or coarse PDF-only balance summary)
+    # Unrealized market gains/losses move balances without transaction rows, so banking cash math does not apply.
+    if account_type in (AccountType.BROKERAGE, AccountType.RETIREMENT):
+        if statement.closing_balance is not None:
+            return ReconciliationResult(
+                status=ReconciliationStatus.VERIFIED,
+                delta=Decimal("0.00"),
+                diagnostics=(),
+            )
+        return ReconciliationResult(
+            status=ReconciliationStatus.UNVERIFIED_NO_BALANCE,
+            delta=Decimal("0.00"),
+            diagnostics=(),
+        )
 
     # 2. Banking / credit card reconciliation when opening & closing balances exist
     if statement.opening_balance is None or statement.closing_balance is None:

@@ -64,7 +64,7 @@ This section defines the domain entities and invariants that Caspar MUST enforce
   - `institution` (bank/brokerage name)
   - `type`: `checking` | `savings` | `credit_card` | `brokerage` | `retirement` | `loan`
   - `subtype` (optional free text)
-  - `account_identifiers` (optional list of known account numbers, masked suffixes, or card last-4 digits used for matching statements and PII redaction)
+  - `account_identifiers` (optional list of known account numbers, masked suffixes, or card last-4 digits used for matching statements and PII redaction; matching and redaction MUST normalize hyphens and whitespace so hyphenated PDF numbers and unhyphenated CSV numbers match identically)
   - `currency` (ISO-4217 3-letter uppercase code, e.g., `USD`, `EUR`, `GBP`, `CAD`)
   - `ownership`: map of `member_id -> decimal weight` (each weight `> 0` and `<= 1`)
   - `default_member_attribution`: `shared` or a valid `member_id`
@@ -283,43 +283,45 @@ Caspar provides a dedicated 2-step offline-AI workflow to onboard a new account 
     1. Resolves `job_id` in `ai_jobs/.redaction_maps/<job_id>.json` (rejects unknown or already-applied `job_id`s; allows retries while unapplied).
     2. Verifies the SHA-256 of every supplied CSV and PDF matches the exact files sampled in `onboard start`.
     3. Validates the AI-proposed `csv_profiles[]` against Section 3.4, verifies every supplied CSV uniquely matches its proposed profile's `filename_patterns` without ambiguous collision against existing profiles, and refuses to overwrite an existing `profile_id` unless `--force` is passed.
-    4. Parses the **entire** local CSV file(s) using the proposed profile(s).
+    4. Parses the **entire** local CSV file(s) using the proposed profile(s) (when `account_column` is set for a multi-account CSV, filters strictly to rows matching the target account so accounts in a multi-account export can be onboarded incrementally).
     5. Runs **Verbatim PDF Text-Layer Grounding** (Section 6.2) on every balance, total, and date in the AI-extracted `pdf_summary`.
     6. Runs **Cross-Source Arithmetic Reconciliation** (Section 6.2) between the parsed CSV(s) and `pdf_summary`:
        - Banking / Credit Card: `PDF.opening_balance + sum(CSV.transactions in [period_start, period_end]) == PDF.closing_balance` (within `\$0.01`) plus optional `total_credits`/`total_debits`.
-       - Brokerage: `sum(Positions_CSV.market_value) == PDF.closing_balance` (within tolerance) and `quantity * unit_price ≈ market_value` per holding, plus clean parsing of optional Activity CSV (reporting rows auto-tagged as `Internal Transfer`).
+       - Brokerage / Retirement: `sum(Positions_CSV.market_value) == PDF.closing_balance` (within tolerance) and `quantity * unit_price ≈ market_value` per holding when a Positions CSV is supplied, plus clean parsing of optional Activity CSV (reporting rows auto-tagged as `Internal Transfer`).
   - On any failure: writes **zero files**, prints exact deterministic diagnostics (sign inversion, date-boundary leakage, column mismatch, or ungrounded PDF value), keeps `<job_id>` active for retry, and exits `1`.
   - On pass: unless `--dry-run`, atomically appends the new account to `config/accounts.yaml` (if new), atomically writes each `config/csv_profiles/<profile_id>.yaml`, marks `<job_id>` applied, and prints the saved configuration summary.
 
-#### `caspar ingest [<path>] [--profile <profile_id>] [--pdf <path>] [--csv <path>] [--positions-csv <path>] [--activity-csv <path>] [--period YYYY-MM-DD..YYYY-MM-DD] [--opening <dec>] [--closing <dec>] [--as-of YYYY-MM-DD] [--accept-mismatch] [--dry-run]`
-- Scans `inbox/` (or `<path>` if provided) for statement files, or ingests an explicitly supplied CSV + PDF bundle (supporting **non-matching filenames** via `--csv`/`--positions-csv`/`--activity-csv` + `--pdf`).
+#### `caspar ingest [<path>] [--profile <profile_id>] [--account <account_id>] [--pdf <path>] [--csv <path>] [--positions-csv <path>] [--activity-csv <path>] [--period YYYY-MM-DD..YYYY-MM-DD] [--opening <dec>] [--closing <dec>] [--as-of YYYY-MM-DD] [--accept-mismatch] [--dry-run]`
+- Scans `inbox/` (or `<path>` if provided) for statement files, or ingests an explicitly supplied CSV + PDF bundle (supporting **non-matching filenames** via `--csv`/`--positions-csv`/`--activity-csv` + `--pdf`, multi-account CSVs sliced to `--account`, or coarse PDF-only balance summaries via `--account <id> --pdf <path> --period ... --closing ...`).
+- For standalone Positions CSV ingestion (`caspar ingest <positions.csv> --as-of YYYY-MM-DD`), `--as-of` sets the authoritative snapshot date for all accounts parsed from that file (defaulting to today if omitted).
 - **Mode 1 Pairing Detection in `inbox/`:**
   - Automatically detects matching CSV + PDF pairs sharing a filename stem (e.g., `<stem>.csv` + `<stem>.pdf`, or `<stem>_positions.csv` [+ `<stem>_activity.csv`] + `<stem>.pdf`).
   - When a CSV in `inbox/` has a paired PDF and manual summary anchors (`--opening`/`--closing`/`--period` or `--as-of`/`--closing`) are **not** supplied, `ingest` reports the pair and instructs the user to run `caspar export-ai extract` (or pass explicit summary flags for the zero-AI fast path) rather than committing an unverified CSV.
-  - When explicit summary flags ARE supplied alongside `--pdf`, `ingest` runs the full Mode 1 cross-reconciliation gate (Section 6.2), commits atomically as `source_format = csv_pdf_pair` (`verified`), and archives all paired files together under `archive/YYYY-MM/`.
+  - When explicit summary flags ARE supplied alongside `--pdf`, `ingest` runs the full Mode 1 cross-reconciliation gate (Section 6.2), commits atomically as `source_format = csv_pdf_pair` (or `pdf_ai` when PDF-only), and archives all paired files together under `archive/YYYY-MM/`.
 - **CSV Profile Matching:**
   - If `--profile <profile_id>` is supplied, uses that profile (failing with exit `1` if unknown).
   - Otherwise matches filename against `filename_patterns` across all `config/csv_profiles/*.yaml`.
   - MUST fail with exit `1` and an actionable error if **zero** profiles match OR if **multiple** profiles match (listing all conflicting `profile_id`s and advising the user to pass `--profile <profile_id>` or narrow the filename patterns).
-- **Unpaired PDF:** Reports each unpaired PDF found in `inbox/` and advises pairing it with its CSV (Mode 1) or checking future PDF-only support.
+- **Unpaired PDF:** Reports each unpaired PDF found in `inbox/` and advises pairing it with its CSV (Mode 1) or running `caspar export-ai extract --pdf <path> --account <account_id>` for coarse PDF-only balance extraction.
 - **Processing Pipeline per Deterministic / Paired Statement:**
-  1. Compute SHA-256 of primary file (and paired PDF when present); reject if already present in `ledger/caspar.db`.
-  2. Parse statement metadata, balances, holdings (if brokerage Positions CSV), and transactions (allowing `0` transactions cleanly when `opening_balance == closing_balance`).
+  1. Compute SHA-256 of primary file (and paired PDF when present); reject if already present in `ledger/caspar.db` for the target account (`(account_id, file_sha256)`).
+  2. Parse statement metadata, balances, holdings (if brokerage Positions CSV), and transactions (allowing `0` transactions cleanly when `opening_balance == closing_balance` or for dormant/investment accounts).
   3. Run automated deterministic reconciliation and diagnostics (Section 6.2). If a mismatch exceeds tolerance:
      - Default: roll back without mutating `ledger/caspar.db`, print the exact delta and deterministic diagnostic findings, and advise running `caspar export-ai reconcile` (or `--accept-mismatch`), then exit `1`.
      - With `--accept-mismatch`: commit with `reconciliation_status=manual` and record `reconciliation_delta` (surfaced automatically in the report's Needs Attention section).
   4. Deduplicate transactions against existing account transactions using deterministic fingerprints.
   5. Auto-classify transactions matching profile `transfer_row_patterns` as `Internal Transfer` (`is_internal_transfer = true`), then match cross-account internal transfers (Section 6.3).
   6. Apply active deterministic `config/rules.yaml` rules (Section 6.7), leaving `config/overrides.yaml` untouched.
-  7. Commit all records inside one ACID SQLite transaction and move all processed source file(s) (CSV(s) + paired PDF) into `archive/YYYY-MM/` (skipped under `--dry-run`).
+  7. Commit all records inside one ACID SQLite transaction and move all processed source file(s) (CSV(s) + paired PDF) into `archive/YYYY-MM/` once every account slice referencing a shared file has committed (skipped under `--dry-run`).
 
 #### `caspar export-ai <extract|categorize|reconcile|review> [--month YYYY-MM] [--format zip|md] [--output <path>]`
 - Generates an offline AI Job bundle in `ai_jobs/outbox/` (or `--output`) with **mandatory, non-switchable PII redaction** and a **fresh single-use redaction map** (Section 5).
-- `extract` (**Mode 1 Paired CSV + PDF Summary Extraction**):
-  - Auto-discovers matching CSV + PDF pairs in `inbox/` by shared filename stem (banking/card `<stem>.csv` + `<stem>.pdf`, or brokerage `<stem>_positions.csv` [+ `<stem>_activity.csv`] + `<stem>.pdf`), AND accepts explicit CLI pairing for **non-matching filenames**:
-    - `--csv <path> --pdf <path>` (repeatable or paired via `--pair`), and
-    - `--positions-csv <path> [--activity-csv <path>] --pdf <path>` for brokerages, plus optional `[--summary-pages <N>]` (default `2`).
-  - For every paired PDF: checks encryption (fails cleanly if password-locked), probes for a digital text layer (fails cleanly with local OCR guidance if image-only), extracts layout-preserved text from the summary pages locally, runs **Pass 1 + Pass 2 PII redaction** directly on the extracted text, and records a local verbatim-grounding index + file SHA-256 digests in `ai_jobs/.redaction_maps/<job_id>.json`.
+- `extract` (**Mode 1 Paired CSV + PDF Summary Extraction & Consolidated Multi-Account PDF Extraction**):
+  - Auto-discovers matching CSV + PDF pairs in `inbox/` by shared filename stem (banking/card `<stem>.csv` + `<stem>.pdf`, or brokerage `<stem>_positions.csv` [+ `<stem>_activity.csv`] + `<stem>.pdf`), AND accepts explicit CLI pairing for **non-matching filenames** and **consolidated multi-account PDFs**:
+    - `--csv <path> --pdf <path>` (single-account or multi-account CSV profile with `account_column`),
+    - `--positions-csv <path> [--activity-csv <path>] --pdf <path>` for brokerages,
+    - repeatable `--account <account_id>` alongside `--pdf <path>` (with or without `--csv`/`--positions-csv`/`--activity-csv`) to extract multiple accounts from one consolidated PDF in a single job—pairing each account with its sliced CSV rows when available, or exporting a **coarse PDF-only balance summary** (`pdf_balance_summary`) for accounts tracked without CSVs (such as spousal IRAs or dormant accounts), plus optional `[--summary-pages <N>]` (default `2`).
+  - For every paired or consolidated PDF: checks encryption (fails cleanly if password-locked), probes for a digital text layer (fails cleanly with local OCR guidance if image-only), extracts layout-preserved text from the summary pages locally (including shared PDF text once when multiple target accounts reference the same consolidated PDF), runs **Pass 1 + Pass 2 PII redaction** directly on the extracted text, and records a local verbatim-grounding index + file SHA-256 digests in `ai_jobs/.redaction_maps/<job_id>.json`.
   - Exports **zero raw binary PDFs** for digital Mode 1 pairs—supporting both `--format md` (copy-pasteable single Markdown file) and `--format zip`.
 - `categorize`: Packages ONLY transactions that currently have no human override, are not internal transfers, and have no active deterministic rule match (scoped to `--month` if given, otherwise all uncategorized transactions), along with active redacted `rules.yaml`, `categories.yaml`, redacted member tokens, and **curated redacted post-override few-shot examples** from previously categorized transactions (Section 5.3). Exits `0` cleanly without writing an empty bundle if zero transactions need categorization.
 - `reconcile`: Exports a reconciliation assistance bundle for a mismatched statement (`--statement <statement_id>` for a previously `--accept-mismatch` committed statement, or `--file <path>` / `--failed-import <result.json>` for an uncommitted statement that failed reconciliation). Includes balances, exact delta, deterministic diagnostic findings (Section 6.2), redacted parsed rows/holdings, and redacted PDF text-layer excerpts when applicable.
@@ -365,8 +367,8 @@ Redaction MUST run in two ordered passes so known entities always map to their s
 
 1. **Pass 1 — Known Configured Entities (Structured Fields + Free-Text Occurrences):**
    Every configured entity referenced in `PROMPT.md` or `payload.json`—whether in a structured field or occurring inside a free-text description/title/note, CSV sample, or locally extracted PDF text—MUST be replaced with its deterministic typed opaque token:
-   - Household members (real `name` and `member_id`) → `MEMBER_01`, `MEMBER_02`, ... (retaining only non-PII `role`: `adult` | `dependent`).
-   - Institution accounts (real `name`, `institution`, `account_id`, and every entry in `account_identifiers` such as known account numbers or card last-4 digits—including any new account metadata supplied via CLI flags to `onboard start`) → `ACCT_<TYPE>_01`, `ACCT_<TYPE>_02`, ... (e.g., `ACCT_CHECKING_01`, `ACCT_CREDIT_CARD_02`, `ACCT_BROKERAGE_01`, retaining `type`, `currency`, and ownership weights keyed by `MEMBER_XX`).
+   - Household members (real `name`—including middle-initial variants such as `First M. Last`—and `member_id`) → `MEMBER_01`, `MEMBER_02`, ... (retaining only non-PII `role`: `adult` | `dependent`).
+   - Institution accounts (real `name`, `institution`, `account_id`, and every entry in `account_identifiers` such as known account numbers or card last-4 digits, matching both hyphenated and unhyphenated renderings for identifiers of 6+ characters—including any new account metadata supplied via CLI flags to `onboard start`) → `ACCT_<TYPE>_01`, `ACCT_<TYPE>_02`, ... (e.g., `ACCT_CHECKING_01`, `ACCT_CREDIT_CARD_02`, `ACCT_BROKERAGE_01`, retaining `type`, `currency`, and ownership weights keyed by `MEMBER_XX`).
    - Virtual `Assets` entries (real `name` and `entry_id`) → `ASSET_01`, `ASSET_02`, ... (retaining `category`, `currency`, and ownership weights).
    - Virtual `Liabilities` entries (real `name` and `entry_id`) → `LIABILITY_01`, `LIABILITY_02`, ... (retaining `category`, `currency`, and ownership weights).
    - Transactions → `TXN_000001`, `TXN_000002`, ... (mapped 1:1 to internal `txn_id`).
@@ -459,10 +461,11 @@ Every exported job includes:
   - **Optional Printed Summary Totals:** When `total_credits` and/or `total_debits` are extracted from the statement summary, Caspar MUST also verify `sum(positive txns)` against `|total_credits|` and `|sum(negative txns)|` against `|total_debits|` (within `\$0.01`) to detect offsetting errors.
   - **Per-Row Running Balance Chain:** When the source CSV includes a running balance column, Caspar MUST verify chronological running-balance consistency and flag any row where `prior_running_balance + txn.amount != row_running_balance`.
   - **Non-Monotonic Order Permitted:** Transaction rows MUST NOT be required to appear in globally monotonic date order (real credit-card statements group by cardholder or section).
-- **Brokerage Holdings Statements** (when `holdings` and `closing_balance` are present):
-  - Portfolio check: $\Delta_{\text{portfolio}} = \text{closing\_balance} - \sum_{h \in \text{holdings}} h.\text{market\_value}$. Status is `verified` if $|\Delta_{\text{portfolio}}| \le 0.05$ (`0.01` when cash sweep is included as a `CASH` holding).
-  - Per-holding check: each holding MUST satisfy $|h.\text{quantity} \times h.\text{unit\_price} - h.\text{market\_value}| \le \max(0.05,\ 0.001 \times h.\text{market\_value})$ (except `cash` where `quantity == market_value` and `unit_price == 1`). Any violating holding fails validation/reconciliation.
-  - Brokerage statements reconcile on holdings value rather than `opening_balance + sum(activity) == closing_balance` because unrealized market gains/losses move balances without transaction rows.
+- **Brokerage & Retirement Statements:**
+  - When `holdings` and `closing_balance` are present:
+    - Portfolio check: $\Delta_{\text{portfolio}} = \text{closing\_balance} - \sum_{h \in \text{holdings}} h.\text{market\_value}$. Status is `verified` if $|\Delta_{\text{portfolio}}| \le 0.05$ (`0.01` when cash sweep is included as a `CASH` holding).
+    - Per-holding check: each holding MUST satisfy $|h.\text{quantity} \times h.\text{unit\_price} - h.\text{market\_value}| \le \max(0.05,\ 0.001 \times h.\text{market\_value})$ (except `cash` where `quantity == market_value` and `unit_price == 1`). Any violating holding fails validation/reconciliation.
+  - Brokerage and retirement statements reconcile on holdings value rather than `opening_balance + sum(activity) == closing_balance` because unrealized market gains/losses move balances without transaction rows. Accordingly, when a `brokerage` or `retirement` statement supplies an authoritative `closing_balance` without a holdings table for that period (for example, a historical monthly PDF paired with an Activity CSV when only live positions are downloadable, or a coarse PDF-only balance snapshot for a spousal IRA), Caspar MUST NOT falsely flag it with banking cash-balance arithmetic and MUST record `reconciliation_status = verified` (`delta = 0.00`) once verbatim PDF grounding passes.
 - **Non-Blocking Continuity & Boundary Warnings:**
   - Caspar SHOULD emit non-blocking warnings (never hard import blockers) when (a) a statement's `opening_balance` differs from the immediately preceding committed statement's `closing_balance` for the same account, or (b) a paired CSV contains transactions outside `[period_start, period_end]` that were excluded during period slicing.
 - **Automated Deterministic Diagnostics on Mismatch:** Whenever $|\Delta|$ exceeds tolerance, Caspar MUST automatically run deterministic diagnostics and output all applicable findings (and include them in any `export-ai reconcile` payload):
@@ -604,10 +607,9 @@ Static analysis, typing, and engineering standards live in [`AGENTS.md`](AGENTS.
 
 ---
 
-## 9. Potential Future Enhancements & Known Multi-Account Dry-Run Follow-Ups (Non-Normative)
+## 9. Potential Future Enhancements (Non-Normative)
 
-The following capabilities and known dry-run follow-ups are noted for upcoming spec revisions as real provider exports are onboarded:
-- **Single-File Multi-Account CSV & Consolidated Multi-Account PDF Support (Mode 1):** Currently standalone `caspar ingest` supports splitting multi-account CSVs via `account_column`, while Mode 1 (`onboard`, `export-ai extract`, `import-ai`, `ingest --pdf`) assumes one account per CSV + PDF pair and SQLite enforces global `file_sha256` uniqueness. When onboarding a provider that exports multiple accounts in a single CSV (e.g., Vanguard `ofxdownload.csv`) and/or a consolidated multi-account PDF: (1) scope statement `file_sha256` uniqueness per `(account_id, file_sha256)` so multiple account slices from one CSV commit cleanly, and (2) extend Mode 1 pairing and onboarding to slice by `account_column` across paired PDFs.
+The following capabilities are intentionally deferred to future spec revisions as additional real provider exports are onboarded:
 - **Deterministic Transaction-Level Anomaly Flagging:** Lightweight statistical/rule-based transaction-level anomaly detection (e.g., potential duplicate charges within a short window, single-transaction merchant/category outliers, or sudden recurring subscription jumps) surfaced directly in `caspar report` without requiring an AI review run.
 - **OFX / QFX Statement Adapter:** Optional full-fidelity OFX/QFX ingestion (including investment activity and multi-account files) via a dedicated standards-compliant parser if a recurring institution does not provide usable CSV exports.
 - **PDF-Only Full Statement Extraction (Mode 3):** Full transaction-table and holdings-table extraction from redacted digital PDF text layers for PDF-only institutions or history older than bank CSV download windows (still gated by verbatim text-layer grounding and penny reconciliation).

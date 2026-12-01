@@ -120,6 +120,7 @@ class JobRedactor:
 
     def _init_configured_entities(self) -> None:
         raw_pairs: list[tuple[str, str, bool]] = []  # (literal, token, word_boundary)
+        regex_pairs: list[tuple[int, str, str]] = []  # (sort_len, raw_regex, token)
 
         for idx, member in enumerate(sorted(self._config.household.members, key=lambda m: m.member_id), start=1):
             tok = f"MEMBER_{idx:02d}"
@@ -127,6 +128,10 @@ class JobRedactor:
             self._tok_to_member[tok] = member.member_id
             self._tok_to_member_name[tok] = member.name
             raw_pairs.append((member.name, tok, True))
+            parts = member.name.split()
+            if len(parts) >= 2:
+                mid_pat = rf"\b{re.escape(parts[0])}(?:\s+[A-Za-z]\.?)?\s+{re.escape(parts[-1])}\b"
+                regex_pairs.append((len(member.name) + 2, mid_pat, tok))
             if len(member.member_id) >= 3:
                 raw_pairs.append((member.member_id, tok, True))
 
@@ -146,6 +151,10 @@ class JobRedactor:
                 cleaned_id = ident.strip()
                 if cleaned_id:
                     raw_pairs.append((cleaned_id, tok, False))
+                    stripped_id = re.sub(r"[-\s]+", "", cleaned_id)
+                    if len(stripped_id) >= 6:
+                        flex_pat = r"[-\s]?".join(re.escape(ch) for ch in stripped_id)
+                        regex_pairs.append((len(cleaned_id) + 2, flex_pat, tok))
 
         for idx, asset in enumerate(sorted(self._config.assets_liabilities.assets, key=lambda a: a.entry_id), start=1):
             tok = f"ASSET_{idx:02d}"
@@ -177,8 +186,15 @@ class JobRedactor:
             self._tok_to_event_title[tok] = event.title
 
         # Deduplicate & sort longest-first so "Chase Sapphire Reserve" matches before "Chase"
+        compiled_entries: list[tuple[int, re.Pattern[str], str]] = []
+        seen_regex: set[str] = set()
+        for sort_len, raw_pat, tok in regex_pairs:
+            if raw_pat in seen_regex:
+                continue
+            seen_regex.add(raw_pat)
+            compiled_entries.append((sort_len, re.compile(raw_pat, re.IGNORECASE), tok))
+
         seen: set[tuple[str, bool]] = set()
-        raw_pairs.sort(key=lambda item: len(item[0]), reverse=True)
         for literal, tok, use_boundary in raw_pairs:
             norm = literal.lower()
             if not norm or (norm, use_boundary) in seen:
@@ -186,7 +202,10 @@ class JobRedactor:
             seen.add((norm, use_boundary))
             escaped = re.escape(literal)
             pat = rf"\b{escaped}\b" if use_boundary else escaped
-            self._known_replacements.append((re.compile(pat, re.IGNORECASE), tok))
+            compiled_entries.append((len(literal), re.compile(pat, re.IGNORECASE), tok))
+
+        compiled_entries.sort(key=lambda item: item[0], reverse=True)
+        self._known_replacements = [(rx, tok) for _, rx, tok in compiled_entries]
 
     def member_token(self, member_id: str) -> str:
         if member_id not in self._member_to_tok:

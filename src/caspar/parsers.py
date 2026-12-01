@@ -229,20 +229,36 @@ def _parse_csv_date(raw_date: str, profile: CsvProfile, filename: str, row_num: 
         ) from exc
 
 
+def _normalize_acct_ident(raw: str) -> str:
+    return re.sub(r"[\s\-]+", "", raw.strip()).lower()
+
+
+def _account_matches_cell(raw_acct: str, account: Account) -> bool:
+    cleaned = raw_acct.strip()
+    if not cleaned:
+        return False
+    low = cleaned.lower()
+    norm_cell = _normalize_acct_ident(cleaned)
+    if account.account_id.lower() == low or account.name.lower() == low:
+        return True
+    for ident in account.account_identifiers:
+        ident_clean = ident.strip()
+        if not ident_clean:
+            continue
+        ident_low = ident_clean.lower()
+        if ident_low == low or ident_low in low:
+            return True
+        ident_norm = _normalize_acct_ident(ident_clean)
+        if ident_norm and (ident_norm == norm_cell or ident_norm in norm_cell):
+            return True
+    return False
+
+
 def _resolve_account_from_cell(raw_acct: str, config: WorkspaceConfig, filename: str, row_num: int) -> Account:
     cleaned = raw_acct.strip()
     if not cleaned:
         raise CasparError(f"CSV {filename}:{row_num}: empty account_column cell")
-    low = cleaned.lower()
-    matched: list[Account] = []
-    for acct in config.accounts.accounts:
-        if acct.account_id.lower() == low or acct.name.lower() == low:
-            matched.append(acct)
-            continue
-        for ident in acct.account_identifiers:
-            if ident.strip() and (ident.strip().lower() == low or ident.strip().lower() in low):
-                matched.append(acct)
-                break
+    matched = [acct for acct in config.accounts.accounts if _account_matches_cell(cleaned, acct)]
     if not matched:
         raise CasparError(
             f"CSV {filename}:{row_num}: account value {cleaned!r} did not match any configured account "
@@ -311,6 +327,10 @@ def _parse_csv_transactions_rows(
             continue
 
         if fixed_account is not None:
+            if profile.account_column is not None:
+                raw_acct_cell = row.get(profile.account_column) or ""
+                if not _account_matches_cell(raw_acct_cell, fixed_account):
+                    continue
             account = fixed_account
         else:
             if config is None or profile.account_column is None:
@@ -458,6 +478,10 @@ def _parse_csv_holdings_rows(
             continue
 
         if fixed_account is not None:
+            if profile.account_column is not None:
+                raw_acct_cell = row.get(profile.account_column) or ""
+                if not _account_matches_cell(raw_acct_cell, fixed_account):
+                    continue
             account = fixed_account
         else:
             if config is None or profile.account_column is None:

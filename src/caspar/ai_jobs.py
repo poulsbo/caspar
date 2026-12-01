@@ -24,6 +24,7 @@ from caspar.models import (
     HIGH_CONFIDENCE_THRESHOLD,
     Account,
     AccountsConfig,
+    AccountType,
     AiJobType,
     AssetClass,
     BalanceSnapshot,
@@ -51,7 +52,7 @@ from caspar.models import (
     TransactionRecord,
     WorkspaceConfig,
 )
-from caspar.parsers import discover_inbox_pairs, match_csv_profile
+from caspar.parsers import discover_inbox_pairs, match_csv_profile, parse_csv_statement, parse_csv_statements
 from caspar.pdf_text import extract_digital_pdf_text, verify_verbatim_grounding
 from caspar.reconcile import (
     build_dedup_fingerprints,
@@ -107,7 +108,7 @@ class ImportedJobSummary:
 
 @dataclass(frozen=True, slots=True)
 class ExplicitMode1Pair:
-    """Explicitly paired CSV(s) + PDF input (supports non-matching filenames)."""
+    """Explicitly paired CSV(s) + PDF (or consolidated multi-account PDF) input."""
 
     pdf_path: Path
     csv_path: Path | None = None
@@ -116,6 +117,7 @@ class ExplicitMode1Pair:
     csv_profile_id: str | None = None
     positions_profile_id: str | None = None
     activity_profile_id: str | None = None
+    account_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,8 +434,11 @@ def export_onboard_job(
         "  4. Sign convention: Caspar requires outflows negative (`-`), inflows positive (`+`), "
         "asset balances positive (`>= 0`), liability/credit-card balances negative (`<= 0`). "
         "Use `amount_column` + `negate_amount: true|false`, OR paired unsigned `debit_column` + `credit_column`.\n"
-        "  5. For brokerage Activity CSVs, populate `transfer_row_patterns` to auto-tag internal trades, "
-        "reinvestments, and money-market sweeps as `Internal Transfer`.\n"
+        "  5. If the CSV includes an account column covering multiple accounts, set `account_column` "
+        "(so one profile works across all accounts in that institution's exports). For checking/CMA accounts "
+        "backed by a core money-market fund (e.g., SPAXX/FDRXX), add `ignore_row_patterns` for core-fund "
+        "reinvestment sweeps so they do not offset cash dividends. For brokerage Activity CSVs, populate "
+        "`transfer_row_patterns` to auto-tag internal trades, reinvestments, and money-market sweeps.\n"
         "  6. Copy every number and date in `pdf_summary` verbatim from `pdf_summary_pages.redacted_text`.\n"
         "  7. **Privacy:** All PII and PDF text were redacted locally; no raw PDF is attached.\n"
     )
@@ -660,7 +665,11 @@ def apply_onboard_job(
     else:
         raise CasparError("Onboard result must propose at least one transactions or holdings CSV profile.")
 
-    recon = reconcile_statement(bundle.statement, excluded_boundary_txns=bundle.excluded_boundary_txns)
+    recon = reconcile_statement(
+        bundle.statement,
+        excluded_boundary_txns=bundle.excluded_boundary_txns,
+        account_type=target_account.type,
+    )
     if recon.status != ReconciliationStatus.VERIFIED:
         if recon.status == ReconciliationStatus.UNVERIFIED_NO_BALANCE:
             raise CasparError(
@@ -710,6 +719,153 @@ def apply_onboard_job(
     )
 
 
+def _expand_extract_pair_targets(
+    pair: ExplicitMode1Pair,
+    config: WorkspaceConfig,
+    acct_map: dict[str, Account],
+) -> list[tuple[str, Path | None, Path | None, Path | None, str | None, str | None, str | None, str]]:
+    """Expand an ExplicitMode1Pair into one or more per-account Mode 1 or PDF-only extraction entries."""
+    for aid in pair.account_ids:
+        if aid not in acct_map:
+            raise CasparError(f"Unknown --account {aid!r} (not in config/accounts.yaml)")
+
+    # Case 1: Brokerage Positions CSV (+ optional Activity CSV) + PDF
+    if pair.positions_csv_path is not None:
+        pos_p = pair.positions_csv_path.expanduser().resolve()
+        pos_prof = match_csv_profile(
+            pos_p,
+            config.csv_profiles,
+            pair.positions_profile_id,
+            required_kind=CsvProfileKind.HOLDINGS,
+        )
+        act_p = pair.activity_csv_path.expanduser().resolve() if pair.activity_csv_path is not None else None
+        act_prof = (
+            match_csv_profile(
+                act_p,
+                config.csv_profiles,
+                pair.activity_profile_id,
+                required_kind=CsvProfileKind.TRANSACTIONS,
+            )
+            if act_p is not None
+            else None
+        )
+        if pos_prof.account_id is not None:
+            if pos_prof.account_id not in acct_map:
+                raise CasparError(f"Holdings profile {pos_prof.profile_id!r} must reference a configured account_id")
+            pair_kind = "brokerage_positions_and_activity" if act_p is not None else "brokerage_positions"
+            return [
+                (
+                    pos_prof.account_id,
+                    None,
+                    pos_p,
+                    act_p,
+                    None,
+                    pos_prof.profile_id,
+                    act_prof.profile_id if act_prof is not None else None,
+                    pair_kind,
+                )
+            ]
+        # Multi-account Positions CSV
+        parsed_pos = parse_csv_statements(pos_p, pos_prof, config)
+        accts_in_pos = {s.account_id for s in parsed_pos}
+        target_ids = list(pair.account_ids) if pair.account_ids else sorted(accts_in_pos)
+        entries: list[tuple[str, Path | None, Path | None, Path | None, str | None, str | None, str | None, str]] = []
+        for aid in target_ids:
+            if aid in accts_in_pos:
+                pair_kind = "brokerage_positions_and_activity" if act_p is not None else "brokerage_positions"
+                entries.append(
+                    (
+                        aid,
+                        None,
+                        pos_p,
+                        act_p,
+                        None,
+                        pos_prof.profile_id,
+                        act_prof.profile_id if act_prof is not None else None,
+                        pair_kind,
+                    )
+                )
+            else:
+                entries.append((aid, None, None, None, None, None, None, "pdf_balance_summary"))
+        return entries
+
+    # Case 2: Transactions CSV (or single Holdings / dual-table CSV) + PDF
+    if pair.csv_path is not None:
+        resolved_csv = pair.csv_path.expanduser().resolve()
+        holdings_matches = [p for p in config.csv_profiles if p.kind == CsvProfileKind.HOLDINGS]
+        txns_matches = [p for p in config.csv_profiles if p.kind == CsvProfileKind.TRANSACTIONS]
+        try:
+            dual_pos = match_csv_profile(resolved_csv, holdings_matches, pair.positions_profile_id)
+            dual_act = match_csv_profile(resolved_csv, txns_matches, pair.activity_profile_id)
+            if (
+                pair.csv_profile_id is None
+                and dual_pos.table_section is not None
+                and dual_act.table_section is not None
+                and dual_pos.account_id == dual_act.account_id
+                and dual_pos.account_id is not None
+            ):
+                return [
+                    (
+                        dual_pos.account_id,
+                        None,
+                        resolved_csv,
+                        resolved_csv,
+                        None,
+                        dual_pos.profile_id,
+                        dual_act.profile_id,
+                        "brokerage_dual_table_csv",
+                    )
+                ]
+        except CasparError:
+            pass
+
+        c_prof = match_csv_profile(resolved_csv, config.csv_profiles, pair.csv_profile_id)
+        if c_prof.account_id is not None:
+            if c_prof.account_id not in acct_map:
+                raise CasparError(f"CSV profile {c_prof.profile_id!r} must reference a configured account_id")
+            pair_kind = "brokerage_positions" if c_prof.kind == CsvProfileKind.HOLDINGS else "transactions"
+            return [(c_prof.account_id, resolved_csv, None, None, c_prof.profile_id, None, None, pair_kind)]
+
+        # Multi-account CSV (`account_column` set)
+        if pair.account_ids:
+            target_ids = list(pair.account_ids)
+        else:
+            parsed_csvs = parse_csv_statements(resolved_csv, c_prof, config)
+            target_ids = sorted({s.account_id for s in parsed_csvs})
+
+        entries = []
+        for aid in target_ids:
+            acct = acct_map[aid]
+            if c_prof.kind == CsvProfileKind.HOLDINGS:
+                try:
+                    parsed_slice = parse_csv_statement(resolved_csv, c_prof, acct)
+                    has_rows = bool(parsed_slice.holdings)
+                except CasparError:
+                    has_rows = False
+                if has_rows:
+                    entries.append(
+                        (aid, resolved_csv, None, None, c_prof.profile_id, None, None, "brokerage_positions")
+                    )
+                else:
+                    entries.append((aid, None, None, None, None, None, None, "pdf_balance_summary"))
+            else:
+                parsed_slice = parse_csv_statement(resolved_csv, c_prof, acct, allow_empty=True)
+                has_rows = bool(parsed_slice.transactions)
+                if has_rows or acct.type not in (AccountType.BROKERAGE, AccountType.RETIREMENT):
+                    entries.append((aid, resolved_csv, None, None, c_prof.profile_id, None, None, "transactions"))
+                else:
+                    entries.append((aid, None, None, None, None, None, None, "pdf_balance_summary"))
+        return entries
+
+    # Case 3: Coarse PDF-only balance extraction (--pdf + --account ...)
+    if pair.account_ids:
+        return [(aid, None, None, None, None, None, None, "pdf_balance_summary") for aid in pair.account_ids]
+
+    raise CasparError(
+        f"Mode 1 pair for {pair.pdf_path.name!r} requires --csv, --positions-csv, or at least one --account."
+    )
+
+
 def export_extract_job(
     data_dir: Path,
     config: WorkspaceConfig,
@@ -719,7 +875,7 @@ def export_extract_job(
     summary_pages: int = 2,
     output_path: Path | None = None,
 ) -> ExportedJobInfo:
-    """Export a Mode 1 paired CSV + PDF summary extraction AI job (zero raw binary PDFs exported)."""
+    """Export a Mode 1 paired CSV + PDF (or consolidated multi-account PDF) summary extraction AI job."""
     pairs_to_export: list[ExplicitMode1Pair] = []
     if explicit_pairs:
         pairs_to_export.extend(explicit_pairs)
@@ -739,7 +895,7 @@ def export_extract_job(
 
     if not pairs_to_export:
         raise CasparError(
-            "No Mode 1 CSV + PDF pairs found in inbox/ (or supplied via --csv/--positions-csv + --pdf). "
+            "No Mode 1 CSV + PDF pairs found in inbox/ (or supplied via --csv/--positions-csv/--account + --pdf). "
             "Place matching stems in inbox/ (e.g. chase_2026-11.csv + chase_2026-11.pdf) or pass explicit pair flags."
         )
 
@@ -748,99 +904,37 @@ def export_extract_job(
     acct_map = {a.account_id: a for a in config.accounts.accounts}
 
     pairs_payload: list[dict[str, object]] = []
-    for idx, pair in enumerate(pairs_to_export, start=1):
-        pair_id = f"PAIR_{idx:02d}"
+    pdf_first_pair: dict[Path, str] = {}
+    pair_counter = 0
+
+    for pair in pairs_to_export:
         pdf_p = pair.pdf_path.expanduser().resolve()
         pdf_extract = extract_digital_pdf_text(pdf_p, summary_pages=summary_pages)
         pdf_sha = compute_file_sha256(pdf_p.read_bytes())
+        redacted_pdf_text = redactor.redact_text(pdf_extract.summary_text)
+        expanded = _expand_extract_pair_targets(pair, config, acct_map)
 
-        csv_p: Path | None = None
-        pos_p: Path | None = None
-        act_p: Path | None = None
-        csv_prof_id: str | None = None
-        pos_prof_id: str | None = None
-        act_prof_id: str | None = None
-        account_id: str
-        pair_kind: str
-
-        if pair.positions_csv_path is not None:
-            pos_p = pair.positions_csv_path.expanduser().resolve()
-            pos_prof = match_csv_profile(
-                pos_p,
-                config.csv_profiles,
-                pair.positions_profile_id,
-                required_kind=CsvProfileKind.HOLDINGS,
+        for account_id, csv_p, pos_p, act_p, csv_prof_id, pos_prof_id, act_prof_id, pair_kind in expanded:
+            pair_counter += 1
+            pair_id = f"PAIR_{pair_counter:02d}"
+            acct = acct_map[account_id]
+            acct_tok = redactor.account_token(account_id)
+            redactor.register_file_hash(f"{pair_id}:pdf", pdf_sha)
+            redactor.register_pdf_grounding(pair_id, pdf_extract.grounding_numbers, pdf_extract.grounding_dates)
+            redactor.register_paired_input(
+                pair_id,
+                {
+                    "account_id": account_id,
+                    "pdf_path": str(pdf_p),
+                    "csv_path": str(csv_p) if csv_p is not None else None,
+                    "positions_csv_path": str(pos_p) if pos_p is not None else None,
+                    "activity_csv_path": str(act_p) if act_p is not None else None,
+                    "csv_profile_id": csv_prof_id,
+                    "positions_profile_id": pos_prof_id,
+                    "activity_profile_id": act_prof_id,
+                },
             )
-            if pos_prof.account_id is None or pos_prof.account_id not in acct_map:
-                raise CasparError(f"Holdings profile {pos_prof.profile_id!r} must reference a configured account_id")
-            account_id = pos_prof.account_id
-            pos_prof_id = pos_prof.profile_id
-            pair_kind = "brokerage_positions"
-            if pair.activity_csv_path is not None:
-                act_p = pair.activity_csv_path.expanduser().resolve()
-                act_prof = match_csv_profile(
-                    act_p,
-                    config.csv_profiles,
-                    pair.activity_profile_id,
-                    required_kind=CsvProfileKind.TRANSACTIONS,
-                )
-                act_prof_id = act_prof.profile_id
-                pair_kind = "brokerage_positions_and_activity"
-        elif pair.csv_path is not None:
-            resolved_csv = pair.csv_path.expanduser().resolve()
-            # Check if a single dual-table brokerage CSV matches both a holdings and transactions profile
-            holdings_matches = [p for p in config.csv_profiles if p.kind == CsvProfileKind.HOLDINGS]
-            txns_matches = [p for p in config.csv_profiles if p.kind == CsvProfileKind.TRANSACTIONS]
-            try:
-                dual_pos = match_csv_profile(resolved_csv, holdings_matches, pair.positions_profile_id)
-                dual_act = match_csv_profile(resolved_csv, txns_matches, pair.activity_profile_id)
-                if (
-                    pair.csv_profile_id is None
-                    and dual_pos.table_section is not None
-                    and dual_act.table_section is not None
-                    and dual_pos.account_id == dual_act.account_id
-                    and dual_pos.account_id is not None
-                ):
-                    pos_p = resolved_csv
-                    act_p = resolved_csv
-                    pos_prof_id = dual_pos.profile_id
-                    act_prof_id = dual_act.profile_id
-                    account_id = dual_pos.account_id
-                    pair_kind = "brokerage_dual_table_csv"
-                else:
-                    raise CasparError("not dual")
-            except CasparError:
-                c_prof = match_csv_profile(resolved_csv, config.csv_profiles, pair.csv_profile_id)
-                if c_prof.account_id is None or c_prof.account_id not in acct_map:
-                    raise CasparError(
-                        f"CSV profile {c_prof.profile_id!r} must reference a configured account_id"
-                    ) from None
-                csv_p = resolved_csv
-                account_id = c_prof.account_id
-                csv_prof_id = c_prof.profile_id
-                pair_kind = "brokerage_positions" if c_prof.kind == CsvProfileKind.HOLDINGS else "transactions"
-        else:
-            raise CasparError(f"Mode 1 pair for {pdf_p.name!r} requires a CSV or Positions CSV.")
-
-        acct = acct_map[account_id]
-        acct_tok = redactor.account_token(account_id)
-        redactor.register_file_hash(f"{pair_id}:pdf", pdf_sha)
-        redactor.register_pdf_grounding(pair_id, pdf_extract.grounding_numbers, pdf_extract.grounding_dates)
-        redactor.register_paired_input(
-            pair_id,
-            {
-                "account_id": account_id,
-                "pdf_path": str(pdf_p),
-                "csv_path": str(csv_p) if csv_p is not None else None,
-                "positions_csv_path": str(pos_p) if pos_p is not None else None,
-                "activity_csv_path": str(act_p) if act_p is not None else None,
-                "csv_profile_id": csv_prof_id,
-                "positions_profile_id": pos_prof_id,
-                "activity_profile_id": act_prof_id,
-            },
-        )
-        pairs_payload.append(
-            {
+            entry_payload: dict[str, object] = {
                 "pair_id": pair_id,
                 "account_token": acct_tok,
                 "account_type": acct.type.value,
@@ -848,9 +942,13 @@ def export_extract_job(
                 "pair_kind": pair_kind,
                 "pages_included": pdf_extract.summary_pages_used,
                 "total_pages": pdf_extract.page_count,
-                "redacted_pdf_summary_text": redactor.redact_text(pdf_extract.summary_text),
             }
-        )
+            if pdf_p not in pdf_first_pair:
+                pdf_first_pair[pdf_p] = pair_id
+                entry_payload["redacted_pdf_summary_text"] = redacted_pdf_text
+            else:
+                entry_payload["shared_pdf_pair_id"] = pdf_first_pair[pdf_p]
+            pairs_payload.append(entry_payload)
 
     payload: dict[str, object] = {
         "job_id": job_id,
@@ -865,7 +963,8 @@ def export_extract_job(
         f"- **Job ID:** `{job_id}`\n"
         "- **Task:** Extract ONLY the authoritative statement summary anchors (`period_start`, `period_end`, "
         "`currency`, `opening_balance`, `closing_balance`, and optional `total_credits` / `total_debits`) "
-        "from each redacted PDF summary text in `payload.json`.\n"
+        "for each entry in `payload.json.pairs` from the redacted PDF summary text (when an entry specifies "
+        "`shared_pdf_pair_id`, read that account's row from the referenced consolidated PDF text).\n"
         "- **Do NOT extract individual transaction rows or holdings:** Caspar parses those deterministically "
         "from your paired CSV(s) and cross-reconciles them against the balances you extract here.\n"
         "- **Rules:**\n"
@@ -1566,12 +1665,23 @@ def _import_extract(
 
     # Pre-check every statement's dedup + reconciliation before writing anything so multi-statement imports are atomic
     for parsed, _, _, excluded_txns, _ in staged:
-        if store.has_statement_sha256(parsed.file_sha256):
-            raise CasparError(f"Duplicate statement rejected: {parsed.source_file!r} was already ingested.")
+        if store.has_statement_sha256(parsed.file_sha256, account_id=parsed.account_id):
+            raise CasparError(
+                f"Duplicate statement rejected: {parsed.source_file!r} was already ingested "
+                f"for account {parsed.account_id!r}."
+            )
         for comp in parsed.companion_files:
-            if store.has_statement_sha256(comp.sha256):
-                raise CasparError(f"Duplicate companion file rejected: {comp.path!r} was already ingested.")
-        recon = reconcile_statement(parsed, excluded_boundary_txns=excluded_txns)
+            if store.has_statement_sha256(comp.sha256, account_id=parsed.account_id):
+                raise CasparError(
+                    f"Duplicate companion file rejected: {comp.path!r} was already ingested "
+                    f"for account {parsed.account_id!r}."
+                )
+        acct_for_recon = acct_map[parsed.account_id]
+        recon = reconcile_statement(
+            parsed,
+            excluded_boundary_txns=excluded_txns,
+            account_type=acct_for_recon.type,
+        )
         if recon.status == ReconciliationStatus.MISMATCH and not accept_mismatch:
             diag = "\n".join(f"  - {d}" for d in recon.diagnostics)
             raise CasparError(
@@ -1581,16 +1691,26 @@ def _import_extract(
                 "or pass --accept-mismatch and follow up with `caspar export-ai reconcile`."
             )
 
+    # Track the final staged index referencing each resolved path so shared CSVs/PDFs archive only once after all commit
+    last_use_idx: dict[Path, int] = {}
+    for idx, (_, src_path, comp_paths, _, _) in enumerate(staged):
+        if src_path is not None:
+            last_use_idx[src_path.resolve()] = idx
+        for cp in comp_paths:
+            last_use_idx[cp.resolve()] = idx
+
     details: list[str] = []
     for idx, (parsed, src_path, comp_paths, excluded_txns, extra_warns) in enumerate(staged):
         is_last = idx == len(staged) - 1
+        src_to_move = src_path if (src_path is not None and last_use_idx.get(src_path.resolve()) == idx) else None
+        comps_to_move = tuple(cp for cp in comp_paths if last_use_idx.get(cp.resolve()) == idx)
         summary = commit_parsed_statement(
             parsed,
-            src_path,
+            src_to_move,
             data_dir,
             config,
             store,
-            companion_paths=comp_paths,
+            companion_paths=comps_to_move,
             excluded_boundary_txns=excluded_txns,
             extra_warnings=extra_warns,
             accept_mismatch=accept_mismatch,
@@ -1599,7 +1719,8 @@ def _import_extract(
             ai_job_type=AiJobType.EXTRACT_STATEMENT.value if is_last else None,
         )
         details.append(
-            f"Committed {summary.source_file} ({summary.statement_id}, {summary.reconciliation_status.value}): "
+            f"Committed {summary.account_id} ({summary.source_file}, {summary.statement_id}, "
+            f"{summary.reconciliation_status.value}): "
             f"+{summary.transactions_added} txns, +{summary.holdings_added} holdings"
         )
         for warn in summary.warnings:
@@ -1872,7 +1993,8 @@ def _import_reconcile(
         ],
         provenance=f"{stmt.provenance}+reconcile:{result.job_id}",
     )
-    recon = reconcile_statement(staged_parsed)
+    acct_for_stmt = next((a for a in config.accounts.accounts if a.account_id == stmt.account_id), None)
+    recon = reconcile_statement(staged_parsed, account_type=acct_for_stmt.type if acct_for_stmt is not None else None)
     final_status = recon.status
     if recon.status == ReconciliationStatus.MISMATCH:
         if not accept_mismatch:

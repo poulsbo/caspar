@@ -1513,3 +1513,270 @@ def test_credit_card_statement_payment_auto_and_manual_linking(
     # Remove manual link cleanly
     assert run_cli(["payment-link", "remove", sep_stmt.statement_id]) == 0
     assert run_cli(["validate"]) == 0
+
+
+def test_multi_account_csv_consolidated_pdf_and_coarse_pdf_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Multi-account CSVs, consolidated PDFs, coarse PDF-only accounts, and hyphen/middle-initial PII redaction."""
+    data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
+    for prof_file in (data_dir / "config" / "csv_profiles").glob("*.yaml"):
+        prof_file.unlink()
+
+    # Configure CMA checking (hyphenated ID) + spousal PDF-only IRA; roth_ira will be created via onboard
+    write_yaml_atomic(
+        data_dir / "config" / "accounts.yaml",
+        AccountsConfig(
+            accounts=[
+                Account(
+                    account_id="cma_checking",
+                    name="Fidelity Cash Management",
+                    institution="Fidelity",
+                    type=AccountType.CHECKING,
+                    account_identifiers=["X99-112233"],
+                    currency="USD",
+                    ownership={"alex": Decimal("0.5"), "jordan": Decimal("0.5")},
+                    default_member_attribution="shared",
+                ),
+                Account(
+                    account_id="spouse_ira",
+                    name="Spouse Traditional IRA",
+                    institution="Fidelity",
+                    type=AccountType.RETIREMENT,
+                    account_identifiers=["222-334455"],
+                    currency="USD",
+                    ownership={"jordan": Decimal("1.0")},
+                    default_member_attribution="jordan",
+                ),
+            ]
+        ),
+    )
+
+    # Multi-account Activity CSV (unhyphenated account numbers, leading blanks, core SPAXX sweep, disclaimer footer)
+    hist_csv = tmp_path / "Accounts_History_2026-11-30.csv"
+    hist_csv.write_text(
+        "\n\n"
+        "Run Date,Account,Account Number,Action,Symbol,Description,Amount ($)\n"
+        "10/30/2026,CMA,X99112233,REINVESTMENT MONEY MARKET (SPAXX),SPAXX,No Description,-25.00\n"
+        "10/30/2026,CMA,X99112233,DIVIDEND RECEIVED MONEY MARKET (SPAXX),SPAXX,No Description,25.00\n"
+        "10/15/2026,CMA,X99112233,DIRECT DEPOSIT PAYROLL,,No Description,1000.00\n"
+        "10/20/2026,CMA,X99112233,DEBIT CARD GROCERY MARKET,,No Description,-200.00\n"
+        "10/10/2026,Roth,111223344,DIVIDEND RECEIVED INDEX FUND (FXAIX),FXAIX,No Description,50.00\n"
+        "10/10/2026,Roth,111223344,REINVESTMENT INDEX FUND (FXAIX),FXAIX,No Description,-50.00\n"
+        "\n"
+        "The data and information in this spreadsheet is provided solely for your use.\n",
+        encoding="utf-8",
+    )
+
+    # Consolidated multi-account digital PDF (hyphenated numbers + middle-initial member name ALEX M RIVERA)
+    pdf_path = tmp_path / "Consolidated_2026-10.pdf"
+    pdf_path.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Portfolio Summary October 1, 2026 - October 31, 2026",
+                "CASH MANAGEMENT ALEX M RIVERA X99-112233 Beginning $1,000.00 Ending $1,825.00",
+                "ROTH IRA ALEX M RIVERA 111-223344 Beginning $10,000.00 Ending $10,450.00",
+                "TRADITIONAL IRA JORDAN K RIVERA 222-334455 Beginning $20,000.00 Ending $20,500.00",
+            ]
+        )
+    )
+
+    # 1. Onboard roth_ira using multi-account CSV + consolidated PDF; verify Pass 1 redaction of middle initials & IDs
+    onb_bundle = tmp_path / "onb_roth.md"
+    assert (
+        run_cli(
+            [
+                "onboard",
+                "start",
+                "--account-id",
+                "roth_ira",
+                "--name",
+                "Fidelity Roth IRA",
+                "--institution",
+                "Fidelity",
+                "--type",
+                "retirement",
+                "--currency",
+                "USD",
+                "--ownership",
+                "alex=1.0",
+                "--default-member",
+                "alex",
+                "--identifier",
+                "111-223344",
+                "--csv",
+                str(hist_csv),
+                "--pdf",
+                str(pdf_path),
+                "--summary-pages",
+                "2",
+                "--output",
+                str(onb_bundle),
+            ]
+        )
+        == 0
+    )
+    onb_md = onb_bundle.read_text(encoding="utf-8")
+    for forbidden in ("ALEX M RIVERA", "JORDAN K RIVERA", "X99-112233", "X99112233", "111-223344", "111223344"):
+        assert forbidden not in onb_md
+    onb_payload = json.loads([b.split("```", 1)[0].strip() for b in onb_md.split("```json\n")[1:]][-1])
+    onb_job_id = str(onb_payload["job_id"])
+    onb_acct_obj = onb_payload["account"]
+    assert isinstance(onb_acct_obj, dict)
+    onb_res = tmp_path / "onb_res.json"
+    onb_res.write_text(
+        json.dumps(
+            {
+                "job_id": onb_job_id,
+                "job_type": "onboard_account",
+                "account_token": str(onb_acct_obj["account_token"]),
+                "csv_profiles": [
+                    {
+                        "csv_alias": "transactions_csv",
+                        "profile_id": "fid_multi_history",
+                        "kind": "transactions",
+                        "account_column": "Account Number",
+                        "filename_patterns": ["Accounts_History*.csv"],
+                        "header_row_pattern": r"^Run Date,Account,Account Number,",
+                        "stop_at_blank_row": True,
+                        "ignore_row_patterns": [r"\bREINVESTMENT\b.*\(SPAXX\)"],
+                        "date_column": "Run Date",
+                        "date_format": "%m/%d/%Y",
+                        "description_column": "Action",
+                        "amount_column": "Amount ($)",
+                        "negate_amount": False,
+                        "transfer_row_patterns": [r"^REINVESTMENT\b"],
+                    }
+                ],
+                "pdf_summary": {
+                    "period_start": "2026-10-01",
+                    "period_end": "2026-10-31",
+                    "currency": "USD",
+                    "opening_balance": "10000.00",
+                    "closing_balance": "10450.00",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["onboard", "finish", str(onb_res), "--csv", str(hist_csv), "--pdf", str(pdf_path)]) == 0
+    assert (data_dir / "config" / "csv_profiles" / "fid_multi_history.yaml").exists()
+
+    # 2. Export & import consolidated PDF + multi-account CSV across all 3 accounts in ONE job
+    ext_bundle = tmp_path / "ext_oct.md"
+    assert (
+        run_cli(
+            [
+                "export-ai",
+                "extract",
+                "--pdf",
+                str(pdf_path),
+                "--csv",
+                str(hist_csv),
+                "--account",
+                "cma_checking",
+                "--account",
+                "roth_ira",
+                "--account",
+                "spouse_ira",
+                "--summary-pages",
+                "2",
+                "--format",
+                "md",
+                "--output",
+                str(ext_bundle),
+            ]
+        )
+        == 0
+    )
+    ext_md = ext_bundle.read_text(encoding="utf-8")
+    ext_payload = json.loads([b.split("```", 1)[0].strip() for b in ext_md.split("```json\n")[1:]][-1])
+    ext_job_id = str(ext_payload["job_id"])
+    raw_pairs = ext_payload["pairs"]
+    assert isinstance(raw_pairs, list)
+    assert len(raw_pairs) == 3
+    # Shared PDF text appears once; subsequent pairs reference shared_pdf_pair_id
+    assert "redacted_pdf_summary_text" in raw_pairs[0]
+    assert raw_pairs[1].get("shared_pdf_pair_id") == "PAIR_01"
+    assert raw_pairs[2].get("pair_kind") == "pdf_balance_summary"
+
+    rmap_json = json.loads(
+        (data_dir / "ai_jobs" / ".redaction_maps" / f"{ext_job_id}.json").read_text(encoding="utf-8")
+    )
+    balances_by_acct = {
+        "cma_checking": ("1000.00", "1825.00"),
+        "roth_ira": ("10000.00", "10450.00"),
+        "spouse_ira": ("20000.00", "20500.00"),
+    }
+    ext_stmts: list[dict[str, object]] = []
+    for p_entry in raw_pairs:
+        assert isinstance(p_entry, dict)
+        tok = str(p_entry["account_token"])
+        aid = str(rmap_json["accounts"][tok])
+        ob, cb = balances_by_acct[aid]
+        ext_stmts.append(
+            {
+                "pair_id": str(p_entry["pair_id"]),
+                "account_token": tok,
+                "period_start": "2026-10-01",
+                "period_end": "2026-10-31",
+                "currency": "USD",
+                "opening_balance": ob,
+                "closing_balance": cb,
+                "transactions": [],
+                "holdings": [],
+            }
+        )
+    ext_res = tmp_path / "ext_res.json"
+    ext_res.write_text(
+        json.dumps({"job_id": ext_job_id, "job_type": "extract_statement", "statements": ext_stmts}),
+        encoding="utf-8",
+    )
+    assert run_cli(["import-ai", str(ext_res)]) == 0
+
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    stmts = store.get_statements()
+    assert len(stmts) == 3
+    assert all(s.reconciliation_status.value == "verified" for s in stmts)
+    assert (data_dir / "archive" / "2026-10" / hist_csv.name).exists()
+    assert (data_dir / "archive" / "2026-10" / pdf_path.name).exists()
+
+    # 3. Standalone multi-account Positions CSV with --as-of commits multiple accounts and enforces per-account dedup
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "fid_multi_positions.yaml",
+        CsvProfile(
+            profile_id="fid_multi_positions",
+            kind=CsvProfileKind.HOLDINGS,
+            account_column="Account number",
+            filename_patterns=["Portfolio_Positions*.csv"],
+            stop_at_blank_row=True,
+            symbol_column="Symbol",
+            name_column="Description",
+            quantity_column="Quantity",
+            unit_price_column="Last price",
+            market_value_column="Current value",
+            cash_row_patterns=[r"\*\*$", "HELD IN MONEY MARKET"],
+        ),
+    )
+    pos_csv = tmp_path / "Portfolio_Positions_Nov-30-2026.csv"
+    pos_csv.write_text(
+        "Account number,Symbol,Description,Quantity,Last price,Current value,\n"
+        "X99112233,SPAXX**,HELD IN MONEY MARKET,,,$2000.00,\n"
+        "111223344,FXAIX,FIDELITY 500 INDEX,50,$220.00,$11000.00,\n"
+        "\n"
+        "Disclaimer footer\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["ingest", str(pos_csv), "--as-of", "2026-11-30"]) == 0
+    # Duplicate ingest of the same multi-account CSV for the same accounts must fail
+    archived_pos = data_dir / "archive" / "2026-11" / pos_csv.name
+    assert run_cli(["ingest", str(archived_pos), "--as-of", "2026-11-30"]) == 1
+
+    assert run_cli(["validate"]) == 0
+    nov_rep = tmp_path / "nov_multi.md"
+    assert run_cli(["report", "--month", "2026-11", "--output", str(nov_rep)]) == 0
+    rep_md = nov_rep.read_text(encoding="utf-8")
+    # Net Worth = $2,000 (CMA) + $11,000 (Roth) + $20,500 (Spouse IRA carried forward from Oct) = $33,500.00
+    assert "$33,500.00" in rep_md
+    assert "Verified (Prior Month)" in rep_md

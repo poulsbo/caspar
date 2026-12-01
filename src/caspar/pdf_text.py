@@ -19,8 +19,7 @@ if TYPE_CHECKING:
 MIN_DIGITAL_TEXT_CHARS: Final[int] = 20
 
 _MONEY_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:(?:\(\s*)?[+\-\u2212]?\s*[\$€£]?\s*\d{1,3}(?:,\d{3})*(?:\.\d{1,6})?(?:\s*\))?-?|"
-    r"(?:\(\s*)?[+\-\u2212]?\s*[\$€£]?\s*\d+(?:\.\d{1,6})?(?:\s*\))?-?)"
+    r"(?:\([ \t]*)?(?:[+\-\u2212][ \t]*)?(?:[\$€£][ \t]*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?(?:[ \t]*\))?-?"
 )
 
 _ISO_DATE_RE: Final[re.Pattern[str]] = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")

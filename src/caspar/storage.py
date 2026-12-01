@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
     from pathlib import Path
 
-SCHEMA_VERSION: Final[int] = 3
+SCHEMA_VERSION: Final[int] = 4
 
 _DDL: Final[str] = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS statements (
     account_id TEXT NOT NULL,
     source_file TEXT NOT NULL,
     source_format TEXT NOT NULL,
-    file_sha256 TEXT NOT NULL UNIQUE,
+    file_sha256 TEXT NOT NULL,
     companion_files_json TEXT NOT NULL DEFAULT '[]',
     period_start TEXT NOT NULL,
     period_end TEXT NOT NULL,
@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS statements (
     reconciliation_status TEXT NOT NULL,
     reconciliation_delta TEXT NOT NULL,
     provenance TEXT NOT NULL,
-    ingested_at TEXT NOT NULL
+    ingested_at TEXT NOT NULL,
+    UNIQUE(account_id, file_sha256)
 );
 
 CREATE TABLE IF NOT EXISTS balances (
@@ -299,6 +300,8 @@ class LedgerStore:
             init_conn.executescript(_DDL)
         finally:
             init_conn.close()
+
+        needs_v4_rebuild = False
         with self.transaction() as conn:
             existing = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
             if existing is None:
@@ -320,12 +323,76 @@ class LedgerStore:
                             conn.execute("ALTER TABLE statements ADD COLUMN total_credits TEXT")
                         if "total_debits" not in existing_cols:
                             conn.execute("ALTER TABLE statements ADD COLUMN total_debits TEXT")
-                    conn.execute(
-                        "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'",
-                        (str(SCHEMA_VERSION),),
-                    )
+                    if found < 4:
+                        needs_v4_rebuild = True
+                    else:
+                        conn.execute(
+                            "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'",
+                            (str(SCHEMA_VERSION),),
+                        )
                 elif found != SCHEMA_VERSION:
                     raise CasparError(f"Unsupported caspar.db schema version {found} (expected {SCHEMA_VERSION})")
+
+        if needs_v4_rebuild:
+            mig_conn = sqlite3.connect(self._db_path, isolation_level=None)
+            mig_conn.row_factory = sqlite3.Row
+            try:
+                mig_conn.execute("PRAGMA foreign_keys = OFF")
+                mig_conn.execute("BEGIN")
+                mig_conn.execute(
+                    """
+                    CREATE TABLE statements_v4 (
+                        statement_id TEXT PRIMARY KEY,
+                        account_id TEXT NOT NULL,
+                        source_file TEXT NOT NULL,
+                        source_format TEXT NOT NULL,
+                        file_sha256 TEXT NOT NULL,
+                        companion_files_json TEXT NOT NULL DEFAULT '[]',
+                        period_start TEXT NOT NULL,
+                        period_end TEXT NOT NULL,
+                        currency TEXT NOT NULL,
+                        opening_balance TEXT,
+                        closing_balance TEXT,
+                        total_credits TEXT,
+                        total_debits TEXT,
+                        reconciliation_status TEXT NOT NULL,
+                        reconciliation_delta TEXT NOT NULL,
+                        provenance TEXT NOT NULL,
+                        ingested_at TEXT NOT NULL,
+                        UNIQUE(account_id, file_sha256)
+                    )
+                    """
+                )
+                mig_conn.execute(
+                    """
+                    INSERT INTO statements_v4 (
+                        statement_id, account_id, source_file, source_format, file_sha256,
+                        companion_files_json, period_start, period_end, currency,
+                        opening_balance, closing_balance, total_credits, total_debits,
+                        reconciliation_status, reconciliation_delta, provenance, ingested_at
+                    )
+                    SELECT
+                        statement_id, account_id, source_file, source_format, file_sha256,
+                        companion_files_json, period_start, period_end, currency,
+                        opening_balance, closing_balance, total_credits, total_debits,
+                        reconciliation_status, reconciliation_delta, provenance, ingested_at
+                    FROM statements
+                    """
+                )
+                mig_conn.execute("DROP TABLE statements")
+                mig_conn.execute("ALTER TABLE statements_v4 RENAME TO statements")
+                mig_conn.execute(
+                    "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'",
+                    (str(SCHEMA_VERSION),),
+                )
+                mig_conn.execute("COMMIT")
+                mig_conn.execute("PRAGMA foreign_keys = ON")
+            except Exception:
+                if mig_conn.in_transaction:
+                    mig_conn.execute("ROLLBACK")
+                raise
+            finally:
+                mig_conn.close()
 
     def _connect(self) -> sqlite3.Connection:
         if not self._db_path.exists():
@@ -373,16 +440,28 @@ class LedgerStore:
             conn.close()
         return issues
 
-    def has_statement_sha256(self, file_sha256: str) -> bool:
+    def has_statement_sha256(self, file_sha256: str, *, account_id: str | None = None) -> bool:
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT 1 FROM statements WHERE file_sha256 = ?",
-                (file_sha256,),
-            ).fetchone()
-            if row is not None:
-                return True
-            comp_rows = conn.execute("SELECT companion_files_json FROM statements").fetchall()
+            if account_id is not None:
+                row = conn.execute(
+                    "SELECT 1 FROM statements WHERE account_id = ? AND file_sha256 = ?",
+                    (account_id, file_sha256),
+                ).fetchone()
+                if row is not None:
+                    return True
+                comp_rows = conn.execute(
+                    "SELECT companion_files_json FROM statements WHERE account_id = ?",
+                    (account_id,),
+                ).fetchall()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM statements WHERE file_sha256 = ?",
+                    (file_sha256,),
+                ).fetchone()
+                if row is not None:
+                    return True
+                comp_rows = conn.execute("SELECT companion_files_json FROM statements").fetchall()
             for comp_row in comp_rows:
                 raw_json = _opt_str(comp_row, "companion_files_json") or "[]"
                 if file_sha256 in raw_json:

@@ -251,6 +251,12 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ing = sub.add_parser("ingest", help="Deterministically ingest CSV or zero-AI Mode 1 CSV+PDF pairs")
     p_ing.add_argument("path", nargs="?", default=None, help="Optional file or folder (defaults to inbox/)")
     p_ing.add_argument("--profile", default=None, help="Explicit CSV profile ID")
+    p_ing.add_argument(
+        "--account",
+        dest="account_id",
+        default=None,
+        help="Target account_id for multi-account CSVs or PDF-only Mode 1 manual ingest",
+    )
     p_ing.add_argument("--pdf", dest="pdf_path", default=None, help="Mode 1 zero-AI fast path: paired statement PDF")
     p_ing.add_argument("--csv", dest="csv_path", default=None, help="Mode 1 zero-AI fast path: paired CSV")
     p_ing.add_argument(
@@ -269,7 +275,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("--activity-profile", default=None, help="Explicit activity CSV profile ID")
     p_ing.add_argument("--period", default=None, help="Statement period YYYY-MM-DD..YYYY-MM-DD (for Mode 1 fast path)")
     p_ing.add_argument(
-        "--as-of", dest="as_of_date", default=None, help="Snapshot date YYYY-MM-DD (positions-only Mode 1)"
+        "--as-of",
+        dest="as_of_date",
+        default=None,
+        help="Snapshot date YYYY-MM-DD (standalone Positions CSV or positions-only Mode 1)",
     )
     p_ing.add_argument("--opening", default=None, help="Authoritative opening balance from PDF")
     p_ing.add_argument("--closing", default=None, help="Authoritative closing balance / total value from PDF")
@@ -313,6 +322,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Explicit brokerage activity CSV for Mode 1 extract pair",
     )
     p_exp.add_argument("--pdf", dest="pdf_path", default=None, help="Explicit statement PDF for Mode 1 extract pair")
+    p_exp.add_argument(
+        "--account",
+        dest="account_ids",
+        action="append",
+        default=None,
+        help="Target account_id for consolidated multi-account PDF or PDF-only extract (repeatable)",
+    )
     p_exp.add_argument("--profile", default=None, help="Explicit CSV profile ID for extract")
     p_exp.add_argument("--positions-profile", default=None, help="Explicit holdings CSV profile ID for extract")
     p_exp.add_argument("--activity-profile", default=None, help="Explicit activity CSV profile ID for extract")
@@ -633,8 +649,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             if args.pdf_path is not None:
                 if args.csv_path is not None and args.positions_csv_path is not None:
                     raise CasparUsageError("Pass either --csv OR --positions-csv alongside --pdf (not both).")
-                if args.csv_path is None and args.positions_csv_path is None:
-                    raise CasparUsageError("Mode 1 manual ingest requires --csv or --positions-csv alongside --pdf.")
+                if args.csv_path is None and args.positions_csv_path is None and args.account_id is None:
+                    raise CasparUsageError(
+                        "Mode 1 manual ingest requires --csv, --positions-csv, or --account alongside --pdf."
+                    )
                 if args.closing is None:
                     raise CasparUsageError("Mode 1 manual ingest requires --closing <amount> from the PDF.")
                 if args.period is not None:
@@ -672,6 +690,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     data_dir=data_dir,
                     config=config,
                     store=store,
+                    account_id=args.account_id,
                     csv_path=Path(str(args.csv_path)) if args.csv_path is not None else None,
                     positions_csv_path=(
                         Path(str(args.positions_csv_path)) if args.positions_csv_path is not None else None
@@ -686,7 +705,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     dry_run=bool(args.dry_run),
                 )
                 _info(
-                    f"Ingested Mode 1 pair {item.source_file} -> {item.statement_id} "
+                    f"Ingested Mode 1 pair {item.account_id} ({item.source_file}) -> {item.statement_id} "
                     f"[{item.reconciliation_status.value}, delta={item.reconciliation_delta}]: "
                     f"+{item.transactions_added} txns ({item.transactions_deduped} deduped), "
                     f"+{item.holdings_added} holdings, {item.transfers_paired} transfer pair(s), "
@@ -697,18 +716,20 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 return 0
 
             target = Path(str(args.path)) if args.path is not None else None
+            standalone_as_of = _parse_date_arg(str(args.as_of_date), "--as-of") if args.as_of_date is not None else None
             summary = ingest_path(
                 target,
                 data_dir,
                 config,
                 store,
                 explicit_profile_id=args.profile,
+                as_of_date=standalone_as_of,
                 accept_mismatch=bool(args.accept_mismatch),
                 dry_run=bool(args.dry_run),
             )
             for item in summary.committed:
                 _info(
-                    f"Ingested {item.source_file} -> {item.statement_id} "
+                    f"Ingested {item.account_id} ({item.source_file}) -> {item.statement_id} "
                     f"[{item.reconciliation_status.value}, delta={item.reconciliation_delta}]: "
                     f"+{item.transactions_added} txns ({item.transactions_deduped} deduped), "
                     f"+{item.holdings_added} holdings, {item.transfers_paired} transfer pair(s), "
@@ -731,7 +752,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             for pdf in summary.pending_pdfs:
                 _info(
                     f"Unpaired PDF detected: {pdf.name} — supply a matching CSV in inbox/ "
-                    "or pass explicit --csv + --pdf flags to `caspar export-ai extract`."
+                    "or pass explicit --pdf + --account/--csv flags to `caspar export-ai extract`."
                 )
             if not summary.committed and not summary.pending_pairs and not summary.pending_pdfs:
                 _info("No statements found to ingest.")
@@ -746,20 +767,24 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             out_p = Path(str(args.output)) if args.output is not None else None
             if job_kind == "extract":
                 explicit_pairs: list[ExplicitMode1Pair] | None = None
+                acct_ids_list: tuple[str, ...] = tuple(str(a) for a in (args.account_ids or ()))
                 if (
                     args.pdf_path is not None
                     or args.csv_path is not None
                     or args.positions_csv_path is not None
                     or args.activity_csv_path is not None
+                    or acct_ids_list
                 ):
                     if args.pdf_path is None:
                         raise CasparUsageError(
-                            "Explicit Mode 1 extract requires --pdf alongside --csv/--positions-csv."
+                            "Explicit Mode 1 extract requires --pdf alongside --csv/--positions-csv/--account."
                         )
                     if args.csv_path is not None and args.positions_csv_path is not None:
                         raise CasparUsageError("Pass either --csv OR --positions-csv (not both).")
-                    if args.csv_path is None and args.positions_csv_path is None:
-                        raise CasparUsageError("Explicit Mode 1 extract requires --csv or --positions-csv with --pdf.")
+                    if args.csv_path is None and args.positions_csv_path is None and not acct_ids_list:
+                        raise CasparUsageError(
+                            "Explicit Mode 1 extract requires --csv, --positions-csv, or --account with --pdf."
+                        )
                     explicit_pairs = [
                         ExplicitMode1Pair(
                             pdf_path=Path(str(args.pdf_path)),
@@ -773,6 +798,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             csv_profile_id=args.profile,
                             positions_profile_id=args.positions_profile,
                             activity_profile_id=args.activity_profile,
+                            account_ids=acct_ids_list,
                         )
                     ]
                 info = export_extract_job(
