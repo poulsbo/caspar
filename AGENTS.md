@@ -1,46 +1,39 @@
 # Caspar — Engineering & Agent Workflow Guide
 
-> **Role:** Coding philosophy, workflow rules, and static verification gates (*how* Caspar is built and evolved).  
-> **Behavioral Source of Truth:** [`SPEC.md`](SPEC.md) defines *what* Caspar does.
-
----
+> **Role:** How Caspar is built and maintained. **Behavioral Source of Truth:** [`SPEC.md`](SPEC.md).
 
 ## 1. Spec-First Workflow
 
-1. **Edit `SPEC.md` first:** Every behavioral change, new CLI option, data-contract tweak, or mathematical rule change MUST be made in [`SPEC.md`](SPEC.md) first, then propagated faithfully to `src/` and `tests/`.
-2. **Keep `SPEC.md` strictly behavioral:** Do NOT put internal module layouts, class hierarchies, function/method names, internal SQL DDL, or third-party library choices in `SPEC.md`. The implementation should realize every idea in `SPEC.md` faithfully, while internal implementation details remain free to vary as long as `SPEC.md` is satisfied.
-3. **Keep companion docs lean and synced:**
-   - Update [`README.md`](README.md) only when public CLI commands or the top-level workflow change.
-   - Update [`TESTING.md`](TESTING.md) briefly when behavioral tests are added or changed.
+1. **Edit `SPEC.md` first:** Make every behavioral change, CLI option, data-contract tweak, or mathematical rule change in [`SPEC.md`](SPEC.md) first, then propagate it faithfully to `src/` and `tests/`.
+2. **Keep `SPEC.md` strictly behavioral:** Never put internal module layouts, class hierarchies, function/method names, SQL DDL, or third-party library choices in `SPEC.md`.
+3. **Keep companion docs synced:** Update [`README.md`](README.md) only when public CLI commands or the top-level workflow change, and [`TESTING.md`](TESTING.md) briefly when behavioral tests change.
 
----
+## 2. Coding Standards
 
-## 2. Coding Philosophy
+- **Simplicity over indirection:** Choose the simplest implementation that satisfies `SPEC.md`. Avoid speculative hooks, plugin frameworks, single-implementation mirror interfaces (`IFoo`/`FooImpl`), and single-use pass-through wrappers or aliases. Extract helpers, small typed structs, or narrow `Protocol` seams only when they clarify non-trivial logic or decouple a real dependency.
+- **Reuse existing primitives:** Prefer standard-library modules and existing repository helpers over hand-rolling low-level utilities (file I/O, caching, locking, retries).
+- **Use parsers and parameterized APIs for structured formats:** Never extract or escape structured formats (JSON, YAML, CSV, SQL, HTML, URLs) with regexes or chained `.replace()` calls—use dedicated parsers, encoders, and parameterized queries. Pass structured objects downstream instead of re-parsing serialized text.
+- **Parse once at boundaries:** Validate untrusted inputs and isolate untyped third-party libraries (e.g., PDF parsers) once at system boundaries into strict domain types. Do not re-check invariants inside internal code that static types or local construction already guarantee.
+- **Delete transitive dead code:** After any refactor, trace callers, setup code, and tests to remove unused helpers, stale parameters, compatibility shims, and obsolete wiring tests.
+- **Exact financial arithmetic:** All monetary amounts, share quantities, unit prices, ownership weights, and FX rates MUST use exact `Decimal`—never `float`.
+- **Documentation integrity:** Preserve unrelated existing comments and docstrings unless asked otherwise.
 
-- **Do not over-engineer:** Choose the simplest, clearest implementation that faithfully satisfies `SPEC.md`. Avoid speculative hooks, plugin frameworks, or abstractions for hypothetical future requirements.
-- **Pragmatic code reuse:** Encapsulate logic into functions or classes **only** when the end result is genuinely cleaner and simpler. Avoid encapsulation, indirection, or wrapper layers for their own sake that increase structural complexity.
-- **Exact financial arithmetic:** All monetary amounts, share quantities, unit prices, ownership weights, and FX rates MUST use exact fixed-point `Decimal` arithmetic—never binary `float`.
-- **Documentation integrity:** Preserve existing comments and docstrings unrelated to your changes unless asked otherwise.
+## 3. Toolchain & Type Safety
 
----
+- **Environment:** Python 3.12+, managed exclusively with `uv` (`pyproject.toml` + `uv.lock`).
+- **Strict static typing:** `mypy` (strict mode + `pydantic.mypy`, configured in `pyproject.toml`) is authoritative. Use standard typing PEPs (484, 585, 604, 695, 735) for drop-in checker portability, `typing.assert_never` for closed-domain exhaustiveness, and `typing.assert_type` at critical boundary decoding or reconciliation outputs.
+- **Zero escape hatches:** `src/` MUST contain **0** explicit `Any`, **0** unchecked `cast()`, and **0** inline `# type: ignore` or `# noqa` suppressions.
+- **Typed structures over dict side channels:** Do not pass untyped `dict` side channels (`extra: dict[str, object]`, `metadata: dict[str, str]`) or `(value, stats_dict)` tuples to avoid updating a signature; extend the existing type or add a small typed structure (`dataclass`, `NamedTuple`, `TypedDict`, or Pydantic model). Dynamic pass-through maps (e.g., arbitrary key-value labels or opaque JSON) are the only exception.
 
-## 3. Toolchain, Type Safety & Static Gates
+## 4. Behavioral Testing
 
-- **Runtime & Environment:** Python 3.12+, managed exclusively with **`uv`** (`pyproject.toml` + committed `uv.lock`).
-- **Authoritative Static Type Checker:** **`mypy` in strict mode** (`strict = true`, `disallow_any_explicit = true`, `warn_unreachable = true`, `strict_equality = true`, plus `pydantic.mypy`).
-  - Use **standard Python typing PEPs** (PEP 484, 585, 604, 695, 735) so other conformant checkers (`basedpyright`, `pyrefly`, `ty`) stay drop-in compatible.
-  - Use `typing.assert_never` for closed-domain exhaustiveness checks and `typing.assert_type` at critical boundary decoding / reconciliation outputs.
-- **Zero Escape Hatches:** `src/` MUST contain **0** explicit `Any`, **0** unchecked `cast()`, and **0** inline `# type: ignore` or `# noqa` suppressions. Isolate any untyped third-party parser library inside a thin boundary adapter that immediately validates parsed output into strict domain types.
-- **Formatting & Linting:** `ruff format --check` and `ruff check` MUST pass with `0` errors and `0` warnings.
+- **Public CLI scope:** Keep the suite minimal and behavioral—exercise the public CLI entrypoint against isolated temporary workspaces and real YAML/SQLite files ([`tests/test_cli_flows.py`](tests/test_cli_flows.py)).
+- **Assert exact contracts, not weak negatives or error prose:** Assert exact expected outputs or state rather than weak checks (`!= wrong`, `is not None`). Do not test type-impossible inputs on statically typed internals or regex-match free-form error messages unless the wording is part of `SPEC.md`. *Exceptions:* documented boundary error types/codes, skipped side effects, PII/secret redaction (`secret not in output`), and past bug regressions.
+- **Test observable behavior, not implementation steps:** Do not couple tests to internal helpers, call sequences, timing values, or incidental log lines; assert logs or diagnostics only when explicitly required by `SPEC.md`.
 
----
+## 5. Verification Gates
 
-## 4. Minimal Behavioral Testing
-
-- Keep the test suite intentionally **minimal and purely behavioral**—exercising the public CLI entrypoint against isolated temporary workspaces and real YAML/SQLite files ([`tests/test_cli_flows.py`](tests/test_cli_flows.py)).
-- Avoid brittle "change-detection" unit tests coupled to internal helpers or implementation structure.
-
-### Verification Commands (Must Pass Before Pushing)
+All four checks MUST pass with zero errors and zero warnings before committing or pushing:
 
 ```bash
 uv run ruff format --check src/ tests/
