@@ -73,7 +73,6 @@ class PdfTextExtraction:
     page_count: int
     summary_pages_used: int
     summary_text: str
-    full_text: str
     grounding_numbers: tuple[str, ...]
     grounding_dates: tuple[str, ...]
 
@@ -168,11 +167,6 @@ def _extract_grounding_dates(text: str) -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
-def _looks_encrypted_header(raw_bytes: bytes) -> bool:
-    """Fast pre-check for PDF /Encrypt dictionary so encrypted files always fail cleanly."""
-    return b"/Encrypt" in raw_bytes
-
-
 def extract_digital_pdf_text(
     pdf_path: Path,
     *,
@@ -184,8 +178,7 @@ def extract_digital_pdf_text(
     if summary_pages < 1:
         raise CasparError(f"summary_pages must be >= 1, got {summary_pages}")
 
-    raw_bytes = pdf_path.read_bytes()
-    if _looks_encrypted_header(raw_bytes):
+    if b"/Encrypt" in pdf_path.read_bytes():
         raise CasparError(
             f"PDF {pdf_path.name!r} is password-protected/encrypted. "
             f"Decrypt locally first (never upload locked PDFs): qpdf --decrypt {pdf_path.name} unlocked.pdf"
@@ -229,7 +222,6 @@ def extract_digital_pdf_text(
         page_count=len(page_texts),
         summary_pages_used=used,
         summary_text=summary_text,
-        full_text=full_text,
         grounding_numbers=_extract_grounding_numbers(full_text),
         grounding_dates=_extract_grounding_dates(full_text),
     )

@@ -26,9 +26,6 @@ CURRENCY_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[A-Z]{3}$")
 MONTH_PATTERN: Final[re.Pattern[str]] = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 SLUG_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
-type MonthKey = str
-type CurrencyCode = str
-
 
 class CasparError(Exception):
     """Base error raised for domain, validation, or reconciliation failures (exit code 1)."""
@@ -268,7 +265,7 @@ class HouseholdMember(StrictModel):
     @field_validator("member_id")
     @classmethod
     def _reject_reserved(cls, value: str) -> str:
-        if value.lower() in RESERVED_MEMBER_IDS:
+        if value in RESERVED_MEMBER_IDS:
             raise ValueError(f"member_id {value!r} is reserved")
         return value
 
@@ -293,7 +290,7 @@ class Account(StrictModel):
     @field_validator("account_id")
     @classmethod
     def _reject_reserved_account(cls, value: str) -> str:
-        if value.lower() in RESERVED_ACCOUNT_IDS:
+        if value in RESERVED_ACCOUNT_IDS:
             raise ValueError(f"account_id {value!r} is reserved for built-in virtual accounts")
         return value
 

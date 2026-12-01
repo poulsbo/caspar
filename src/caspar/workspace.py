@@ -123,16 +123,15 @@ def user_config_path() -> Path:
     return base / "caspar.yaml"
 
 
-def load_user_pointer_config(config_file: Path | None = None) -> UserPointerConfig | None:
+def load_user_pointer_config(config_file: Path) -> UserPointerConfig | None:
     """Load and strictly validate ~/.config/caspar.yaml if present."""
-    path = config_file if config_file is not None else user_config_path()
-    if not path.exists():
+    if not config_file.exists():
         return None
-    raw = _read_yaml_raw(path)
+    raw = _read_yaml_raw(config_file)
     try:
         parsed = UserPointerConfig.model_validate(raw)
     except PydanticValidationError as exc:
-        raise CasparUsageError(f"Invalid user config {path}: {exc}") from exc
+        raise CasparUsageError(f"Invalid user config {config_file}: {exc}") from exc
     return assert_type(parsed, UserPointerConfig)
 
 
@@ -171,22 +170,12 @@ def _read_yaml_raw(path: Path) -> object:
     return {} if loaded is None else loaded
 
 
-def _serialize_for_yaml(value: object) -> object:
-    if isinstance(value, Decimal):
-        return format(value.normalize(), "f") if value != Decimal("0") else "0"
-    if isinstance(value, dict):
-        return {str(k): _serialize_for_yaml(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_serialize_for_yaml(item) for item in value]
-    return value
-
-
 def write_yaml_atomic(path: Path, model: BaseModel) -> None:
     """Serialize a Pydantic model to clean UTF-8 YAML atomically."""
     path.parent.mkdir(parents=True, exist_ok=True)
     dumped: object = model.model_dump(mode="json", exclude_none=True)
     text = yaml.safe_dump(
-        _serialize_for_yaml(dumped),
+        dumped,
         sort_keys=False,
         allow_unicode=True,
         default_flow_style=False,
@@ -528,19 +517,17 @@ def validate_workspace(data_dir: Path) -> list[str]:
                 )
 
     # Check non-USD FX coverage for existing snapshots/txns/virtual entries
-    non_usd_dates: list[tuple[str, object]] = []
+    non_usd_currencies: list[str] = []
     for bal in balances:
-        if bal.currency != USD:
-            non_usd_dates.append((bal.currency, bal.as_of_date))
+        if bal.currency != USD and bal.currency not in non_usd_currencies:
+            non_usd_currencies.append(bal.currency)
     for asset in config.assets_liabilities.assets:
-        if asset.currency != USD:
-            for val in asset.valuations:
-                non_usd_dates.append((asset.currency, val.as_of_date))
+        if asset.currency != USD and asset.valuations and asset.currency not in non_usd_currencies:
+            non_usd_currencies.append(asset.currency)
     for liab in config.assets_liabilities.liabilities:
-        if liab.currency != USD:
-            for val in liab.valuations:
-                non_usd_dates.append((liab.currency, val.as_of_date))
-    for cur_code, _ in non_usd_dates:
+        if liab.currency != USD and liab.valuations and liab.currency not in non_usd_currencies:
+            non_usd_currencies.append(liab.currency)
+    for cur_code in non_usd_currencies:
         has_pair = any(
             (r.from_currency == cur_code and r.to_currency == USD)
             or (r.from_currency == USD and r.to_currency == cur_code)

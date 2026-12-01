@@ -199,7 +199,11 @@ def test_ingest_csv_transfers_dedup_holdings_and_ambiguous_profile(
         ),
     )
     assert run_cli(["ingest"]) == 1
-    assert "multiple profiles" in capsys.readouterr().err.lower()
+    ambig_err = capsys.readouterr().err
+    assert "chase_checking" in ambig_err
+    assert "duplicate_chase" in ambig_err
+    assert "--profile" in ambig_err
+    assert LedgerStore(data_dir / "ledger" / "caspar.db").get_statements() == []
     ambig_path.unlink()
 
     # Add credit-card CSV profile & statement containing matching +500 payment + Trader Joe's grocery spend
@@ -946,7 +950,7 @@ def test_onboard_two_step_orthogonal_and_pii_redaction(
     )
     capsys.readouterr()
     assert run_cli(["onboard", "finish", str(bad_onboard_res), "--csv", str(amex_csv), "--pdf", str(amex_pdf)]) == 1
-    assert "reconciliation proof failed" in capsys.readouterr().err.lower()
+    assert "50.00" in capsys.readouterr().err
     assert not (data_dir / "config" / "csv_profiles" / "amex_gold_csv.yaml").exists()
     accts_before = yaml.safe_load((data_dir / "config" / "accounts.yaml").read_text(encoding="utf-8"))
     assert all(a["account_id"] != "amex_gold" for a in accts_before["accounts"])
@@ -1089,7 +1093,11 @@ def test_mode1_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     # Read-only inspect-csv works on any CSV
     capsys.readouterr()
     assert run_cli(["inspect-csv", str(card_csv)]) == 0
-    assert "Non-empty table sections" in capsys.readouterr().out
+    inspect_out = capsys.readouterr().out
+    assert "raw_card_nov.csv" in inspect_out
+    assert "Posted,Merchant,Debit,Credit" in inspect_out
+    assert "TRADER JOES" in inspect_out
+    assert "Footer summary ignored" in inspect_out
 
     ext_card_md = data_dir / "ai_jobs" / "outbox" / "extract_card.md"
     assert (
@@ -1136,7 +1144,12 @@ def test_mode1_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     )
     capsys.readouterr()
     assert run_cli(["import-ai", str(hallucinated_res), "--accept-mismatch"]) == 1
-    assert "grounding" in capsys.readouterr().err.lower()
+    grounding_err = capsys.readouterr().err
+    assert "closing_balance" in grounding_err
+    assert "-250.01" in grounding_err
+    assert LedgerStore(data_dir / "ledger" / "caspar.db").get_statements() == []
+    assert card_csv.exists()
+    assert card_pdf.exists()
 
     # Exact verbatim figures -> verified Mode 1 commit & paired archival
     good_card_res = data_dir / "ai_jobs" / "inbox" / "card_good.json"
@@ -1193,7 +1206,15 @@ def test_mode1_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     # `caspar ingest` detects Mode 1 pair and leaves it queued for Mode 1 extract (does not prematurely split)
     capsys.readouterr()
     assert run_cli(["ingest"]) == 0
-    assert "mode 1 csv+pdf pair detected" in capsys.readouterr().out.lower()
+    ingest_pair_out = capsys.readouterr().out
+    assert "vanguard_2026-11.pdf" in ingest_pair_out
+    assert "vanguard_2026-11_positions.csv" in ingest_pair_out
+    assert "vanguard_2026-11_activity.csv" in ingest_pair_out
+    assert "export-ai extract" in ingest_pair_out
+    assert (data_dir / "inbox" / "vanguard_2026-11.pdf").exists()
+    assert all(
+        s.account_id != "vanguard_taxable" for s in LedgerStore(data_dir / "ledger" / "caspar.db").get_statements()
+    )
 
     ext_vg_md = data_dir / "ai_jobs" / "outbox" / "extract_vg.md"
     assert run_cli(["export-ai", "extract", "--output", str(ext_vg_md)]) == 0
@@ -1267,7 +1288,7 @@ def test_mode1_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     )
     assert (data_dir / "archive" / "2026-12" / "sapphire_2026-12.pdf").exists()
 
-    # 4. Encrypted & Scanned PDF rejection with actionable recovery commands
+    # 4. Encrypted & Scanned PDF rejection with actionable recovery guidance
     enc_pdf = tmp_path / "encrypted.pdf"
     enc_pdf.write_bytes(_build_minimal_pdf(["Secret"], encrypted=True))
     capsys.readouterr()
@@ -1284,7 +1305,9 @@ def test_mode1_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
         )
         == 1
     )
-    assert "qpdf --decrypt" in capsys.readouterr().err
+    enc_err = capsys.readouterr().err
+    assert "encrypted.pdf" in enc_err
+    assert "decrypt" in enc_err.lower()
 
     scan_pdf = tmp_path / "scanned.pdf"
     scan_pdf.write_bytes(_build_minimal_pdf([]))
@@ -1302,7 +1325,9 @@ def test_mode1_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
         )
         == 1
     )
-    assert "ocrmypdf" in capsys.readouterr().err
+    scan_err = capsys.readouterr().err
+    assert "scanned.pdf" in scan_err
+    assert "--skip-text --deskew --rotate-pages --oversample 300" in scan_err
 
     assert run_cli(["validate"]) == 0
 

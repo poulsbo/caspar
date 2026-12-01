@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import TYPE_CHECKING, Final, assert_type
+from typing import TYPE_CHECKING, Final, Literal, assert_type
 
 from pydantic import Field
 
@@ -21,6 +21,19 @@ _PHONE_RE: Final[re.Pattern[str]] = re.compile(
 _MASKED_OR_LONG_NUM_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:(?:\*{2,}|[Xx]{2,})[-\s]?\d{4}\b|\b\d{6,}\b|\b\d{3}-\d{2}-\d{4}\b)"
 )
+
+
+class PairedInputRecord(StrictModel):
+    """Typed local metadata linking a Mode 1 pair_id to its on-disk inputs and profiles."""
+
+    account_id: str = Field(min_length=1)
+    pdf_path: str = Field(min_length=1)
+    csv_path: str | None = None
+    positions_csv_path: str | None = None
+    activity_csv_path: str | None = None
+    csv_profile_id: str | None = None
+    positions_profile_id: str | None = None
+    activity_profile_id: str | None = None
 
 
 class RedactionMap(StrictModel):
@@ -45,11 +58,10 @@ class RedactionMap(StrictModel):
     emails: dict[str, str] = Field(default_factory=dict)  # EMAIL_01 -> raw email
     phones: dict[str, str] = Field(default_factory=dict)  # PHONE_01 -> raw phone
     nums: dict[str, str] = Field(default_factory=dict)  # NUM_01 -> raw numeral
-    source_files: dict[str, str] = Field(default_factory=dict)  # attachment/alias -> local path
     file_hashes: dict[str, str] = Field(default_factory=dict)  # alias -> sha256
     pdf_grounding_numbers: dict[str, list[str]] = Field(default_factory=dict)  # pair/alias -> numbers
     pdf_grounding_dates: dict[str, list[str]] = Field(default_factory=dict)  # pair/alias -> ISO dates
-    paired_inputs: dict[str, dict[str, str | None]] = Field(default_factory=dict)  # pair_id -> paths/profiles
+    paired_inputs: dict[str, PairedInputRecord] = Field(default_factory=dict)  # pair_id -> paths/profiles
     pending_new_account: Account | None = None
     applied: bool = False
 
@@ -100,11 +112,10 @@ class JobRedactor:
         self._tok_to_stmt: dict[str, str] = {}
 
         self._reconcile_items: dict[str, str] = {}
-        self._source_files: dict[str, str] = {}
         self._file_hashes: dict[str, str] = {}
         self._pdf_grounding_numbers: dict[str, list[str]] = {}
         self._pdf_grounding_dates: dict[str, list[str]] = {}
-        self._paired_inputs: dict[str, dict[str, str | None]] = {}
+        self._paired_inputs: dict[str, PairedInputRecord] = {}
         self._pending_new_account: Account | None = None
 
         self._email_to_tok: dict[str, str] = {}
@@ -258,9 +269,6 @@ class JobRedactor:
     def register_reconcile_item(self, token: str, target_key: str) -> None:
         self._reconcile_items[token] = target_key
 
-    def register_source_file(self, attachment_name: str, original_path: str) -> None:
-        self._source_files[attachment_name] = original_path
-
     def register_file_hash(self, alias: str, sha256: str) -> None:
         self._file_hashes[alias] = sha256
 
@@ -273,8 +281,8 @@ class JobRedactor:
         self._pdf_grounding_numbers[key] = list(numbers)
         self._pdf_grounding_dates[key] = list(dates)
 
-    def register_paired_input(self, pair_id: str, metadata: dict[str, str | None]) -> None:
-        self._paired_inputs[pair_id] = dict(metadata)
+    def register_paired_input(self, pair_id: str, paired_input: PairedInputRecord) -> None:
+        self._paired_inputs[pair_id] = paired_input
 
     def set_pending_new_account(self, account: Account) -> None:
         self._pending_new_account = account
@@ -342,11 +350,10 @@ class JobRedactor:
             emails=dict(self._tok_to_email),
             phones=dict(self._tok_to_phone),
             nums=dict(self._tok_to_num),
-            source_files=dict(self._source_files),
             file_hashes=dict(self._file_hashes),
             pdf_grounding_numbers={k: list(v) for k, v in self._pdf_grounding_numbers.items()},
             pdf_grounding_dates={k: list(v) for k, v in self._pdf_grounding_dates.items()},
-            paired_inputs={k: dict(v) for k, v in self._paired_inputs.items()},
+            paired_inputs=dict(self._paired_inputs),
             pending_new_account=self._pending_new_account,
             applied=False,
         )
@@ -426,16 +433,12 @@ def detokenize_markdown(text: str, rmap: RedactionMap) -> str:
 
 
 def resolve_member_tokens(
-    tokens: str | Sequence[str],
+    tokens: Literal["shared"] | Sequence[str],
     rmap: RedactionMap,
-) -> list[str] | str:
+) -> Literal["shared"] | list[str]:
     """Resolve 'shared' or a list of MEMBER_XX tokens strictly via rmap."""
     if tokens == "shared":
         return "shared"
-    if isinstance(tokens, str):
-        if tokens not in rmap.members:
-            raise CasparError(f"Unrecognized member token {tokens!r} for job {rmap.job_id!r}")
-        return [rmap.members[tokens]]
     resolved: list[str] = []
     for tok in tokens:
         if tok not in rmap.members:

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import calendar
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import TYPE_CHECKING, assert_never
 
 from caspar.analytics import (
@@ -27,7 +27,6 @@ from caspar.models import (
     StoredMonthlyReview,
     WorkspaceConfig,
 )
-from caspar.reconcile import quantize_usd
 from caspar.workspace import utc_now
 
 if TYPE_CHECKING:
@@ -36,6 +35,7 @@ if TYPE_CHECKING:
 
     from caspar.storage import LedgerStore
 
+_MONEY_QUANT = Decimal("0.01")
 _CURRENCY_SYMBOLS: dict[str, str] = {
     "USD": "$",
     "EUR": "€",
@@ -47,7 +47,7 @@ _CURRENCY_SYMBOLS: dict[str, str] = {
 
 
 def _fmt_money(amount: Decimal, currency: str = USD, *, signed: bool = False) -> str:
-    q = quantize_usd(amount)
+    q = amount.quantize(_MONEY_QUANT, rounding=ROUND_HALF_EVEN)
     sym = _CURRENCY_SYMBOLS.get(currency.upper(), f"{currency.upper()} ")
     abs_str = f"{abs(q):,.2f}"
     if q < Decimal("0"):
@@ -205,12 +205,11 @@ def render_markdown_report(
         )
         lines.append("| :--- | :--- | :--- | :--- | ---: | ---: | :--- | :--- |")
         for vr in nw.virtual_entries:
-            as_of_s = vr.as_of_date.isoformat() if vr.as_of_date is not None else "—"
             status_s = "Stale >90d" if vr.is_stale else "Current"
             lines.append(
                 f"| `{vr.virtual_account}` | {vr.name} | `{vr.category}` | {vr.ownership_label} | "
                 f"{_fmt_money(vr.native_value, vr.currency)} | {_fmt_money(vr.usd_value)} | "
-                f"{as_of_s} | {status_s} |"
+                f"{vr.as_of_date.isoformat()} | {status_s} |"
             )
         lines.append(
             f"\n- **Virtual `Assets` Subtotal:** {_fmt_money(nw.virtual_assets_total)} · "

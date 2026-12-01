@@ -7,7 +7,7 @@ import itertools
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from decimal import ROUND_HALF_EVEN, Decimal
+from decimal import Decimal
 from typing import TYPE_CHECKING, Final, Literal, assert_never, assert_type
 
 from caspar.models import (
@@ -44,7 +44,6 @@ BROKERAGE_RECON_TOLERANCE: Final[Decimal] = Decimal("0.05")
 BROKERAGE_CASH_TOLERANCE: Final[Decimal] = Decimal("0.01")
 HOLDING_VALUE_ABS_TOLERANCE: Final[Decimal] = Decimal("0.05")
 HOLDING_VALUE_REL_TOLERANCE: Final[Decimal] = Decimal("0.001")
-USD_QUANT: Final[Decimal] = Decimal("0.01")
 TRANSFER_MAX_DAYS: Final[int] = 5
 
 
@@ -60,15 +59,8 @@ class EffectiveClassification:
     category_id: str
     member_ids: Literal["shared"] | tuple[str, ...]
     origin: ClassificationOrigin
-    rule_id: str | None
     is_one_off: bool
-    life_event_id: str | None
     is_internal_transfer: bool
-
-
-def quantize_usd(amount: Decimal) -> Decimal:
-    """Round a Decimal to 2 decimal places using ROUND_HALF_EVEN."""
-    return amount.quantize(USD_QUANT, rounding=ROUND_HALF_EVEN)
 
 
 def normalize_merchant(raw_description: str) -> str:
@@ -280,11 +272,18 @@ def reconcile_statement(
         )
 
     if abs(delta) > BANK_RECON_TOLERANCE:
-        diagnostics.extend(_diagnose_bank_mismatch(statement, delta, txn_sum, excluded_boundary_txns))
+        diagnostics.extend(
+            _diagnose_bank_mismatch(
+                statement,
+                statement.opening_balance,
+                statement.closing_balance,
+                delta,
+                txn_sum,
+                excluded_boundary_txns,
+            )
+        )
     diagnostics.extend(summary_total_errors)
-    for err in rb_errors:
-        if err not in diagnostics:
-            diagnostics.append(err)
+    diagnostics.extend(rb_errors)
     return ReconciliationResult(
         status=ReconciliationStatus.MISMATCH,
         delta=delta,
@@ -318,19 +317,17 @@ def _check_holdings_math(holdings: Sequence[ParsedHolding]) -> list[str]:
 
 def _diagnose_bank_mismatch(
     statement: ParsedStatement,
+    opening: Decimal,
+    closing: Decimal,
     delta: Decimal,
     txn_sum: Decimal,
     excluded_boundary_txns: Sequence[ParsedTransaction] = (),
 ) -> list[str]:
     findings: list[str] = [
-        f"Balance mismatch: opening ({statement.opening_balance}) + sum(txns) ({txn_sum}) = "
-        f"{(statement.opening_balance or Decimal('0')) + txn_sum}, vs closing ({statement.closing_balance}); "
+        f"Balance mismatch: opening ({opening}) + sum(txns) ({txn_sum}) = "
+        f"{opening + txn_sum}, vs closing ({closing}); "
         f"delta = {delta} {statement.currency}."
     ]
-    opening = statement.opening_balance
-    closing = statement.closing_balance
-    if opening is None or closing is None:
-        return findings
 
     # Diagnostic 1: Global sign inversion
     if abs(closing - (opening - txn_sum)) <= BANK_RECON_TOLERANCE:
@@ -389,9 +386,6 @@ def _diagnose_bank_mismatch(
                 f"Date-boundary cutoff candidate: {len(boundary_txns)} transaction(s) on "
                 f"{before_start}/{after_end} sum to {boundary_sum}, matching delta {delta}."
             )
-
-    # Diagnostic 4: Running-balance localization
-    findings.extend(_check_running_balance_chain(opening, statement.transactions))
 
     return findings
 
@@ -524,7 +518,7 @@ def resolve_effective_classification(
     account = account_map[txn.account_id]
     override = overrides_by_txn.get(txn.txn_id)
 
-    rule_id, rule_cat, rule_members = match_rule_for_transaction(txn, account, config.rules.rules)
+    _, rule_cat, rule_members = match_rule_for_transaction(txn, account, config.rules.rules)
 
     # Category & origin resolution
     if override is not None and override.override_category_id is not None:
@@ -577,9 +571,7 @@ def resolve_effective_classification(
         category_id=category_id,
         member_ids=resolved_members,
         origin=origin,
-        rule_id=rule_id,
         is_one_off=is_one_off,
-        life_event_id=life_event_id,
         is_internal_transfer=is_transfer,
     )
 

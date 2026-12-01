@@ -970,7 +970,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     write_yaml_atomic(data_dir / "config" / "overrides.yaml", config.overrides)
                     raise CasparError("Payment link validation failed:\n" + "\n".join(issues))
 
-                refreshed_cfg = load_workspace_config(data_dir)
+                refreshed_cfg = config.model_copy(update={"overrides": updated_ov_cfg})
                 now = utc_now()
                 cc_links, cc_transfer_txns = reconcile_credit_card_payments(
                     store.get_statements(),
@@ -1016,7 +1016,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     statement_payment_links=remaining_links,
                 )
                 write_yaml_atomic(data_dir / "config" / "overrides.yaml", updated_ov_cfg)
-                refreshed_cfg = load_workspace_config(data_dir)
+                refreshed_cfg = config.model_copy(update={"overrides": updated_ov_cfg})
                 now = utc_now()
                 cc_links, cc_transfer_txns = reconcile_credit_card_payments(
                     store.get_statements(),

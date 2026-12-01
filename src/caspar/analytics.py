@@ -6,7 +6,8 @@ import calendar
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
-from typing import TYPE_CHECKING, Final, assert_never
+from statistics import median
+from typing import TYPE_CHECKING, Final, Literal, assert_never
 
 from caspar.models import (
     CC_PAYMENT_WINDOW_DAYS,
@@ -33,6 +34,7 @@ from caspar.reconcile import (
     BANK_RECON_TOLERANCE,
     build_life_event_txn_index,
     convert_to_usd,
+    get_fx_rate_to_usd,
     resolve_effective_classification,
 )
 
@@ -48,12 +50,10 @@ MAX_HISTORY_MONTHS: Final[int] = 6
 
 @dataclass(frozen=True, slots=True)
 class AccountBalanceRow:
-    account_id: str
     name: str
     institution: str
     account_type: AccountType
     ownership_label: str
-    weight: Decimal
     native_balance: Decimal
     currency: str
     usd_balance: Decimal
@@ -64,22 +64,20 @@ class AccountBalanceRow:
 
 @dataclass(frozen=True, slots=True)
 class VirtualEntryRow:
-    virtual_account: str  # "Assets" | "Liabilities"
+    virtual_account: Literal["Assets", "Liabilities"]
     entry_id: str
     name: str
     category: str
     ownership_label: str
-    weight: Decimal
     native_value: Decimal
     currency: str
     usd_value: Decimal
-    as_of_date: date | None
+    as_of_date: date
     is_stale: bool
 
 
 @dataclass(frozen=True, slots=True)
-class NetWorthSummary:
-    month: str
+class _NetWorthCore:
     liquid_cash: Decimal
     taxable_investments: Decimal
     retirement: Decimal
@@ -87,7 +85,28 @@ class NetWorthSummary:
     liabilities: Decimal
     gross_assets: Decimal
     net_worth: Decimal
-    prior_net_worth: Decimal | None
+    financial_accounts: tuple[AccountBalanceRow, ...]
+    virtual_entries: tuple[VirtualEntryRow, ...]
+    virtual_assets_total: Decimal
+    virtual_liabilities_total: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class _ResolvedCashFlowTxn:
+    usd_amount: Decimal
+    category_id: str
+    is_one_off: bool
+
+
+@dataclass(frozen=True, slots=True)
+class NetWorthSummary:
+    liquid_cash: Decimal
+    taxable_investments: Decimal
+    retirement: Decimal
+    real_manual_assets: Decimal
+    liabilities: Decimal
+    gross_assets: Decimal
+    net_worth: Decimal
     mom_delta: Decimal | None
     mom_pct: Decimal | None
     financial_accounts: tuple[AccountBalanceRow, ...]
@@ -135,7 +154,6 @@ class CategoryBehaviorRow:
     category_id: str
     category_name: str
     current_spend: Decimal
-    median: Decimal | None
     band_low: Decimal | None
     band_high: Decimal | None
     status: BehaviorStatus
@@ -156,7 +174,6 @@ class MonthlyCashFlowPoint:
 
 @dataclass(frozen=True, slots=True)
 class CashFlowSummary:
-    month: str
     current: MonthlyCashFlowPoint
     trend: tuple[MonthlyCashFlowPoint, ...]
     categories: tuple[CategoryBehaviorRow, ...]
@@ -166,7 +183,6 @@ class CashFlowSummary:
 @dataclass(frozen=True, slots=True)
 class CreditCardPaymentRow:
     statement_id: str
-    account_id: str
     account_name: str
     period_end: date
     currency: str
@@ -176,7 +192,6 @@ class CreditCardPaymentRow:
     status: StatementPaymentStatus
     link_source: StatementPaymentLinkSource | None
     linked_txn_ids: tuple[str, ...]
-    linked_dates: tuple[date, ...]
     notes: str | None
 
 
@@ -249,19 +264,7 @@ def _compute_net_worth_for_month_core(
     config: WorkspaceConfig,
     balances: Sequence[BalanceSnapshot],
     statements_by_id: Mapping[str, StatementRecord],
-) -> tuple[
-    Decimal,
-    Decimal,
-    Decimal,
-    Decimal,
-    Decimal,
-    Decimal,
-    Decimal,
-    list[AccountBalanceRow],
-    list[VirtualEntryRow],
-    Decimal,
-    Decimal,
-]:
+) -> _NetWorthCore:
     cutoff = end_of_month(month)
     member_names = {m.member_id: m.name for m in config.household.members}
 
@@ -329,12 +332,10 @@ def _compute_net_worth_for_month_core(
 
         account_rows.append(
             AccountBalanceRow(
-                account_id=acct.account_id,
                 name=acct.name,
                 institution=acct.institution,
                 account_type=acct.type,
                 ownership_label=_format_ownership(acct.ownership, member_names),
-                weight=weight,
                 native_balance=native_bal,
                 currency=acct.currency,
                 usd_balance=usd_bal,
@@ -375,7 +376,6 @@ def _compute_net_worth_for_month_core(
                 name=asset.name,
                 category=asset.category.value,
                 ownership_label=_format_ownership(asset.ownership, member_names),
-                weight=weight,
                 native_value=native_v,
                 currency=asset.currency,
                 usd_value=usd_v,
@@ -411,7 +411,6 @@ def _compute_net_worth_for_month_core(
                 name=liab.name,
                 category=liab.category.value,
                 ownership_label=_format_ownership(liab.ownership, member_names),
-                weight=weight,
                 native_value=native_v,
                 currency=liab.currency,
                 usd_value=usd_v,
@@ -422,18 +421,18 @@ def _compute_net_worth_for_month_core(
 
     gross_assets = liquid_cash + taxable_investments + retirement + real_manual_assets
     net_worth = gross_assets + liabilities
-    return (
-        liquid_cash,
-        taxable_investments,
-        retirement,
-        real_manual_assets,
-        liabilities,
-        gross_assets,
-        net_worth,
-        account_rows,
-        virtual_rows,
-        virtual_assets_total,
-        virtual_liabilities_total,
+    return _NetWorthCore(
+        liquid_cash=liquid_cash,
+        taxable_investments=taxable_investments,
+        retirement=retirement,
+        real_manual_assets=real_manual_assets,
+        liabilities=liabilities,
+        gross_assets=gross_assets,
+        net_worth=net_worth,
+        financial_accounts=tuple(account_rows),
+        virtual_entries=tuple(virtual_rows),
+        virtual_assets_total=virtual_assets_total,
+        virtual_liabilities_total=virtual_liabilities_total,
     )
 
 
@@ -447,19 +446,7 @@ def compute_net_worth(
     """Compute Net Worth, liquidity tiers, virtual Assets/Liabilities, and MoM deltas."""
     _validate_scope(scope, config)
     statements_by_id = {s.statement_id: s for s in statements}
-    (
-        liquid_cash,
-        taxable_investments,
-        retirement,
-        real_manual_assets,
-        liabilities,
-        gross_assets,
-        net_worth,
-        account_rows,
-        virtual_rows,
-        virtual_assets_total,
-        virtual_liabilities_total,
-    ) = _compute_net_worth_for_month_core(month, scope, config, balances, statements_by_id)
+    core = _compute_net_worth_for_month_core(month, scope, config, balances, statements_by_id)
 
     prev_month = shift_month(month, -1)
     prev_cutoff = end_of_month(prev_month)
@@ -469,32 +456,28 @@ def compute_net_worth(
         or any(v.as_of_date <= prev_cutoff for x in config.assets_liabilities.liabilities for v in x.valuations)
     )
 
-    prior_nw: Decimal | None = None
     mom_delta: Decimal | None = None
     mom_pct: Decimal | None = None
     if has_prior_data:
-        prev_res = _compute_net_worth_for_month_core(prev_month, scope, config, balances, statements_by_id)
-        prior_nw = prev_res[6]
-        mom_delta = net_worth - prior_nw
-        if prior_nw != Decimal("0"):
-            mom_pct = (mom_delta / abs(prior_nw)) * Decimal("100")
+        prev_core = _compute_net_worth_for_month_core(prev_month, scope, config, balances, statements_by_id)
+        mom_delta = core.net_worth - prev_core.net_worth
+        if prev_core.net_worth != Decimal("0"):
+            mom_pct = (mom_delta / abs(prev_core.net_worth)) * Decimal("100")
 
     return NetWorthSummary(
-        month=month,
-        liquid_cash=liquid_cash,
-        taxable_investments=taxable_investments,
-        retirement=retirement,
-        real_manual_assets=real_manual_assets,
-        liabilities=liabilities,
-        gross_assets=gross_assets,
-        net_worth=net_worth,
-        prior_net_worth=prior_nw,
+        liquid_cash=core.liquid_cash,
+        taxable_investments=core.taxable_investments,
+        retirement=core.retirement,
+        real_manual_assets=core.real_manual_assets,
+        liabilities=core.liabilities,
+        gross_assets=core.gross_assets,
+        net_worth=core.net_worth,
         mom_delta=mom_delta,
         mom_pct=mom_pct,
-        financial_accounts=tuple(account_rows),
-        virtual_entries=tuple(virtual_rows),
-        virtual_assets_total=virtual_assets_total,
-        virtual_liabilities_total=virtual_liabilities_total,
+        financial_accounts=core.financial_accounts,
+        virtual_entries=core.virtual_entries,
+        virtual_assets_total=core.virtual_assets_total,
+        virtual_liabilities_total=core.virtual_liabilities_total,
     )
 
 
@@ -578,7 +561,7 @@ def compute_holdings_rollup(
 
 
 def _txn_member_weight(
-    member_ids: str | tuple[str, ...],
+    member_ids: Literal["shared"] | tuple[str, ...],
     scope: str,
 ) -> Decimal:
     if scope == "everyone":
@@ -587,20 +570,9 @@ def _txn_member_weight(
         return Decimal("1") if member_ids == "shared" else Decimal("0")
     if member_ids == "shared":
         return Decimal("0")
-    if isinstance(member_ids, str):
-        return Decimal("1") if member_ids == scope else Decimal("0")
     if scope in member_ids:
         return Decimal("1") / Decimal(len(member_ids))
     return Decimal("0")
-
-
-def _median_decimal(values: Sequence[Decimal]) -> Decimal:
-    ordered = sorted(values)
-    n = len(ordered)
-    mid = n // 2
-    if n % 2 == 1:
-        return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / Decimal("2")
 
 
 def compute_cash_flow(
@@ -619,7 +591,7 @@ def compute_cash_flow(
     accounts_by_id = {a.account_id: a for a in config.accounts.accounts}
 
     # Pre-resolve every transaction once
-    resolved_by_month: dict[str, list[tuple[TransactionRecord, Decimal, str, ClassificationOrigin, bool]]] = {}
+    resolved_by_month: dict[str, list[_ResolvedCashFlowTxn]] = {}
     excluded_by_month_cat: dict[tuple[str, str], Decimal] = {}
     excluded_total_by_month: dict[str, Decimal] = {}
     evidence_by_cat: dict[str, list[CategoryEvidenceItem]] = {}
@@ -650,7 +622,9 @@ def compute_cash_flow(
                 ) + abs(usd_amt)
             continue
 
-        resolved_by_month.setdefault(m_key, []).append((txn, usd_amt, eff.category_id, eff.origin, eff.is_one_off))
+        resolved_by_month.setdefault(m_key, []).append(
+            _ResolvedCashFlowTxn(usd_amount=usd_amt, category_id=eff.category_id, is_one_off=eff.is_one_off)
+        )
         if m_key == month:
             acct_name = accounts_by_id[txn.account_id].name
             evidence_by_cat.setdefault(eff.category_id, []).append(
@@ -671,7 +645,9 @@ def compute_cash_flow(
         inflows = Decimal("0")
         outflows = Decimal("0")
         savings_contrib = Decimal("0")
-        for _, usd_amt, cat_id, _, _ in resolved_by_month.get(m_key, []):
+        for item in resolved_by_month.get(m_key, []):
+            usd_amt = item.usd_amount
+            cat_id = item.category_id
             if cat_id == "uncategorized":
                 if usd_amt > Decimal("0"):
                     inflows += usd_amt
@@ -711,22 +687,26 @@ def compute_cash_flow(
     # Precompute clean historical spend (excluding one-offs even if --include-one-offs was passed)
     hist_spend: dict[tuple[str, str], Decimal] = {}
     for m_key in prior_months_with_data:
-        for _, usd_amt, cat_id, _, is_one_off in resolved_by_month.get(m_key, []):
-            if is_one_off:
+        for item in resolved_by_month.get(m_key, []):
+            if item.is_one_off:
                 continue
-            if cat_id == "uncategorized" and usd_amt > Decimal("0"):
+            if item.category_id == "uncategorized" and item.usd_amount > Decimal("0"):
                 continue
-            cat = categories_by_id.get(cat_id)
+            cat = categories_by_id.get(item.category_id)
             if cat is not None and cat.kind == CategoryKind.EXPENSE:
-                hist_spend[(m_key, cat_id)] = hist_spend.get((m_key, cat_id), Decimal("0")) + (-usd_amt)
+                hist_spend[(m_key, item.category_id)] = hist_spend.get((m_key, item.category_id), Decimal("0")) + (
+                    -item.usd_amount
+                )
 
     current_spend_by_cat: dict[str, Decimal] = {}
-    for _, usd_amt, cat_id, _, _ in resolved_by_month.get(month, []):
-        if cat_id == "uncategorized" and usd_amt > Decimal("0"):
+    for item in resolved_by_month.get(month, []):
+        if item.category_id == "uncategorized" and item.usd_amount > Decimal("0"):
             continue
-        cat = categories_by_id.get(cat_id)
+        cat = categories_by_id.get(item.category_id)
         if cat is not None and cat.kind == CategoryKind.EXPENSE:
-            current_spend_by_cat[cat_id] = current_spend_by_cat.get(cat_id, Decimal("0")) + (-usd_amt)
+            current_spend_by_cat[item.category_id] = current_spend_by_cat.get(item.category_id, Decimal("0")) + (
+                -item.usd_amount
+            )
 
     cat_rows: list[CategoryBehaviorRow] = []
     for cat in config.categories.categories:
@@ -745,14 +725,13 @@ def compute_cash_flow(
 
         if len(prior_months_with_data) < MIN_HISTORY_MONTHS:
             status = BehaviorStatus.INSUFFICIENT_HISTORY
-            median_val: Decimal | None = None
             band_low: Decimal | None = None
             band_high: Decimal | None = None
         else:
             series = [hist_spend.get((m, cat.category_id), Decimal("0")) for m in prior_months_with_data]
-            median_val = _median_decimal(series)
+            median_val = median(series)
             abs_devs = [abs(x - median_val) for x in series]
-            mad_val = _median_decimal(abs_devs)
+            mad_val = median(abs_devs)
             half_band = max(
                 MAD_MULTIPLIER * mad_val,
                 MAD_REL_FLOOR * abs(median_val),
@@ -776,7 +755,6 @@ def compute_cash_flow(
                 category_id=cat.category_id,
                 category_name=cat.name,
                 current_spend=cur_spend,
-                median=median_val,
                 band_low=band_low,
                 band_high=band_high,
                 status=status,
@@ -820,7 +798,6 @@ def compute_cash_flow(
             coverage_notes.append(f"{acct.name} (through {latest_end.isoformat()})")
 
     return CashFlowSummary(
-        month=month,
         current=current_point,
         trend=trend_points,
         categories=tuple(cat_rows),
@@ -885,7 +862,7 @@ def compute_credit_card_payments(
                         settled_usd_amount=txn.settled_usd_amount,
                     )
                 )
-                stmt_rate = convert_to_usd(Decimal("1"), stmt.currency, stmt.period_end, config.fx_rates.fx_rates)
+                stmt_rate = get_fx_rate_to_usd(stmt.currency, stmt.period_end, config.fx_rates.fx_rates)
                 paid += txn_usd / stmt_rate
 
         delta = due - paid
@@ -910,7 +887,6 @@ def compute_credit_card_payments(
         rows.append(
             CreditCardPaymentRow(
                 statement_id=stmt.statement_id,
-                account_id=stmt.account_id,
                 account_name=acct.name,
                 period_end=stmt.period_end,
                 currency=stmt.currency,
@@ -920,7 +896,6 @@ def compute_credit_card_payments(
                 status=status,
                 link_source=source,
                 linked_txn_ids=tuple(t.txn_id for t in linked_txns),
-                linked_dates=tuple(t.posted_date for t in linked_txns),
                 notes=note_text,
             )
         )

@@ -145,10 +145,12 @@ CREATE INDEX IF NOT EXISTS idx_stmt_pay_links_txn ON statement_payment_links(txn
 """
 
 
-def _dec_to_text(value: Decimal | None) -> str | None:
-    if value is None:
-        return None
+def _dec_to_text(value: Decimal) -> str:
     return format(value.normalize(), "f") if value != Decimal("0") else "0"
+
+
+def _opt_dec_to_text(value: Decimal | None) -> str | None:
+    return None if value is None else _dec_to_text(value)
 
 
 def _members_to_text(value: Literal["shared"] | list[str] | None) -> str | None:
@@ -323,13 +325,7 @@ class LedgerStore:
                             conn.execute("ALTER TABLE statements ADD COLUMN total_credits TEXT")
                         if "total_debits" not in existing_cols:
                             conn.execute("ALTER TABLE statements ADD COLUMN total_debits TEXT")
-                    if found < 4:
-                        needs_v4_rebuild = True
-                    else:
-                        conn.execute(
-                            "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'",
-                            (str(SCHEMA_VERSION),),
-                        )
+                    needs_v4_rebuild = True
                 elif found != SCHEMA_VERSION:
                     raise CasparError(f"Unsupported caspar.db schema version {found} (expected {SCHEMA_VERSION})")
 
@@ -440,28 +436,19 @@ class LedgerStore:
             conn.close()
         return issues
 
-    def has_statement_sha256(self, file_sha256: str, *, account_id: str | None = None) -> bool:
+    def has_statement_sha256(self, file_sha256: str, *, account_id: str) -> bool:
         conn = self._connect()
         try:
-            if account_id is not None:
-                row = conn.execute(
-                    "SELECT 1 FROM statements WHERE account_id = ? AND file_sha256 = ?",
-                    (account_id, file_sha256),
-                ).fetchone()
-                if row is not None:
-                    return True
-                comp_rows = conn.execute(
-                    "SELECT companion_files_json FROM statements WHERE account_id = ?",
-                    (account_id,),
-                ).fetchall()
-            else:
-                row = conn.execute(
-                    "SELECT 1 FROM statements WHERE file_sha256 = ?",
-                    (file_sha256,),
-                ).fetchone()
-                if row is not None:
-                    return True
-                comp_rows = conn.execute("SELECT companion_files_json FROM statements").fetchall()
+            row = conn.execute(
+                "SELECT 1 FROM statements WHERE account_id = ? AND file_sha256 = ?",
+                (account_id, file_sha256),
+            ).fetchone()
+            if row is not None:
+                return True
+            comp_rows = conn.execute(
+                "SELECT companion_files_json FROM statements WHERE account_id = ?",
+                (account_id,),
+            ).fetchall()
             for comp_row in comp_rows:
                 raw_json = _opt_str(comp_row, "companion_files_json") or "[]"
                 if file_sha256 in raw_json:
@@ -654,12 +641,12 @@ class LedgerStore:
                 statement.period_start.isoformat(),
                 statement.period_end.isoformat(),
                 statement.currency,
-                _dec_to_text(statement.opening_balance),
-                _dec_to_text(statement.closing_balance),
-                _dec_to_text(statement.total_credits),
-                _dec_to_text(statement.total_debits),
+                _opt_dec_to_text(statement.opening_balance),
+                _opt_dec_to_text(statement.closing_balance),
+                _opt_dec_to_text(statement.total_credits),
+                _opt_dec_to_text(statement.total_debits),
                 statement.reconciliation_status.value,
-                _dec_to_text(statement.reconciliation_delta) or "0",
+                _dec_to_text(statement.reconciliation_delta),
                 statement.provenance,
                 statement.ingested_at.isoformat(),
             ),
@@ -695,12 +682,12 @@ class LedgerStore:
             WHERE statement_id = ?
             """,
             (
-                _dec_to_text(statement.opening_balance),
-                _dec_to_text(statement.closing_balance),
-                _dec_to_text(statement.total_credits),
-                _dec_to_text(statement.total_debits),
+                _opt_dec_to_text(statement.opening_balance),
+                _opt_dec_to_text(statement.closing_balance),
+                _opt_dec_to_text(statement.total_credits),
+                _opt_dec_to_text(statement.total_debits),
                 statement.reconciliation_status.value,
-                _dec_to_text(statement.reconciliation_delta) or "0",
+                _dec_to_text(statement.reconciliation_delta),
                 statement.provenance,
                 statement.statement_id,
             ),
@@ -724,7 +711,7 @@ class LedgerStore:
                 bal.account_id,
                 bal.statement_id,
                 bal.as_of_date.isoformat(),
-                _dec_to_text(bal.balance) or "0",
+                _dec_to_text(bal.balance),
                 bal.currency,
                 bal.source.value,
                 bal.notes,
@@ -747,10 +734,10 @@ class LedgerStore:
                 hold.symbol.upper(),
                 hold.name,
                 hold.asset_class.value,
-                _dec_to_text(hold.quantity) or "0",
-                _dec_to_text(hold.unit_price) or "0",
+                _dec_to_text(hold.quantity),
+                _dec_to_text(hold.unit_price),
                 hold.price_source.value,
-                _dec_to_text(hold.market_value) or "0",
+                _dec_to_text(hold.market_value),
                 hold.currency,
             ),
         )
@@ -772,9 +759,9 @@ class LedgerStore:
                 txn.statement_id,
                 txn.posted_date.isoformat(),
                 txn.dedup_fingerprint,
-                _dec_to_text(txn.amount) or "0",
+                _dec_to_text(txn.amount),
                 txn.currency,
-                _dec_to_text(txn.settled_usd_amount),
+                _opt_dec_to_text(txn.settled_usd_amount),
                 txn.raw_description,
                 txn.normalized_merchant,
                 txn.card_member_hint,
@@ -786,7 +773,7 @@ class LedgerStore:
                 _members_to_text(txn.auto_member_ids),
                 txn.ai_category_id,
                 _members_to_text(txn.ai_member_ids),
-                _dec_to_text(txn.ai_confidence),
+                _opt_dec_to_text(txn.ai_confidence),
                 txn.ai_job_id,
             ),
         )
@@ -795,16 +782,15 @@ class LedgerStore:
         self,
         conn: sqlite3.Connection,
         txn_id: str,
-        is_internal_transfer: bool,
-        transfer_pair_id: str | None,
+        transfer_pair_id: str,
     ) -> None:
         conn.execute(
             """
             UPDATE transactions
-            SET is_internal_transfer = ?, transfer_pair_id = ?
+            SET is_internal_transfer = 1, transfer_pair_id = ?
             WHERE txn_id = ?
             """,
-            (1 if is_internal_transfer else 0, transfer_pair_id, txn_id),
+            (transfer_pair_id, txn_id),
         )
 
     def mark_transaction_internal_transfer(
@@ -860,30 +846,6 @@ class LedgerStore:
                     link.linked_at.isoformat(),
                 ),
             )
-
-    def update_transaction_auto(
-        self,
-        conn: sqlite3.Connection,
-        txn_id: str,
-        rule_id: str | None,
-        auto_category_id: str | None,
-        auto_member_ids: Literal["shared"] | list[str] | None,
-        is_internal_transfer: bool,
-    ) -> None:
-        conn.execute(
-            """
-            UPDATE transactions
-            SET rule_id = ?, auto_category_id = ?, auto_member_ids = ?, is_internal_transfer = ?
-            WHERE txn_id = ?
-            """,
-            (
-                rule_id,
-                auto_category_id,
-                _members_to_text(auto_member_ids),
-                1 if is_internal_transfer else 0,
-                txn_id,
-            ),
-        )
 
     def update_transaction_ai(
         self,
@@ -944,10 +906,10 @@ class LedgerStore:
                     s.period_start.isoformat(),
                     s.period_end.isoformat(),
                     s.currency,
-                    _dec_to_text(s.opening_balance) or "",
-                    _dec_to_text(s.closing_balance) or "",
+                    _opt_dec_to_text(s.opening_balance) or "",
+                    _opt_dec_to_text(s.closing_balance) or "",
                     s.reconciliation_status.value,
-                    _dec_to_text(s.reconciliation_delta) or "0",
+                    _dec_to_text(s.reconciliation_delta),
                     s.provenance,
                     s.ingested_at.isoformat(),
                 ]
@@ -976,7 +938,7 @@ class LedgerStore:
                     b.account_id,
                     b.statement_id or "",
                     b.as_of_date.isoformat(),
-                    _dec_to_text(b.balance) or "0",
+                    _dec_to_text(b.balance),
                     b.currency,
                     b.source.value,
                     b.notes or "",
@@ -1013,10 +975,10 @@ class LedgerStore:
                     h.symbol,
                     h.name,
                     h.asset_class.value,
-                    _dec_to_text(h.quantity) or "0",
-                    _dec_to_text(h.unit_price) or "0",
+                    _dec_to_text(h.quantity),
+                    _dec_to_text(h.unit_price),
                     h.price_source.value,
-                    _dec_to_text(h.market_value) or "0",
+                    _dec_to_text(h.market_value),
                     h.currency,
                 ]
                 for h in holdings
@@ -1058,9 +1020,9 @@ class LedgerStore:
                     t.statement_id,
                     t.posted_date.isoformat(),
                     t.dedup_fingerprint,
-                    _dec_to_text(t.amount) or "0",
+                    _dec_to_text(t.amount),
                     t.currency,
-                    _dec_to_text(t.settled_usd_amount) or "",
+                    _opt_dec_to_text(t.settled_usd_amount) or "",
                     t.raw_description,
                     t.normalized_merchant,
                     t.card_member_hint or "",
@@ -1072,7 +1034,7 @@ class LedgerStore:
                     _members_to_text(t.auto_member_ids) or "",
                     t.ai_category_id or "",
                     _members_to_text(t.ai_member_ids) or "",
-                    _dec_to_text(t.ai_confidence) or "",
+                    _opt_dec_to_text(t.ai_confidence) or "",
                     t.ai_job_id or "",
                 ]
                 for t in txns

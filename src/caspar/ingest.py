@@ -67,8 +67,6 @@ class StatementCommitSummary:
     transfers_paired: int
     rule_classified: int
     uncategorized: int
-    archived_path: Path | None
-    companion_archived_paths: tuple[Path, ...] = ()
     warnings: tuple[str, ...] = ()
 
 
@@ -432,14 +430,12 @@ def commit_parsed_statement(
     all_stmts_post = [*store.get_statements(), statement_rec]
     cc_links, cc_transfer_txns = reconcile_credit_card_payments(all_stmts_post, txns_post_transfer, config, now)
 
-    archived_path: Path | None = None
-    companion_archived: list[Path] = []
     if not dry_run:
         with store.transaction() as conn:
             store.insert_statement_bundle(conn, statement_rec, balances, holdings, new_txns)
             for txn_a, txn_b in transfer_pairs:
-                store.update_transaction_transfer(conn, txn_a, True, txn_b)
-                store.update_transaction_transfer(conn, txn_b, True, txn_a)
+                store.update_transaction_transfer(conn, txn_a, txn_b)
+                store.update_transaction_transfer(conn, txn_b, txn_a)
             for tid in cc_transfer_txns:
                 store.mark_transaction_internal_transfer(conn, tid)
             store.replace_statement_payment_links(conn, cc_links)
@@ -452,14 +448,12 @@ def commit_parsed_statement(
             dest = dest_dir / source_path.name
             if source_path.resolve() != dest.resolve():
                 shutil.move(str(source_path), str(dest))
-            archived_path = dest
         for comp_path in companion_paths:
             if comp_path.exists():
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 comp_dest = dest_dir / comp_path.name
                 if comp_path.resolve() != comp_dest.resolve():
                     shutil.move(str(comp_path), str(comp_dest))
-                companion_archived.append(comp_dest)
 
     return StatementCommitSummary(
         statement_id=statement_id,
@@ -473,18 +467,16 @@ def commit_parsed_statement(
         transfers_paired=len(transfer_pairs),
         rule_classified=rule_classified,
         uncategorized=uncategorized,
-        archived_path=archived_path,
-        companion_archived_paths=tuple(companion_archived),
         warnings=tuple(warnings),
     )
 
 
 def _resolve_mode1_account(
-    profile: CsvProfile | None,
+    profile: CsvProfile,
     explicit_account_id: str | None,
     acct_map: dict[str, Account],
 ) -> Account:
-    if profile is not None and profile.account_id is not None:
+    if profile.account_id is not None:
         if profile.account_id not in acct_map:
             raise CasparError(
                 f"CSV profile {profile.profile_id!r} references unknown account_id {profile.account_id!r}"
@@ -496,12 +488,10 @@ def _resolve_mode1_account(
             )
         return acct_map[profile.account_id]
     if explicit_account_id is None:
-        if profile is not None:
-            raise CasparError(
-                f"Multi-account CSV profile {profile.profile_id!r} requires --account <account_id> "
-                "for manual Mode 1 ingest."
-            )
-        raise CasparError("PDF-only manual ingest requires --account <account_id>.")
+        raise CasparError(
+            f"Multi-account CSV profile {profile.profile_id!r} requires --account <account_id> "
+            "for manual Mode 1 ingest."
+        )
     if explicit_account_id not in acct_map:
         raise CasparError(f"Unknown --account {explicit_account_id!r} (not in config/accounts.yaml)")
     return acct_map[explicit_account_id]
@@ -572,7 +562,9 @@ def ingest_mode1_manual(
             csv_profile=c_prof,
         )
     elif account_id is not None:
-        account = _resolve_mode1_account(None, account_id, acct_map)
+        if account_id not in acct_map:
+            raise CasparError(f"Unknown --account {account_id!r} (not in config/accounts.yaml)")
+        account = acct_map[account_id]
         bundle = build_mode1_paired_statement(
             account=account,
             pdf_path=resolved_pdf,
