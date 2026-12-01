@@ -561,13 +561,13 @@ def test_virtual_accounts_life_events_mad_report_and_export_csv(
     """End-to-end Net Worth (virtual Assets/Liabilities), Life Events, MAD anomalies, Markdown report & CSV export."""
     data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
 
-    # Seed 4 months of checking history (Aug-Nov) so Nov has 3 prior months for Median +/- MAD
+    # Seed 4 months out of chronological order (Oct -> Aug -> Nov -> Sep) so Nov has 3 prior months for Median +/- MAD
     months_data = [
-        ("2026-08", "100000.00", "103800.00", "5000.00", "-1200.00", None),
-        ("2026-09", "103800.00", "107550.00", "5000.00", "-1250.00", None),
         ("2026-10", "107550.00", "111350.00", "5000.00", "-1200.00", None),
+        ("2026-08", "100000.00", "103800.00", "5000.00", "-1200.00", None),
         # Nov has an anomalous $2,400 grocery spike + $50,000 one-off home down payment wire
         ("2026-11", "111350.00", "63950.00", "5000.00", "-2400.00", "-50000.00"),
+        ("2026-09", "103800.00", "107550.00", "5000.00", "-1250.00", None),
     ]
     assert (
         run_cli(

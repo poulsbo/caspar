@@ -99,8 +99,9 @@ Caspar defines two built-in virtual accounts—**`Assets`** and **`Liabilities`*
 ### 2.5 Statements (Ingestion Provenance)
 - Fields: `statement_id`, `account_id`, `source_file` (relative archived path), `source_format` (`csv` | `csv_pdf_pair` | `pdf_ai`), `file_sha256`, optional `companion_files[]` (additional archived relative paths and SHA-256 digests for Mode 1 paired CSV+PDF or multi-CSV brokerage bundles), `period_start`, `period_end`, `currency`, `opening_balance` (optional if source format omits it), `closing_balance` (optional if source format omits it), optional `total_credits` and `total_debits` (if printed on the statement summary), `reconciliation_status` (`verified` | `mismatch` | `manual` | `unverified_no_balance`), `reconciliation_delta` (decimal in native currency, `0.00` when verified), `provenance` (e.g., deterministic profile ID(s) or AI job IDs), `ingested_at`.
 - Invariants:
-  - `file_sha256` (and any companion PDF SHA-256 for paired statements) MUST be unique across committed statements; attempting to re-ingest a primary CSV or paired PDF whose SHA-256 is already recorded MUST be rejected without mutating the ledger.
+  - `file_sha256` (and any companion PDF SHA-256 for paired statements) MUST be unique per account across committed statements (scoped per `(account_id, file_sha256)` when a single multi-account CSV is split via `account_column`); attempting to re-ingest a primary CSV or paired PDF already recorded for the same account MUST be rejected without mutating the ledger.
   - `period_start <= period_end`.
+  - **Order-Independent Historical Loading:** Statement periods MAY be ingested in any chronological order (for example, `2026-10`, then `2026-08`, then `2026-09`); resulting balances, holdings, deduplicated transactions, cross-account transfers, credit card statement payment links, and monthly reports MUST be identical to chronological loading.
 
 ### 2.6 Balance Snapshots
 - Fields: `snapshot_id`, `account_id`, `statement_id` (nullable for manual balance snapshots on institution accounts), `as_of_date`, `balance` (signed decimal in native currency), `currency`, `source` (`statement` | `manual`), `notes` (optional).
@@ -603,9 +604,10 @@ Static analysis, typing, and engineering standards live in [`AGENTS.md`](AGENTS.
 
 ---
 
-## 9. Potential Future Enhancements (Non-Normative)
+## 9. Potential Future Enhancements & Known Multi-Account Dry-Run Follow-Ups (Non-Normative)
 
-The following capabilities are explicitly deferred beyond Mode 1 and noted for potential future spec revisions:
+The following capabilities and known dry-run follow-ups are noted for upcoming spec revisions as real provider exports are onboarded:
+- **Single-File Multi-Account CSV & Consolidated Multi-Account PDF Support (Mode 1):** Currently standalone `caspar ingest` supports splitting multi-account CSVs via `account_column`, while Mode 1 (`onboard`, `export-ai extract`, `import-ai`, `ingest --pdf`) assumes one account per CSV + PDF pair and SQLite enforces global `file_sha256` uniqueness. When onboarding a provider that exports multiple accounts in a single CSV (e.g., Vanguard `ofxdownload.csv`) and/or a consolidated multi-account PDF: (1) scope statement `file_sha256` uniqueness per `(account_id, file_sha256)` so multiple account slices from one CSV commit cleanly, and (2) extend Mode 1 pairing and onboarding to slice by `account_column` across paired PDFs.
 - **Deterministic Transaction-Level Anomaly Flagging:** Lightweight statistical/rule-based transaction-level anomaly detection (e.g., potential duplicate charges within a short window, single-transaction merchant/category outliers, or sudden recurring subscription jumps) surfaced directly in `caspar report` without requiring an AI review run.
 - **OFX / QFX Statement Adapter:** Optional full-fidelity OFX/QFX ingestion (including investment activity and multi-account files) via a dedicated standards-compliant parser if a recurring institution does not provide usable CSV exports.
 - **PDF-Only Full Statement Extraction (Mode 3):** Full transaction-table and holdings-table extraction from redacted digital PDF text layers for PDF-only institutions or history older than bank CSV download windows (still gated by verbatim text-layer grounding and penny reconciliation).

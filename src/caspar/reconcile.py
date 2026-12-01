@@ -384,28 +384,48 @@ def check_continuity_warnings(
     statement: ParsedStatement,
     prior_statements: Sequence[StatementRecord],
 ) -> list[str]:
-    """Emit non-blocking continuity warning if opening_balance differs from prior closing_balance."""
-    if statement.opening_balance is None:
-        return []
-    same_acct = [
-        s
-        for s in prior_statements
-        if s.account_id == statement.account_id
-        and s.period_end < statement.period_end
-        and s.closing_balance is not None
-    ]
-    if not same_acct:
-        return []
-    prev = max(same_acct, key=lambda s: s.period_end)
-    assert prev.closing_balance is not None
-    diff = statement.opening_balance - prev.closing_balance
-    if abs(diff) > BANK_RECON_TOLERANCE:
-        return [
-            f"Continuity warning ({statement.account_id}): opening_balance ({statement.opening_balance}) "
-            f"differs from prior statement {prev.statement_id} closing_balance ({prev.closing_balance}, "
-            f"ended {prev.period_end}) by {diff} {statement.currency}."
+    """Emit non-blocking continuity warnings against adjacent committed statements (supports out-of-order loads)."""
+    warnings: list[str] = []
+
+    if statement.opening_balance is not None:
+        earlier = [
+            s
+            for s in prior_statements
+            if s.account_id == statement.account_id
+            and s.period_end < statement.period_end
+            and s.closing_balance is not None
         ]
-    return []
+        if earlier:
+            prev = max(earlier, key=lambda s: s.period_end)
+            assert prev.closing_balance is not None
+            diff = statement.opening_balance - prev.closing_balance
+            if abs(diff) > BANK_RECON_TOLERANCE:
+                warnings.append(
+                    f"Continuity warning ({statement.account_id}): opening_balance ({statement.opening_balance}) "
+                    f"differs from prior statement {prev.statement_id} closing_balance ({prev.closing_balance}, "
+                    f"ended {prev.period_end}) by {diff} {statement.currency}."
+                )
+
+    if statement.closing_balance is not None:
+        later = [
+            s
+            for s in prior_statements
+            if s.account_id == statement.account_id
+            and s.period_end > statement.period_end
+            and s.opening_balance is not None
+        ]
+        if later:
+            nxt = min(later, key=lambda s: s.period_end)
+            assert nxt.opening_balance is not None
+            diff = nxt.opening_balance - statement.closing_balance
+            if abs(diff) > BANK_RECON_TOLERANCE:
+                warnings.append(
+                    f"Continuity warning ({statement.account_id}): closing_balance ({statement.closing_balance}) "
+                    f"differs from subsequent statement {nxt.statement_id} opening_balance ({nxt.opening_balance}, "
+                    f"ended {nxt.period_end}) by {diff} {statement.currency}."
+                )
+
+    return warnings
 
 
 def match_rule_for_transaction(
