@@ -1,6 +1,6 @@
 # Caspar
 
-A lightweight, local-first, single-household personal finance CLI built around human-edited YAML configuration, an ACID SQLite ledger, Mode 1 Paired CSV + PDF ingestion with verbatim text-layer grounding, deterministic reconciliation, optional offline batch AI jobs (with built-in PII redaction and zero raw binary PDFs exported), and single-file Markdown reporting.
+A lightweight, local-first, single-household personal finance CLI built around human-edited YAML configuration, an ACID SQLite ledger, paired CSV + PDF ingestion with verbatim text-layer grounding, deterministic reconciliation, optional offline batch AI jobs (with built-in PII redaction and zero raw binary PDFs exported), and single-file Markdown reporting.
 
 ## Documentation
 
@@ -22,7 +22,7 @@ flowchart TD
 
     subgraph Engine["Caspar Python CLI (uv, Strictly Typed)"]
         PdfText["Local Digital PDF Text Layer & Grounding Index"]
-        Ingest["Deterministic CSV Ingest, Mode 1 Pairing & Dedup"]
+        Ingest["Deterministic CSV Ingest, CSV+PDF Pairing & Dedup"]
         Reconcile["Verbatim Grounding, Math Reconciliation, Diagnostics, FX & Transfers"]
         RulesEngine["Deterministic Rules & Override Precedence"]
         AIExport["AI Job Exporter (Built-in PII Redaction, Zero Raw PDFs)"]
@@ -107,11 +107,11 @@ uv run caspar onboard finish ~/caspar-data/ai_jobs/inbox/onboard_result.json \
 
 ### Ingest Statements & Generate Reports
 ```bash
-# Deterministic ingest of standalone CSVs (detects Mode 1 CSV+PDF pairs in inbox/)
+# Deterministic ingest of standalone CSVs (detects paired CSV+PDF statements in inbox/)
 uv run caspar ingest
 uv run caspar ingest Portfolio_Positions_Nov-30-2026.csv --as-of 2026-11-30
 
-# Zero-AI Mode 1 fast path for a CSV + PDF pair when typing summary balances directly
+# Zero-AI fast path for a CSV + PDF pair when typing summary balances directly
 uv run caspar ingest --csv card_nov.csv --pdf card_nov.pdf \
   --period 2026-11-01..2026-11-30 --opening -200.00 --closing -350.00
 
@@ -125,7 +125,7 @@ All AI jobs apply **built-in, non-switchable two-pass PII redaction** with singl
 
 ```bash
 # 1. Export a PII-redacted bundle (.md or .zip)
-uv run caspar export-ai extract                          # Mode 1 CSV+PDF pairs in inbox/ (default: .md)
+uv run caspar export-ai extract                          # Paired CSV+PDF statements in inbox/ (default: .md)
 uv run caspar export-ai extract --csv a.csv --pdf b.pdf  # Explicit non-matching CSV + PDF pair
 uv run caspar export-ai extract --pdf oct.pdf --csv history.csv --account cma --account spouse_ira  # Consolidated PDF + coarse PDF-only account
 uv run caspar export-ai categorize --format md           # Unmatched txns + post-override few-shot examples

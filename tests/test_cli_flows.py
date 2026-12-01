@@ -1011,12 +1011,12 @@ def test_onboard_two_step_orthogonal_and_pii_redaction(
     assert run_cli(["onboard", "finish", str(good_onboard_res), "--csv", str(amex_csv), "--pdf", str(amex_pdf)]) == 1
 
 
-def test_mode1_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
+def test_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Mode 1 paired extract, verbatim grounding, brokerage Positions+Activity, manual fast path, and PDF errors."""
+    """Paired CSV+PDF extract, verbatim grounding, brokerage Positions+Activity, manual fast path, and PDF errors."""
     data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
 
     # Configure credit card (Debit/Credit + banner) and brokerage (Positions + Activity + transfer_row_patterns)
@@ -1151,7 +1151,7 @@ def test_mode1_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     assert card_csv.exists()
     assert card_pdf.exists()
 
-    # Exact verbatim figures -> verified Mode 1 commit & paired archival
+    # Exact verbatim figures -> verified paired commit & archival
     good_card_res = data_dir / "ai_jobs" / "inbox" / "card_good.json"
     good_card_res.write_text(
         json.dumps(
@@ -1203,7 +1203,7 @@ def test_mode1_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
         )
     )
 
-    # `caspar ingest` detects Mode 1 pair and leaves it queued for Mode 1 extract (does not prematurely split)
+    # `caspar ingest` detects paired CSV+PDF and leaves it queued for `export-ai extract` (does not prematurely split)
     capsys.readouterr()
     assert run_cli(["ingest"]) == 0
     ingest_pair_out = capsys.readouterr().out
@@ -1260,7 +1260,7 @@ def test_mode1_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     assert {h.symbol for h in vg_holds} == {"VTI", "CASH"}
     assert sum((h.market_value for h in vg_holds), Decimal("0")) == Decimal("30000.00")
 
-    # 3. Zero-AI Manual Mode 1 fast path on `caspar ingest`
+    # 3. Zero-AI manual paired fast path on `caspar ingest`
     dec_csv = data_dir / "inbox" / "sapphire_2026-12.csv"
     dec_csv.write_text(
         "Posted,Merchant,Debit,Credit\n12/05/2026,COFFEE ROASTERS,25.00,\n",
@@ -1347,7 +1347,7 @@ def test_report_sign_safe_uncategorized_stale_statements_and_coverage_note(
     )
     assert run_cli(["ingest"]) == 0
 
-    # 2. Credit card Mode 1 pair closing mid-month (2026-11-18) with uncategorized inflow (+$200) and outflow (-$50)
+    # 2. Credit card CSV+PDF pair closing mid-month (2026-11-18) with uncategorized inflow (+$200) and outflow (-$50)
     write_yaml_atomic(
         data_dir / "config" / "csv_profiles" / "sapphire_card.yaml",
         CsvProfile(
@@ -1688,6 +1688,25 @@ def test_multi_account_csv_consolidated_pdf_and_coarse_pdf_only(
     assert run_cli(["onboard", "finish", str(onb_res), "--csv", str(hist_csv), "--pdf", str(pdf_path)]) == 0
     assert (data_dir / "config" / "csv_profiles" / "fid_multi_history.yaml").exists()
 
+    # Duplicate --account flag must be rejected cleanly
+    assert (
+        run_cli(
+            [
+                "export-ai",
+                "extract",
+                "--pdf",
+                str(pdf_path),
+                "--csv",
+                str(hist_csv),
+                "--account",
+                "cma_checking",
+                "--account",
+                "cma_checking",
+            ]
+        )
+        == 1
+    )
+
     # 2. Export & import consolidated PDF + multi-account CSV across all 3 accounts in ONE job
     ext_bundle = tmp_path / "ext_oct.md"
     assert (
@@ -1749,10 +1768,18 @@ def test_multi_account_csv_consolidated_pdf_and_coarse_pdf_only(
                 "currency": "USD",
                 "opening_balance": ob,
                 "closing_balance": cb,
-                "transactions": [],
-                "holdings": [],
             }
         )
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    # Duplicate pair_id in extract_statement must fail atomically with zero writes
+    dup_pair_res = tmp_path / "ext_res_dup.json"
+    dup_pair_res.write_text(
+        json.dumps({"job_id": ext_job_id, "job_type": "extract_statement", "statements": [ext_stmts[0], ext_stmts[0]]}),
+        encoding="utf-8",
+    )
+    assert run_cli(["import-ai", str(dup_pair_res)]) == 1
+    assert len(store.get_statements()) == 0
+
     ext_res = tmp_path / "ext_res.json"
     ext_res.write_text(
         json.dumps({"job_id": ext_job_id, "job_type": "extract_statement", "statements": ext_stmts}),
@@ -1760,14 +1787,13 @@ def test_multi_account_csv_consolidated_pdf_and_coarse_pdf_only(
     )
     assert run_cli(["import-ai", str(ext_res)]) == 0
 
-    store = LedgerStore(data_dir / "ledger" / "caspar.db")
     stmts = store.get_statements()
     assert len(stmts) == 3
     assert all(s.reconciliation_status.value == "verified" for s in stmts)
     assert (data_dir / "archive" / "2026-10" / hist_csv.name).exists()
     assert (data_dir / "archive" / "2026-10" / pdf_path.name).exists()
 
-    # 3. Standalone multi-account Positions CSV with --as-of commits multiple accounts and enforces per-account dedup
+    # 3. Standalone multi-account Positions CSV: --account slicing, atomic pre-check, and per-account dedup
     write_yaml_atomic(
         data_dir / "config" / "csv_profiles" / "fid_multi_positions.yaml",
         CsvProfile(
@@ -1793,10 +1819,53 @@ def test_multi_account_csv_consolidated_pdf_and_coarse_pdf_only(
         "Disclaimer footer\n",
         encoding="utf-8",
     )
-    assert run_cli(["ingest", str(pos_csv), "--as-of", "2026-11-30"]) == 0
-    # Duplicate ingest of the same multi-account CSV for the same accounts must fail
+    # Slice only roth_ira first using --account
+    assert run_cli(["ingest", str(pos_csv), "--account", "roth_ira", "--as-of", "2026-11-30"]) == 0
+    assert len(store.get_statements()) == 4
     archived_pos = data_dir / "archive" / "2026-11" / pos_csv.name
+    # Re-ingesting the full multi-account CSV fails atomically on roth_ira without partially committing cma_checking
     assert run_cli(["ingest", str(archived_pos), "--as-of", "2026-11-30"]) == 1
+    assert len(store.get_statements()) == 4
+    # Ingesting the remaining cma_checking slice succeeds, while re-ingesting cma_checking fails
+    assert run_cli(["ingest", str(archived_pos), "--account", "cma_checking", "--as-of", "2026-11-30"]) == 0
+    assert len(store.get_statements()) == 5
+    assert run_cli(["ingest", str(archived_pos), "--account", "cma_checking", "--as-of", "2026-11-30"]) == 1
+
+    # 4. Multi-account Positions CSV + consolidated PDF with explicit --account ignores unconfigured CSV rows
+    pos_extra_csv = tmp_path / "Portfolio_Positions_Extra.csv"
+    pos_extra_csv.write_text(
+        "Account number,Symbol,Description,Quantity,Last price,Current value,\n"
+        "UNCONFIGURED-999,VTI,VANGUARD TOTAL,10,$250.00,$2500.00,\n"
+        "111223344,FXAIX,FIDELITY 500 INDEX,50,$220.00,$11000.00,\n",
+        encoding="utf-8",
+    )
+    ext_pos_bundle = tmp_path / "ext_pos_filtered.md"
+    assert (
+        run_cli(
+            [
+                "export-ai",
+                "extract",
+                "--pdf",
+                str(data_dir / "archive" / "2026-10" / pdf_path.name),
+                "--positions-csv",
+                str(pos_extra_csv),
+                "--account",
+                "roth_ira",
+                "--account",
+                "spouse_ira",
+                "--output",
+                str(ext_pos_bundle),
+            ]
+        )
+        == 0
+    )
+    ext_pos_md = ext_pos_bundle.read_text(encoding="utf-8")
+    ext_pos_payload = json.loads([b.split("```", 1)[0].strip() for b in ext_pos_md.split("```json\n")[1:]][-1])
+    ext_pos_pairs = ext_pos_payload["pairs"]
+    assert isinstance(ext_pos_pairs, list)
+    assert len(ext_pos_pairs) == 2
+    assert ext_pos_pairs[0].get("pair_kind") == "brokerage_positions"
+    assert ext_pos_pairs[1].get("pair_kind") == "pdf_balance_summary"
 
     assert run_cli(["validate"]) == 0
     nov_rep = tmp_path / "nov_multi.md"

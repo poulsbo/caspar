@@ -573,7 +573,7 @@ class CsvProfile(StrictModel):
 
 
 class CompanionFile(StrictModel):
-    """Archived companion file metadata (e.g., paired PDF or companion Activity CSV in Mode 1)."""
+    """Archived companion file metadata (e.g., paired PDF or companion Activity CSV)."""
 
     path: str = Field(min_length=1)
     sha256: str = Field(min_length=64, max_length=64)
@@ -779,29 +779,8 @@ class OnboardAccountResult(StrictModel):
     pdf_summary: PdfSummaryAnchor
 
 
-class ExtractedTransactionItem(StrictModel):
-    posted_date: date
-    amount: ExactDecimal
-    currency: ValidCurrency
-    raw_description: str
-    normalized_merchant: str | None = None
-    settled_usd_amount: ExactDecimal | None = None
-    card_member_hint: str | None = None
-
-
-class ExtractedHoldingItem(StrictModel):
-    symbol: str = Field(min_length=1)
-    name: str = Field(min_length=1)
-    asset_class: AssetClass = AssetClass.OTHER
-    quantity: ExactDecimal = Field(ge=Decimal("0"))
-    unit_price: ExactDecimal | None = None
-    market_value: ExactDecimal = Field(ge=Decimal("0"))
-    currency: ValidCurrency
-
-
 class ExtractedStatementItem(StrictModel):
-    pair_id: str | None = None
-    source_file: str | None = None
+    pair_id: str = Field(min_length=1)
     account_token: str = Field(min_length=1)
     period_start: date
     period_end: date
@@ -810,13 +789,9 @@ class ExtractedStatementItem(StrictModel):
     closing_balance: ExactDecimal | None = None
     total_credits: ExactDecimal | None = None
     total_debits: ExactDecimal | None = None
-    holdings: list[ExtractedHoldingItem] = Field(default_factory=list)
-    transactions: list[ExtractedTransactionItem] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def _check_source_ref(self) -> Self:
-        if not self.pair_id and not self.source_file:
-            raise ValueError("ExtractedStatementItem must specify pair_id (Mode 1) or source_file")
+    def _check_dates(self) -> Self:
         if self.period_start > self.period_end:
             raise ValueError("period_start must be <= period_end")
         return self

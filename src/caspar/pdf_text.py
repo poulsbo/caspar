@@ -99,6 +99,7 @@ def _extract_grounding_numbers(text: str) -> tuple[str, ...]:
             .replace(")", "")
             .replace("\u2212", "-")
             .replace(" ", "")
+            .replace("\t", "")
         )
         if cleaned.endswith("-"):
             cleaned = "-" + cleaned[:-1]

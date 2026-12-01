@@ -1,4 +1,4 @@
-"""Deterministic profile-driven CSV statement parser, inspector, and Mode 1 pair discovery."""
+"""Deterministic profile-driven CSV statement parser, inspector, and CSV+PDF pair discovery."""
 
 from __future__ import annotations
 
@@ -34,8 +34,8 @@ _PLACEHOLDER_CELLS: Final[frozenset[str]] = frozenset({"", "--", "-", "n/a", "na
 
 
 @dataclass(frozen=True, slots=True)
-class DiscoveredMode1Pair:
-    """Auto-discovered Mode 1 CSV + PDF pair sharing a stem in inbox/."""
+class DiscoveredStatementPair:
+    """Auto-discovered CSV + PDF pair sharing a stem in inbox/."""
 
     pdf_path: Path
     csv_path: Path | None = None
@@ -651,13 +651,13 @@ def inspect_csv_file(csv_path: Path) -> str:
 
 def discover_inbox_pairs(
     inbox_dir: Path,
-) -> tuple[list[DiscoveredMode1Pair], list[Path], list[Path]]:
-    """Auto-discover Mode 1 CSV+PDF stem pairs, remaining non-PDF files, and unpaired PDFs in inbox/."""
+) -> tuple[list[DiscoveredStatementPair], list[Path], list[Path]]:
+    """Auto-discover CSV+PDF stem pairs, remaining non-PDF files, and unpaired PDFs in inbox/."""
     files = sorted(p for p in inbox_dir.iterdir() if p.is_file() and not p.name.startswith("."))
     pdfs = {p.stem: p for p in files if p.suffix.lower() == ".pdf"}
     csvs = {p.stem: p for p in files if p.suffix.lower() == ".csv"}
 
-    pairs: list[DiscoveredMode1Pair] = []
+    pairs: list[DiscoveredStatementPair] = []
     used_files: set[Path] = set()
 
     for stem in sorted(pdfs.keys()):
@@ -668,7 +668,7 @@ def discover_inbox_pairs(
 
         if pos_p is not None:
             pairs.append(
-                DiscoveredMode1Pair(
+                DiscoveredStatementPair(
                     pdf_path=pdf_p,
                     positions_csv_path=pos_p,
                     activity_csv_path=act_p,
@@ -679,7 +679,7 @@ def discover_inbox_pairs(
             if act_p is not None:
                 used_files.add(act_p)
         elif exact_csv is not None:
-            pairs.append(DiscoveredMode1Pair(pdf_path=pdf_p, csv_path=exact_csv))
+            pairs.append(DiscoveredStatementPair(pdf_path=pdf_p, csv_path=exact_csv))
             used_files.add(pdf_p)
             used_files.add(exact_csv)
 

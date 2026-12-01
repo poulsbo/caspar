@@ -1,4 +1,4 @@
-"""Statement ingestion pipeline (Mode 1 Paired CSV+PDF and standalone CSV) with ACID commits."""
+"""Statement ingestion pipeline (paired CSV+PDF and standalone CSV) with ACID commits."""
 
 from __future__ import annotations
 
@@ -26,13 +26,14 @@ from caspar.models import (
     WorkspaceConfig,
 )
 from caspar.parsers import (
-    DiscoveredMode1Pair,
+    DiscoveredStatementPair,
     discover_inbox_pairs,
     match_csv_profile,
     parse_csv_statement,
     parse_csv_statements,
 )
 from caspar.reconcile import (
+    ReconciliationResult,
     build_dedup_fingerprints,
     check_continuity_warnings,
     compute_file_sha256,
@@ -73,12 +74,12 @@ class StatementCommitSummary:
 @dataclass(frozen=True, slots=True)
 class IngestRunSummary:
     committed: tuple[StatementCommitSummary, ...]
-    pending_pairs: tuple[DiscoveredMode1Pair, ...]
+    pending_pairs: tuple[DiscoveredStatementPair, ...]
     pending_pdfs: tuple[Path, ...]
 
 
 @dataclass(frozen=True, slots=True)
-class BuiltMode1Bundle:
+class BuiltPairedStatement:
     """Result of combining deterministic CSV parse(s) with an authoritative PDF summary anchor."""
 
     statement: ParsedStatement
@@ -88,7 +89,7 @@ class BuiltMode1Bundle:
     warnings: tuple[str, ...]
 
 
-def build_mode1_paired_statement(
+def build_paired_statement(
     *,
     account: Account,
     pdf_path: Path,
@@ -100,8 +101,8 @@ def build_mode1_paired_statement(
     positions_profile: CsvProfile | None = None,
     activity_csv_path: Path | None = None,
     activity_profile: CsvProfile | None = None,
-) -> BuiltMode1Bundle:
-    """Combine deterministic CSV parse(s) with a PDF summary anchor for Mode 1 cross-reconciliation."""
+) -> BuiltPairedStatement:
+    """Combine deterministic CSV parse(s) with a PDF summary anchor for cross-reconciliation."""
     if not pdf_path.exists():
         raise CasparError(f"Paired PDF file not found: {pdf_path}")
     pdf_sha = compute_file_sha256(pdf_path.read_bytes())
@@ -175,7 +176,7 @@ def build_mode1_paired_statement(
             holdings=holdings,
             provenance=provenance,
         )
-        return BuiltMode1Bundle(
+        return BuiltPairedStatement(
             statement=stmt,
             primary_path=primary_path,
             companion_paths=tuple(companion_paths),
@@ -227,7 +228,7 @@ def build_mode1_paired_statement(
             holdings=holdings_list,
             provenance=provenance,
         )
-        return BuiltMode1Bundle(
+        return BuiltPairedStatement(
             statement=stmt,
             primary_path=csv_path,
             companion_paths=tuple(companion_paths),
@@ -253,13 +254,66 @@ def build_mode1_paired_statement(
         holdings=[],
         provenance=provenance,
     )
-    return BuiltMode1Bundle(
+    return BuiltPairedStatement(
         statement=stmt,
         primary_path=pdf_path,
         companion_paths=(),
         excluded_boundary_txns=(),
         warnings=tuple(warnings),
     )
+
+
+def validate_statement_for_commit(
+    parsed: ParsedStatement,
+    config: WorkspaceConfig,
+    store: LedgerStore,
+    *,
+    excluded_boundary_txns: Sequence[ParsedTransaction] = (),
+    accept_mismatch: bool = False,
+    seen_acct_shas: set[tuple[str, str]] | None = None,
+) -> tuple[Account, ReconciliationResult]:
+    """Validate account, per-account SHA-256 uniqueness (DB + optional batch), and reconciliation before commit."""
+    account_map = {a.account_id: a for a in config.accounts.accounts}
+    if parsed.account_id not in account_map:
+        raise CasparError(f"Unknown account_id {parsed.account_id!r} for statement {parsed.source_file!r}")
+    account = account_map[parsed.account_id]
+
+    primary_key = (parsed.account_id, parsed.file_sha256)
+    if (seen_acct_shas is not None and primary_key in seen_acct_shas) or store.has_statement_sha256(
+        parsed.file_sha256, account_id=parsed.account_id
+    ):
+        raise CasparError(
+            f"Duplicate statement rejected: {parsed.source_file!r} (sha256={parsed.file_sha256[:12]}...) "
+            f"has already been ingested for account {parsed.account_id!r}."
+        )
+    if seen_acct_shas is not None:
+        seen_acct_shas.add(primary_key)
+
+    for comp in parsed.companion_files:
+        comp_key = (parsed.account_id, comp.sha256)
+        if (seen_acct_shas is not None and comp_key in seen_acct_shas) or store.has_statement_sha256(
+            comp.sha256, account_id=parsed.account_id
+        ):
+            raise CasparError(
+                f"Duplicate companion file rejected: {comp.path!r} (sha256={comp.sha256[:12]}...) "
+                f"has already been ingested for account {parsed.account_id!r}."
+            )
+        if seen_acct_shas is not None:
+            seen_acct_shas.add(comp_key)
+
+    recon = reconcile_statement(
+        parsed,
+        excluded_boundary_txns=excluded_boundary_txns,
+        account_type=account.type,
+    )
+    if recon.status == ReconciliationStatus.MISMATCH and not accept_mismatch:
+        diag_lines = "\n".join(f"  - {line}" for line in recon.diagnostics)
+        raise CasparError(
+            f"Reconciliation mismatch on {parsed.source_file!r} (delta={recon.delta} {parsed.currency}):\n"
+            f"{diag_lines}\n"
+            "Run `caspar export-ai reconcile` for AI-assisted diagnosis, or pass --accept-mismatch."
+        )
+    return account, recon
 
 
 def commit_parsed_statement(
@@ -278,38 +332,14 @@ def commit_parsed_statement(
     ai_job_type: str | None = None,
 ) -> StatementCommitSummary:
     """Validate, reconcile, deduplicate, and atomically commit a ParsedStatement into SQLite."""
-    account_map = {a.account_id: a for a in config.accounts.accounts}
-    if parsed.account_id not in account_map:
-        raise CasparError(f"Unknown account_id {parsed.account_id!r} for statement {parsed.source_file!r}")
-    account = account_map[parsed.account_id]
-
-    if store.has_statement_sha256(parsed.file_sha256, account_id=parsed.account_id):
-        raise CasparError(
-            f"Duplicate statement rejected: {parsed.source_file!r} (sha256={parsed.file_sha256[:12]}...) "
-            f"has already been ingested for account {parsed.account_id!r}."
-        )
-    for comp in parsed.companion_files:
-        if store.has_statement_sha256(comp.sha256, account_id=parsed.account_id):
-            raise CasparError(
-                f"Duplicate companion file rejected: {comp.path!r} (sha256={comp.sha256[:12]}...) "
-                f"has already been ingested for account {parsed.account_id!r}."
-            )
-
-    recon = reconcile_statement(
+    account, recon = validate_statement_for_commit(
         parsed,
+        config,
+        store,
         excluded_boundary_txns=excluded_boundary_txns,
-        account_type=account.type,
+        accept_mismatch=accept_mismatch,
     )
-    final_status = recon.status
-    if recon.status == ReconciliationStatus.MISMATCH:
-        if not accept_mismatch:
-            diag_lines = "\n".join(f"  - {line}" for line in recon.diagnostics)
-            raise CasparError(
-                f"Reconciliation mismatch on {parsed.source_file!r} (delta={recon.delta} {parsed.currency}):\n"
-                f"{diag_lines}\n"
-                "Run `caspar export-ai reconcile` for AI-assisted diagnosis, or pass --accept-mismatch."
-            )
-        final_status = ReconciliationStatus.MANUAL
+    final_status = ReconciliationStatus.MANUAL if recon.status == ReconciliationStatus.MISMATCH else recon.status
 
     warnings = [*extra_warnings, *check_continuity_warnings(parsed, store.get_statements())]
 
@@ -471,7 +501,7 @@ def commit_parsed_statement(
     )
 
 
-def _resolve_mode1_account(
+def _resolve_paired_account(
     profile: CsvProfile,
     explicit_account_id: str | None,
     acct_map: dict[str, Account],
@@ -490,14 +520,14 @@ def _resolve_mode1_account(
     if explicit_account_id is None:
         raise CasparError(
             f"Multi-account CSV profile {profile.profile_id!r} requires --account <account_id> "
-            "for manual Mode 1 ingest."
+            "for manual paired ingest."
         )
     if explicit_account_id not in acct_map:
         raise CasparError(f"Unknown --account {explicit_account_id!r} (not in config/accounts.yaml)")
     return acct_map[explicit_account_id]
 
 
-def ingest_mode1_manual(
+def ingest_paired_manual(
     *,
     pdf_path: Path,
     summary: PdfSummaryAnchor,
@@ -514,7 +544,7 @@ def ingest_mode1_manual(
     accept_mismatch: bool = False,
     dry_run: bool = False,
 ) -> StatementCommitSummary:
-    """Zero-AI Mode 1 fast path: cross-reconcile explicit CSV(s) + PDF (or PDF-only) using CLI summary anchors."""
+    """Zero-AI fast path: cross-reconcile explicit CSV(s) + PDF (or PDF-only) using CLI summary anchors."""
     acct_map = {a.account_id: a for a in config.accounts.accounts}
     resolved_pdf = pdf_path.expanduser().resolve()
 
@@ -526,7 +556,7 @@ def ingest_mode1_manual(
             explicit_positions_profile_id or explicit_profile_id,
             required_kind=CsvProfileKind.HOLDINGS,
         )
-        account = _resolve_mode1_account(pos_prof, account_id, acct_map)
+        account = _resolve_paired_account(pos_prof, account_id, acct_map)
         act_p = activity_csv_path.expanduser().resolve() if activity_csv_path is not None else None
         act_prof = (
             match_csv_profile(
@@ -538,8 +568,13 @@ def ingest_mode1_manual(
             if act_p is not None
             else None
         )
-        prov = f"mode1-manual:{pos_prof.profile_id}" + (f"+{act_prof.profile_id}" if act_prof else "")
-        bundle = build_mode1_paired_statement(
+        if act_prof is not None and act_prof.account_id is not None and act_prof.account_id != account.account_id:
+            raise CasparError(
+                f"Activity CSV profile {act_prof.profile_id!r} is bound to {act_prof.account_id!r}, "
+                f"which conflicts with target account {account.account_id!r}"
+            )
+        prov = f"paired-manual:{pos_prof.profile_id}" + (f"+{act_prof.profile_id}" if act_prof else "")
+        bundle = build_paired_statement(
             account=account,
             pdf_path=resolved_pdf,
             summary=summary,
@@ -552,12 +587,12 @@ def ingest_mode1_manual(
     elif csv_path is not None:
         c_p = csv_path.expanduser().resolve()
         c_prof = match_csv_profile(c_p, config.csv_profiles, explicit_profile_id)
-        account = _resolve_mode1_account(c_prof, account_id, acct_map)
-        bundle = build_mode1_paired_statement(
+        account = _resolve_paired_account(c_prof, account_id, acct_map)
+        bundle = build_paired_statement(
             account=account,
             pdf_path=resolved_pdf,
             summary=summary,
-            provenance=f"mode1-manual:{c_prof.profile_id}",
+            provenance=f"paired-manual:{c_prof.profile_id}",
             csv_path=c_p,
             csv_profile=c_prof,
         )
@@ -565,14 +600,14 @@ def ingest_mode1_manual(
         if account_id not in acct_map:
             raise CasparError(f"Unknown --account {account_id!r} (not in config/accounts.yaml)")
         account = acct_map[account_id]
-        bundle = build_mode1_paired_statement(
+        bundle = build_paired_statement(
             account=account,
             pdf_path=resolved_pdf,
             summary=summary,
-            provenance="mode1-manual:pdf-summary-only",
+            provenance="paired-manual:pdf-summary-only",
         )
     else:
-        raise CasparError("Mode 1 manual ingest requires --csv, --positions-csv, or --account alongside --pdf")
+        raise CasparError("Manual paired ingest requires --csv, --positions-csv, or --account alongside --pdf")
 
     return commit_parsed_statement(
         bundle.statement,
@@ -595,16 +630,21 @@ def ingest_path(
     store: LedgerStore,
     *,
     explicit_profile_id: str | None = None,
+    explicit_account_id: str | None = None,
     as_of_date: date | None = None,
     accept_mismatch: bool = False,
     dry_run: bool = False,
 ) -> IngestRunSummary:
-    """Ingest standalone deterministic CSV statements and detect Mode 1 CSV+PDF pairs in inbox/."""
+    """Ingest standalone deterministic CSV statements and detect paired CSV+PDF statements in inbox/."""
     scan_target = target.expanduser().resolve() if target is not None else (data_dir / "inbox")
     if not scan_target.exists():
         raise CasparError(f"Ingest path does not exist: {scan_target}")
 
-    pending_pairs: list[DiscoveredMode1Pair] = []
+    acct_map = {a.account_id: a for a in config.accounts.accounts}
+    if explicit_account_id is not None and explicit_account_id not in acct_map:
+        raise CasparError(f"Unknown --account {explicit_account_id!r} (not in config/accounts.yaml)")
+
+    pending_pairs: list[DiscoveredStatementPair] = []
     pending_pdfs: list[Path] = []
     files: list[Path]
 
@@ -618,26 +658,43 @@ def ingest_path(
         pending_pdfs.extend(unpaired_pdfs)
         files = unpaired_other
 
-    committed: list[StatementCommitSummary] = []
-
+    # Stage & pre-validate all parsed statements before committing any slice so failures leave zero partial writes
+    staged_batches: list[tuple[Path, list[ParsedStatement]]] = []
+    seen_acct_shas: set[tuple[str, str]] = set()
     for file_path in files:
-        suffix = file_path.suffix.lower()
-        if suffix == ".csv":
-            profile = match_csv_profile(file_path, config.csv_profiles, explicit_profile_id)
+        if file_path.suffix.lower() != ".csv":
+            continue
+        profile = match_csv_profile(file_path, config.csv_profiles, explicit_profile_id)
+        if explicit_account_id is not None:
+            target_account = _resolve_paired_account(profile, explicit_account_id, acct_map)
+            parsed_list = [parse_csv_statement(file_path, profile, target_account, as_of_date=as_of_date)]
+        else:
             parsed_list = parse_csv_statements(file_path, profile, config, as_of_date=as_of_date)
-            for idx, parsed in enumerate(parsed_list):
-                # Only move source_path after the last account slice of a multi-account CSV
-                src_to_archive = file_path if idx == len(parsed_list) - 1 else None
-                summary = commit_parsed_statement(
-                    parsed,
-                    src_to_archive,
-                    data_dir,
-                    config,
-                    store,
-                    accept_mismatch=accept_mismatch,
-                    dry_run=dry_run,
-                )
-                committed.append(summary)
+        for parsed in parsed_list:
+            validate_statement_for_commit(
+                parsed,
+                config,
+                store,
+                accept_mismatch=accept_mismatch,
+                seen_acct_shas=seen_acct_shas,
+            )
+        staged_batches.append((file_path, parsed_list))
+
+    committed: list[StatementCommitSummary] = []
+    for file_path, parsed_list in staged_batches:
+        for idx, parsed in enumerate(parsed_list):
+            # Only move source_path after the last account slice of a multi-account CSV
+            src_to_archive = file_path if idx == len(parsed_list) - 1 else None
+            summary = commit_parsed_statement(
+                parsed,
+                src_to_archive,
+                data_dir,
+                config,
+                store,
+                accept_mismatch=accept_mismatch,
+                dry_run=dry_run,
+            )
+            committed.append(summary)
 
     return IngestRunSummary(
         committed=tuple(committed),

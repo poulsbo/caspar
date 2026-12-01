@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
     from pathlib import Path
 
-SCHEMA_VERSION: Final[int] = 4
+SCHEMA_VERSION: Final[int] = 1
 
 _DDL: Final[str] = """
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -290,6 +290,7 @@ class LedgerStore:
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
+        self._schema_checked = False
 
     @property
     def db_path(self) -> Path:
@@ -303,7 +304,6 @@ class LedgerStore:
         finally:
             init_conn.close()
 
-        needs_v4_rebuild = False
         with self.transaction() as conn:
             existing = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
             if existing is None:
@@ -313,89 +313,28 @@ class LedgerStore:
                 )
             else:
                 found = int(_req_str(existing, "value"))
-                if found < SCHEMA_VERSION:
-                    if found == 1:
-                        col_rows = conn.execute("PRAGMA table_info(statements)").fetchall()
-                        existing_cols = {str(r["name"]) for r in col_rows}
-                        if "companion_files_json" not in existing_cols:
-                            conn.execute(
-                                "ALTER TABLE statements ADD COLUMN companion_files_json TEXT NOT NULL DEFAULT '[]'"
-                            )
-                        if "total_credits" not in existing_cols:
-                            conn.execute("ALTER TABLE statements ADD COLUMN total_credits TEXT")
-                        if "total_debits" not in existing_cols:
-                            conn.execute("ALTER TABLE statements ADD COLUMN total_debits TEXT")
-                    needs_v4_rebuild = True
-                elif found != SCHEMA_VERSION:
+                if found != SCHEMA_VERSION:
                     raise CasparError(f"Unsupported caspar.db schema version {found} (expected {SCHEMA_VERSION})")
 
-        if needs_v4_rebuild:
-            mig_conn = sqlite3.connect(self._db_path, isolation_level=None)
-            mig_conn.row_factory = sqlite3.Row
-            try:
-                mig_conn.execute("PRAGMA foreign_keys = OFF")
-                mig_conn.execute("BEGIN")
-                mig_conn.execute(
-                    """
-                    CREATE TABLE statements_v4 (
-                        statement_id TEXT PRIMARY KEY,
-                        account_id TEXT NOT NULL,
-                        source_file TEXT NOT NULL,
-                        source_format TEXT NOT NULL,
-                        file_sha256 TEXT NOT NULL,
-                        companion_files_json TEXT NOT NULL DEFAULT '[]',
-                        period_start TEXT NOT NULL,
-                        period_end TEXT NOT NULL,
-                        currency TEXT NOT NULL,
-                        opening_balance TEXT,
-                        closing_balance TEXT,
-                        total_credits TEXT,
-                        total_debits TEXT,
-                        reconciliation_status TEXT NOT NULL,
-                        reconciliation_delta TEXT NOT NULL,
-                        provenance TEXT NOT NULL,
-                        ingested_at TEXT NOT NULL,
-                        UNIQUE(account_id, file_sha256)
-                    )
-                    """
-                )
-                mig_conn.execute(
-                    """
-                    INSERT INTO statements_v4 (
-                        statement_id, account_id, source_file, source_format, file_sha256,
-                        companion_files_json, period_start, period_end, currency,
-                        opening_balance, closing_balance, total_credits, total_debits,
-                        reconciliation_status, reconciliation_delta, provenance, ingested_at
-                    )
-                    SELECT
-                        statement_id, account_id, source_file, source_format, file_sha256,
-                        companion_files_json, period_start, period_end, currency,
-                        opening_balance, closing_balance, total_credits, total_debits,
-                        reconciliation_status, reconciliation_delta, provenance, ingested_at
-                    FROM statements
-                    """
-                )
-                mig_conn.execute("DROP TABLE statements")
-                mig_conn.execute("ALTER TABLE statements_v4 RENAME TO statements")
-                mig_conn.execute(
-                    "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'",
-                    (str(SCHEMA_VERSION),),
-                )
-                mig_conn.execute("COMMIT")
-                mig_conn.execute("PRAGMA foreign_keys = ON")
-            except Exception:
-                if mig_conn.in_transaction:
-                    mig_conn.execute("ROLLBACK")
-                raise
-            finally:
-                mig_conn.close()
+        self._schema_checked = True
 
     def _connect(self) -> sqlite3.Connection:
         if not self._db_path.exists():
             raise CasparError(f"Ledger database not found: {self._db_path}")
-        conn = sqlite3.connect(self._db_path, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
+        conn = self._connect_for_init()
+        if not self._schema_checked:
+            try:
+                ver_row = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
+            except sqlite3.OperationalError:
+                ver_row = None
+            if ver_row is None:
+                conn.close()
+                raise CasparError(f"Missing schema_version in {self._db_path} (expected {SCHEMA_VERSION})")
+            found = int(_req_str(ver_row, "value"))
+            if found != SCHEMA_VERSION:
+                conn.close()
+                raise CasparError(f"Unsupported caspar.db schema version {found} (expected {SCHEMA_VERSION})")
+            self._schema_checked = True
         return conn
 
     def _connect_for_init(self) -> sqlite3.Connection:
@@ -421,7 +360,9 @@ class LedgerStore:
 
     def check_integrity(self) -> list[str]:
         issues: list[str] = []
-        conn = self._connect()
+        if not self._db_path.exists():
+            raise CasparError(f"Ledger database not found: {self._db_path}")
+        conn = self._connect_for_init()
         try:
             row = conn.execute("PRAGMA integrity_check").fetchone()
             if row is None or str(row[0]) != "ok":
@@ -431,7 +372,7 @@ class LedgerStore:
                 issues.append(f"SQLite foreign key check found {len(fk_rows)} violation(s)")
             ver_row = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
             if ver_row is None or int(_req_str(ver_row, "value")) != SCHEMA_VERSION:
-                issues.append("Unexpected or missing schema_version in ledger/caspar.db")
+                issues.append(f"Unexpected or missing schema_version in ledger/caspar.db (expected {SCHEMA_VERSION})")
         finally:
             conn.close()
         return issues

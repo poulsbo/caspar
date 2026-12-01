@@ -24,7 +24,7 @@ _MASKED_OR_LONG_NUM_RE: Final[re.Pattern[str]] = re.compile(
 
 
 class PairedInputRecord(StrictModel):
-    """Typed local metadata linking a Mode 1 pair_id to its on-disk inputs and profiles."""
+    """Typed local metadata linking a pair_id to its on-disk inputs and profiles."""
 
     account_id: str = Field(min_length=1)
     pdf_path: str = Field(min_length=1)
