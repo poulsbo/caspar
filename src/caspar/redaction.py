@@ -19,7 +19,7 @@ _PHONE_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<!\d)(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}(?!\d)"
 )
 _MASKED_OR_LONG_NUM_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:(?:\*{2,}|[Xx]{2,})[-\s]?\d{4}\b|\b\d{6,}\b|\b\d{3}-\d{2}-\d{4}\b)"
+    r"(?:(?:\*{2,}|[Xx]{2,})[-\s]?\d{4}\b|(?<![\$€£\.])\b\d{6,}\b(?!\.\d)|\b\d{3}-\d{2}-\d{4}\b)"
 )
 
 
@@ -141,7 +141,7 @@ class JobRedactor:
             raw_pairs.append((member.name, tok, True))
             parts = member.name.split()
             if len(parts) >= 2:
-                mid_pat = rf"\b{re.escape(parts[0])}(?:\s+[A-Za-z]\.?)?\s+{re.escape(parts[-1])}\b"
+                mid_pat = rf"\b{re.escape(parts[0])}(?:\s+[A-Za-z][A-Za-z'\-]*\.?)?\s+{re.escape(parts[-1])}\b"
                 regex_pairs.append((len(member.name) + 2, mid_pat, tok))
             if len(member.member_id) >= 3:
                 raw_pairs.append((member.member_id, tok, True))

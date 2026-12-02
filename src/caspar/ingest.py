@@ -29,6 +29,7 @@ from caspar.parsers import (
     DiscoveredStatementPair,
     discover_inbox_pairs,
     match_csv_profile,
+    match_dual_table_profiles,
     parse_csv_statement,
     parse_csv_statements,
 )
@@ -547,6 +548,11 @@ def ingest_paired_manual(
     """Zero-AI fast path: cross-reconcile explicit CSV(s) + PDF (or PDF-only) using CLI summary anchors."""
     acct_map = {a.account_id: a for a in config.accounts.accounts}
     resolved_pdf = pdf_path.expanduser().resolve()
+    target_acct: Account | None = None
+    if account_id is not None:
+        if account_id not in acct_map:
+            raise CasparError(f"Unknown --account {account_id!r} (not in config/accounts.yaml)")
+        target_acct = acct_map[account_id]
 
     if positions_csv_path is not None:
         pos_p = positions_csv_path.expanduser().resolve()
@@ -555,6 +561,7 @@ def ingest_paired_manual(
             config.csv_profiles,
             explicit_positions_profile_id or explicit_profile_id,
             required_kind=CsvProfileKind.HOLDINGS,
+            target_account=target_acct,
         )
         account = _resolve_paired_account(pos_prof, account_id, acct_map)
         act_p = activity_csv_path.expanduser().resolve() if activity_csv_path is not None else None
@@ -564,6 +571,7 @@ def ingest_paired_manual(
                 config.csv_profiles,
                 explicit_activity_profile_id,
                 required_kind=CsvProfileKind.TRANSACTIONS,
+                target_account=account,
             )
             if act_p is not None
             else None
@@ -586,22 +594,44 @@ def ingest_paired_manual(
         )
     elif csv_path is not None:
         c_p = csv_path.expanduser().resolve()
-        c_prof = match_csv_profile(c_p, config.csv_profiles, explicit_profile_id)
-        account = _resolve_paired_account(c_prof, account_id, acct_map)
-        bundle = build_paired_statement(
-            account=account,
-            pdf_path=resolved_pdf,
-            summary=summary,
-            provenance=f"paired-manual:{c_prof.profile_id}",
-            csv_path=c_p,
-            csv_profile=c_prof,
+        dual_match = (
+            match_dual_table_profiles(
+                c_p,
+                config.csv_profiles,
+                positions_profile_id=explicit_positions_profile_id,
+                activity_profile_id=explicit_activity_profile_id,
+                target_account=target_acct,
+            )
+            if explicit_profile_id is None
+            else None
         )
-    elif account_id is not None:
-        if account_id not in acct_map:
-            raise CasparError(f"Unknown --account {account_id!r} (not in config/accounts.yaml)")
-        account = acct_map[account_id]
+        if dual_match is not None:
+            dual_pos, dual_act = dual_match
+            account = _resolve_paired_account(dual_pos, account_id, acct_map)
+            bundle = build_paired_statement(
+                account=account,
+                pdf_path=resolved_pdf,
+                summary=summary,
+                provenance=f"paired-manual:{dual_pos.profile_id}+{dual_act.profile_id}",
+                positions_csv_path=c_p,
+                positions_profile=dual_pos,
+                activity_csv_path=c_p,
+                activity_profile=dual_act,
+            )
+        else:
+            c_prof = match_csv_profile(c_p, config.csv_profiles, explicit_profile_id, target_account=target_acct)
+            account = _resolve_paired_account(c_prof, account_id, acct_map)
+            bundle = build_paired_statement(
+                account=account,
+                pdf_path=resolved_pdf,
+                summary=summary,
+                provenance=f"paired-manual:{c_prof.profile_id}",
+                csv_path=c_p,
+                csv_profile=c_prof,
+            )
+    elif target_acct is not None:
         bundle = build_paired_statement(
-            account=account,
+            account=target_acct,
             pdf_path=resolved_pdf,
             summary=summary,
             provenance="paired-manual:pdf-summary-only",
@@ -661,10 +691,16 @@ def ingest_path(
     # Stage & pre-validate all parsed statements before committing any slice so failures leave zero partial writes
     staged_batches: list[tuple[Path, list[ParsedStatement]]] = []
     seen_acct_shas: set[tuple[str, str]] = set()
+    target_acct_opt = acct_map[explicit_account_id] if explicit_account_id is not None else None
     for file_path in files:
         if file_path.suffix.lower() != ".csv":
             continue
-        profile = match_csv_profile(file_path, config.csv_profiles, explicit_profile_id)
+        profile = match_csv_profile(
+            file_path,
+            config.csv_profiles,
+            explicit_profile_id,
+            target_account=target_acct_opt,
+        )
         if explicit_account_id is not None:
             target_account = _resolve_paired_account(profile, explicit_account_id, acct_map)
             parsed_list = [parse_csv_statement(file_path, profile, target_account, as_of_date=as_of_date)]

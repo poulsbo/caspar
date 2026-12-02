@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Final
 
@@ -189,9 +189,15 @@ def extract_digital_pdf_text(
     try:
         with pdfplumber.open(pdf_path) as pdf:
             for page in pdf.pages:
-                extracted = page.extract_text(layout=True)
+                chars = page.chars
+                target_page = (
+                    page.filter(lambda obj: obj.get("object_type") != "char" or bool(obj.get("upright", True)))
+                    if any(bool(ch.get("upright", True)) for ch in chars)
+                    else page
+                )
+                extracted = target_page.extract_text(layout=True)
                 if not extracted or not extracted.strip():
-                    extracted = page.extract_text()
+                    extracted = target_page.extract_text()
                 page_texts.append(str(extracted) if extracted else "")
     except Exception as exc:
         msg = str(exc).lower()
@@ -253,8 +259,11 @@ def verify_verbatim_grounding(
         if dt is None:
             continue
         iso = dt.isoformat()
-        if iso not in date_set:
-            failures.append(f"{label}={iso} not found in PDF text layer")
+        if iso in date_set:
+            continue
+        if label == "period_start" and (dt - timedelta(days=1)).isoformat() in date_set:
+            continue
+        failures.append(f"{label}={iso} not found in PDF text layer")
 
     if failures:
         joined = "; ".join(failures)

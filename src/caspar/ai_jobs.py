@@ -52,7 +52,14 @@ from caspar.models import (
     TransactionRecord,
     WorkspaceConfig,
 )
-from caspar.parsers import discover_inbox_pairs, match_csv_profile, parse_csv_statement, parse_csv_statements
+from caspar.parsers import (
+    discover_inbox_pairs,
+    match_csv_profile,
+    match_dual_table_profiles,
+    parse_csv_statement,
+    parse_csv_statements,
+    split_csv_sections_with_lines,
+)
 from caspar.pdf_text import extract_digital_pdf_text, verify_verbatim_grounding
 from caspar.reconcile import (
     build_dedup_fingerprints,
@@ -89,6 +96,8 @@ SCHEMA_VERSION: Final[str] = "1.0"
 DEFAULT_FEW_SHOT_LIMIT: Final[int] = 50
 CSV_SAMPLE_HEAD_LINES: Final[int] = 25
 CSV_SAMPLE_TAIL_LINES: Final[int] = 15
+CSV_SECTION_HEAD_LINES: Final[int] = 10
+CSV_SECTION_TAIL_LINES: Final[int] = 4
 _JSON_FENCE_RE: Final[re.Pattern[str]] = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
 
 
@@ -161,8 +170,22 @@ def _new_job_id(prefix: str, month_tag: str | None = None) -> str:
 
 
 def _sample_csv_text(csv_path: Path) -> str:
-    """Extract a compact head + tail raw sample of a CSV file for onboarding schema inference."""
+    """Extract a compact raw sample of a CSV file (or every blank-line-separated section) for onboarding."""
     lines = csv_path.read_bytes().decode("utf-8-sig").splitlines()
+    sections = split_csv_sections_with_lines(lines)
+    if len(sections) > 1:
+        parts: list[str] = []
+        for sec_idx, sec_lines in enumerate(sections, start=1):
+            parts.append(f"--- Table Section {sec_idx} ({len(sec_lines)} line(s)) ---")
+            if len(sec_lines) <= CSV_SECTION_HEAD_LINES + CSV_SECTION_TAIL_LINES:
+                parts.extend(f"{line_no}: {text}" for line_no, text in sec_lines)
+            else:
+                parts.extend(f"{line_no}: {text}" for line_no, text in sec_lines[:CSV_SECTION_HEAD_LINES])
+                omitted_sec = len(sec_lines) - CSV_SECTION_HEAD_LINES - CSV_SECTION_TAIL_LINES
+                parts.append(f"... ({omitted_sec} middle line(s) omitted in section {sec_idx}) ...")
+                parts.extend(f"{line_no}: {text}" for line_no, text in sec_lines[-CSV_SECTION_TAIL_LINES:])
+        return "\n".join(parts)
+
     if len(lines) <= CSV_SAMPLE_HEAD_LINES + CSV_SAMPLE_TAIL_LINES:
         return "\n".join(f"{idx}: {line}" for idx, line in enumerate(lines, start=1))
     head = [f"{idx}: {line}" for idx, line in enumerate(lines[:CSV_SAMPLE_HEAD_LINES], start=1)]
@@ -456,11 +479,15 @@ def export_onboard_job(
         "asset balances positive (`>= 0`), liability/credit-card balances negative (`<= 0`). "
         "Use `amount_column` + `negate_amount: true|false`, OR paired unsigned `debit_column` + `credit_column`.\n"
         "  5. If the CSV includes an account column covering multiple accounts, set `account_column` "
-        "(so one profile works across all accounts in that institution's exports). For checking/CMA accounts "
+        "(so one profile works across all accounts in that institution's exports). For non-ticker retirement "
+        "holdings without a symbol column, omit `symbol_column` and set `name_column`. For checking/CMA accounts "
         "backed by a core money-market fund (e.g., SPAXX/FDRXX), add `ignore_row_patterns` for core-fund "
         "reinvestment sweeps so they do not offset cash dividends. For brokerage Activity CSVs, populate "
         "`transfer_row_patterns` to auto-tag internal trades, reinvestments, and money-market sweeps.\n"
-        "  6. Copy every number and date in `pdf_summary` verbatim from `pdf_summary_pages.redacted_text`.\n"
+        "  6. Copy every number and date in `pdf_summary` verbatim from `pdf_summary_pages.redacted_text` "
+        "(when a statement prints a prior-period closing date such as `Value on 09/30/2026` through "
+        "`Value on 10/31/2026`, set `period_start` to the next day, e.g. `2026-10-01`, so prior-period "
+        "closing-day transactions are excluded).\n"
         "  7. **Privacy:** All PII and PDF text were redacted locally; no raw PDF is attached.\n"
     )
 
@@ -647,7 +674,12 @@ def apply_onboard_job(
     ]
     for alias, prof in proposed_profiles:
         csv_file = supplied_files[alias]
-        matched = match_csv_profile(csv_file, combined_profiles, required_kind=prof.kind)
+        matched = match_csv_profile(
+            csv_file,
+            combined_profiles,
+            required_kind=prof.kind,
+            target_account=target_account,
+        )
         if matched.profile_id != prof.profile_id:
             raise CasparError(
                 f"Supplied CSV {csv_file.name!r} matched {matched.profile_id!r} instead of proposed "
@@ -772,6 +804,8 @@ def _expand_extract_pair_targets(
             raise CasparError(f"Duplicate --account {aid!r} supplied for {pair.pdf_path.name!r}")
         seen_requested.add(aid)
 
+    single_target = acct_map[pair.account_ids[0]] if len(pair.account_ids) == 1 else None
+
     # Case 1: Brokerage Positions CSV (+ optional Activity CSV) + PDF
     if pair.positions_csv_path is not None:
         pos_p = pair.positions_csv_path.expanduser().resolve()
@@ -780,6 +814,7 @@ def _expand_extract_pair_targets(
             config.csv_profiles,
             pair.positions_profile_id,
             required_kind=CsvProfileKind.HOLDINGS,
+            target_account=single_target,
         )
         act_p = pair.activity_csv_path.expanduser().resolve() if pair.activity_csv_path is not None else None
         act_prof = (
@@ -788,6 +823,7 @@ def _expand_extract_pair_targets(
                 config.csv_profiles,
                 pair.activity_profile_id,
                 required_kind=CsvProfileKind.TRANSACTIONS,
+                target_account=single_target,
             )
             if act_p is not None
             else None
@@ -849,34 +885,67 @@ def _expand_extract_pair_targets(
     # Case 2: Transactions CSV (or single Holdings / dual-table CSV) + PDF
     if pair.csv_path is not None:
         resolved_csv = pair.csv_path.expanduser().resolve()
-        holdings_matches = [p for p in config.csv_profiles if p.kind == CsvProfileKind.HOLDINGS]
-        txns_matches = [p for p in config.csv_profiles if p.kind == CsvProfileKind.TRANSACTIONS]
-        try:
-            dual_pos = match_csv_profile(resolved_csv, holdings_matches, pair.positions_profile_id)
-            dual_act = match_csv_profile(resolved_csv, txns_matches, pair.activity_profile_id)
-            if (
-                pair.csv_profile_id is None
-                and dual_pos.table_section is not None
-                and dual_act.table_section is not None
-                and dual_pos.account_id == dual_act.account_id
-                and dual_pos.account_id is not None
-            ):
-                return _expand_single_bound_with_accounts(
-                    _ExpandedExtractTarget(
-                        account_id=dual_pos.account_id,
-                        pair_kind="brokerage_dual_table_csv",
-                        positions_csv_path=resolved_csv,
-                        activity_csv_path=resolved_csv,
-                        positions_profile_id=dual_pos.profile_id,
-                        activity_profile_id=dual_act.profile_id,
-                    ),
-                    pair.account_ids,
-                    dual_pos.profile_id,
-                )
-        except CasparError:
-            pass
+        if pair.csv_profile_id is None:
+            dual_match = match_dual_table_profiles(
+                resolved_csv,
+                config.csv_profiles,
+                positions_profile_id=pair.positions_profile_id,
+                activity_profile_id=pair.activity_profile_id,
+                target_account=single_target,
+            )
+            if dual_match is not None:
+                dual_pos, dual_act = dual_match
+                if dual_pos.account_id is not None:
+                    if dual_pos.account_id not in acct_map:
+                        raise CasparError(
+                            f"Holdings profile {dual_pos.profile_id!r} must reference a configured account_id"
+                        )
+                    return _expand_single_bound_with_accounts(
+                        _ExpandedExtractTarget(
+                            account_id=dual_pos.account_id,
+                            pair_kind="brokerage_dual_table_csv",
+                            positions_csv_path=resolved_csv,
+                            activity_csv_path=resolved_csv,
+                            positions_profile_id=dual_pos.profile_id,
+                            activity_profile_id=dual_act.profile_id,
+                        ),
+                        pair.account_ids,
+                        dual_pos.profile_id,
+                    )
+                # Multi-account (`account_column`) dual-table CSV
+                if pair.account_ids:
+                    dual_target_ids = list(pair.account_ids)
+                else:
+                    parsed_dual = parse_csv_statements(resolved_csv, dual_pos, config)
+                    dual_target_ids = sorted({s.account_id for s in parsed_dual})
+                dual_entries: list[_ExpandedExtractTarget] = []
+                for aid in dual_target_ids:
+                    try:
+                        parsed_slice = parse_csv_statement(resolved_csv, dual_pos, acct_map[aid])
+                        has_rows = bool(parsed_slice.holdings)
+                    except CasparError:
+                        has_rows = False
+                    if has_rows:
+                        dual_entries.append(
+                            _ExpandedExtractTarget(
+                                account_id=aid,
+                                pair_kind="brokerage_dual_table_csv",
+                                positions_csv_path=resolved_csv,
+                                activity_csv_path=resolved_csv,
+                                positions_profile_id=dual_pos.profile_id,
+                                activity_profile_id=dual_act.profile_id,
+                            )
+                        )
+                    else:
+                        dual_entries.append(_ExpandedExtractTarget(account_id=aid, pair_kind="pdf_balance_summary"))
+                return dual_entries
 
-        c_prof = match_csv_profile(resolved_csv, config.csv_profiles, pair.csv_profile_id)
+        c_prof = match_csv_profile(
+            resolved_csv,
+            config.csv_profiles,
+            pair.csv_profile_id,
+            target_account=single_target,
+        )
         if c_prof.account_id is not None:
             if c_prof.account_id not in acct_map:
                 raise CasparError(f"CSV profile {c_prof.profile_id!r} must reference a configured account_id")
@@ -1052,7 +1121,9 @@ def export_extract_job(
         "  3. Preserve Caspar signs: asset balances positive (`>= 0`), "
         "liability/credit-card balances negative (`<= 0`).\n"
         "  4. Copy every balance, total, and date verbatim from `redacted_pdf_summary_text` (Caspar verifies "
-        "every digit and date against the PDF's local text layer).\n"
+        "every digit and date against the PDF's local text layer; when a statement prints a prior-period "
+        "closing date such as `Value on 09/30/2026` through `Value on 10/31/2026`, set `period_start` to "
+        "the next day, e.g. `2026-10-01`, so prior-period closing-day transactions are excluded).\n"
         "  5. **Privacy:** All PDF summary text was extracted and PII-redacted locally; zero raw PDFs are attached.\n"
     )
 

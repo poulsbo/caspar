@@ -562,9 +562,14 @@ class CsvProfile(StrictModel):
             if has_single == has_split:
                 raise ValueError("CSV profile must specify either amount_column OR both debit_column and credit_column")
         else:
-            if not self.symbol_column or not self.quantity_column or not self.market_value_column:
+            if (
+                (not self.symbol_column and not self.name_column)
+                or not self.quantity_column
+                or not self.market_value_column
+            ):
                 raise ValueError(
-                    "Holdings CSV profile must specify symbol_column, quantity_column, and market_value_column"
+                    "Holdings CSV profile must specify symbol_column or name_column, "
+                    "plus quantity_column and market_value_column"
                 )
         return self
 

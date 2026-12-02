@@ -90,12 +90,24 @@ def _map_asset_class(raw: str | None, *, is_cash: bool = False) -> AssetClass:
     return AssetClass.OTHER
 
 
+def _section_matches_account(csv_path: Path, profile: CsvProfile, target_account: Account) -> bool:
+    """Return True if the profile's table section parses cleanly and contains rows matching target_account."""
+    if profile.account_id is not None:
+        return profile.account_id == target_account.account_id
+    try:
+        parsed = parse_csv_statement(csv_path, profile, target_account, allow_empty=False)
+    except CasparError:
+        return False
+    return bool(parsed.holdings or parsed.transactions)
+
+
 def match_csv_profile(
     csv_path: Path,
     profiles: Sequence[CsvProfile],
     explicit_profile_id: str | None = None,
     *,
     required_kind: CsvProfileKind | None = None,
+    target_account: Account | None = None,
 ) -> CsvProfile:
     """Match a CSV file to exactly one profile; fail loudly on zero or multiple matches."""
     if explicit_profile_id is not None:
@@ -118,6 +130,19 @@ def match_csv_profile(
                 matched.append(prof)
                 break
 
+    if len(matched) > 1 and target_account is not None:
+        compatible = [p for p in matched if p.account_id is None or p.account_id == target_account.account_id]
+        if len(compatible) == 1:
+            return compatible[0]
+        if (
+            len(compatible) > 1
+            and all(p.table_section is not None for p in compatible)
+            and len({p.table_section for p in compatible}) == len(compatible)
+        ):
+            scoped = [p for p in compatible if _section_matches_account(csv_path, p, target_account)]
+            if len(scoped) == 1:
+                return scoped[0]
+
     if not matched:
         kind_note = f" (kind={required_kind.value})" if required_kind is not None else ""
         raise CasparError(
@@ -128,9 +153,49 @@ def match_csv_profile(
         ids = ", ".join(p.profile_id for p in matched)
         raise CasparError(
             f"Ambiguous CSV profile match for {filename!r}: matched multiple profiles ({ids}). "
-            "Pass --profile <profile_id> or tighten filename_patterns in config/csv_profiles/."
+            "Pass --profile <profile_id>, --account <account_id>, or tighten filename_patterns in config/csv_profiles/."
         )
     return matched[0]
+
+
+def match_dual_table_profiles(
+    csv_path: Path,
+    profiles: Sequence[CsvProfile],
+    *,
+    positions_profile_id: str | None = None,
+    activity_profile_id: str | None = None,
+    target_account: Account | None = None,
+) -> tuple[CsvProfile, CsvProfile] | None:
+    """Detect a stacked dual-table CSV matching both a holdings and a transactions table_section profile."""
+    try:
+        dual_pos = match_csv_profile(
+            csv_path,
+            profiles,
+            positions_profile_id,
+            required_kind=CsvProfileKind.HOLDINGS,
+            target_account=target_account,
+        )
+        dual_act = match_csv_profile(
+            csv_path,
+            profiles,
+            activity_profile_id,
+            required_kind=CsvProfileKind.TRANSACTIONS,
+            target_account=target_account,
+        )
+    except CasparError:
+        return None
+
+    if dual_pos.table_section is None or dual_act.table_section is None:
+        return None
+    if dual_pos.table_section == dual_act.table_section:
+        return None
+    if (
+        dual_pos.account_id is not None
+        and dual_act.account_id is not None
+        and dual_pos.account_id != dual_act.account_id
+    ):
+        return None
+    return dual_pos, dual_act
 
 
 def _regex_matches(pattern: str, text: str) -> bool:
@@ -152,20 +217,25 @@ def _is_blank_csv_row(line: str, delimiter: str = ",") -> bool:
     return all(not cell.strip() for cell in row)
 
 
-def _split_non_empty_sections(lines: Sequence[str], delimiter: str = ",") -> list[list[str]]:
-    """Split a CSV file into blank-line-separated non-empty table blocks (e.g. Vanguard dual-table CSV)."""
-    sections: list[list[str]] = []
-    current: list[str] = []
-    for line in lines:
+def split_csv_sections_with_lines(lines: Sequence[str], delimiter: str = ",") -> list[list[tuple[int, str]]]:
+    """Split a CSV file into blank-line-separated non-empty table blocks with 1-based line numbers."""
+    sections: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] = []
+    for line_no, line in enumerate(lines, start=1):
         if _is_blank_csv_row(line, delimiter):
             if current:
                 sections.append(current)
                 current = []
         else:
-            current.append(line)
+            current.append((line_no, line))
     if current:
         sections.append(current)
     return sections
+
+
+def _split_non_empty_sections(lines: Sequence[str], delimiter: str = ",") -> list[list[str]]:
+    """Split a CSV file into blank-line-separated non-empty table blocks (e.g. stacked brokerage CSV)."""
+    return [[line for _, line in sec] for sec in split_csv_sections_with_lines(lines, delimiter)]
 
 
 def _extract_csv_table_lines(text: str, profile: CsvProfile, filename: str) -> list[str]:
@@ -445,13 +515,17 @@ def _parse_csv_holdings_rows(
     *,
     as_of_date: date | None = None,
 ) -> list[ParsedStatement]:
-    assert profile.symbol_column is not None
+    assert profile.symbol_column is not None or profile.name_column is not None
     assert profile.quantity_column is not None
     assert profile.market_value_column is not None
     if reader.fieldnames is None:
         raise CasparError(f"CSV file {csv_path.name!r} has no header row")
 
-    required_cols = [profile.symbol_column, profile.quantity_column, profile.market_value_column]
+    required_cols = [profile.quantity_column, profile.market_value_column]
+    if profile.symbol_column is not None:
+        required_cols.append(profile.symbol_column)
+    elif profile.name_column is not None:
+        required_cols.append(profile.name_column)
     if profile.account_column is not None:
         required_cols.append(profile.account_column)
     missing_cols = [col for col in required_cols if col not in reader.fieldnames]
@@ -475,7 +549,7 @@ def _parse_csv_holdings_rows(
         if any(re.search(pat, joined, re.IGNORECASE) for pat in profile.ignore_row_patterns):
             continue
 
-        raw_sym = (row.get(profile.symbol_column) or "").strip()
+        raw_sym = (row.get(profile.symbol_column) or "").strip() if profile.symbol_column else ""
         raw_name = (row.get(profile.name_column) or "").strip() if profile.name_column else raw_sym
         raw_mv = (row.get(profile.market_value_column) or "").strip()
         mv = _clean_optional_money_str(raw_mv)
@@ -504,9 +578,10 @@ def _parse_csv_holdings_rows(
             qty_final = mv
             price_final: Decimal | None = Decimal("1")
         else:
-            if not raw_sym:
+            sym_source = raw_sym or raw_name
+            if not sym_source:
                 continue
-            symbol = raw_sym.rstrip("*").strip().upper()
+            symbol = sym_source.rstrip("*").strip().upper()
             name = raw_name or symbol
             qty = _clean_optional_money_str((row.get(profile.quantity_column) or "").strip())
             if qty is None:

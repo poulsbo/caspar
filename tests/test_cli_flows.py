@@ -784,19 +784,30 @@ def test_virtual_accounts_life_events_mad_report_and_export_csv(
     assert run_cli(["validate"]) == 0
 
 
-def _build_minimal_pdf(lines: list[str], *, encrypted: bool = False) -> bytes:
+def _build_minimal_pdf(
+    lines: list[str],
+    *,
+    encrypted: bool = False,
+    rotated_lines: list[str] | None = None,
+) -> bytes:
     """Build a tiny valid PDF-1.4 document readable by pdfplumber without extra dependencies."""
 
     def _pdf_escape(text: str) -> str:
         return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
-    stream_ops = ["BT", "/F1 11 Tf", "72 740 Td", "15 TL"]
-    for idx, line in enumerate(lines):
-        if idx > 0:
-            stream_ops.append("T*")
-        stream_ops.append(f"({_pdf_escape(line)}) Tj")
-    stream_ops.append("ET")
-    stream_bytes = ("\n".join(stream_ops) + "\n").encode("latin-1") if lines else b""
+    stream_ops: list[str] = []
+    if lines:
+        stream_ops.extend(["BT", "/F1 11 Tf", "72 740 Td", "15 TL"])
+        for idx, line in enumerate(lines):
+            if idx > 0:
+                stream_ops.append("T*")
+            stream_ops.append(f"({_pdf_escape(line)}) Tj")
+        stream_ops.append("ET")
+    if rotated_lines:
+        for idx, rline in enumerate(rotated_lines):
+            x_pos = 540 - idx * 14
+            stream_ops.extend(["BT", "/F1 10 Tf", f"0 1 -1 0 {x_pos} 120 Tm", f"({_pdf_escape(rline)}) Tj", "ET"])
+    stream_bytes = ("\n".join(stream_ops) + "\n").encode("latin-1") if stream_ops else b""
 
     objects: list[bytes] = [
         b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
@@ -1874,3 +1885,336 @@ def test_multi_account_csv_consolidated_pdf_and_coarse_pdf_only(
     # Net Worth = $2,000 (CMA) + $11,000 (Roth) + $20,500 (Spouse IRA carried forward from Oct) = $33,500.00
     assert "$33,500.00" in rep_md
     assert "Verified (Prior Month)" in rep_md
+
+
+def test_multi_section_csv_non_ticker_holdings_prior_date_grounding_and_pdf_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify multi-section CSVs, non-ticker holdings, prior-day grounding, and rotated PDF/middle-name redaction."""
+    xdg_dir = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.delenv("CASPAR_DATA_DIR", raising=False)
+
+    data_dir = tmp_path / "ws"
+    assert run_cli(["init", str(data_dir)]) == 0
+    write_yaml_atomic(
+        data_dir / "config" / "household.yaml",
+        HouseholdConfig(
+            reporting_currency="USD",
+            members=[
+                HouseholdMember(member_id="alex", name="Alex Rivera", role=MemberRole.ADULT),
+                HouseholdMember(member_id="jordan", name="Jordan Kim", role=MemberRole.ADULT),
+            ],
+        ),
+    )
+
+    # 4-section stacked CSV: Section 1 brokerage holdings, Section 2 brokerage txns (with >30 rows so middle sections
+    # would be hidden by naive head+tail sampling), Section 3 401(k) holdings without a Symbol column, Section 4 codes.
+    filler_txns = "\n".join(
+        f"88112233,2026-08-{day:02d},2026-08-{day:02d},Dividend,Dividend Received,VMMXX,1.00,1.0,1.00,0.0,1.00,"
+        for day in range(1, 26)
+    )
+    stacked_csv = data_dir / "inbox" / "Brokerage_and_Plan_2026-11-30.csv"
+    stacked_csv.write_text(
+        "Account Number,Investment Name,Symbol,Shares,Share Price,Total Value,\n"
+        "88112233,ACME FEDERAL MONEY MARKET,MMFXX,900000.00,1,900000.00,\n"
+        "88112233,ACME FEDERAL MONEY MARKET,MMFXX,25000.00,1,25000.00,\n"
+        "\n\n"
+        "Account Number,Trade Date,Settlement Date,Transaction Type,Transaction Description,"
+        "Symbol,Shares,Share Price,Principal Amount,Fees,Net Amount,\n"
+        "88112233,2026-08-27,2026-08-27,Sweep in,Sweep Into Settlement Fund,MMFXX,0.0,1.0,-300000.00,0.0,-300000.00,\n"
+        f"{filler_txns}\n"
+        "88112233,2026-09-30,2026-09-30,Dividend,Dividend Received,MMFXX,0.0,1.0,500.00,0.0,500.00,\n"
+        "88112233,2026-09-30,2026-09-30,Reinvestment,Dividend Reinvestment,MMFXX,500.0,1.0,-500.00,0.0,-500.00,\n"
+        "88112233,2026-10-30,2026-10-30,Dividend,Dividend Received,MMFXX,0.0,1.0,2500.00,0.0,2500.00,\n"
+        "88112233,2026-10-30,2026-10-30,Reinvestment,Dividend Reinvestment,MMFXX,2500.0,1.0,-2500.00,0.0,-2500.00,\n"
+        "\n\n"
+        "Plan Number,Plan Name,Fund Name,Shares,Price,Total Value,\n"
+        "55443,EMPLOYER 401K PLAN,Target Retire 2035 Tr,200.000,150.000000,30000.00,\n"
+        "55443,EMPLOYER 401K PLAN,Instl 500 Index Trust,1000.000,120.500000,120500.00,\n"
+        "\n\n"
+        "Account Number,Trade Date,Run Date,Transaction Activity,\n"
+        "055443,10/02/2026,301009,\n",
+        encoding="utf-8",
+    )
+
+    # PDF with prior-period closing date ("Value on 09/30/2026"), full middle name ("Jordan Taylor Kim"),
+    # and a 90-degree rotated envelope mailing address block that must be discarded before redaction.
+    pdf_path = data_dir / "inbox" / "2026-10_Statement.pdf"
+    pdf_path.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Acme Personal Investor Statement",
+                "Joint brokerage account XXXX2233",
+                "Alex M. Rivera & Jordan Taylor Kim",
+                "Value on 09/30/2026 $922,500.00",
+                "Dividends, interest, and capital gains $2,500.00",
+                "Value on 10/31/2026 $925,000.00",
+            ],
+            rotated_lines=[
+                "742 EVERGREEN TERRACE",
+                "SPRINGFIELD NY 99887",
+            ],
+        )
+    )
+
+    # 1. Onboard start: verify zero PII leaks (middle name + rotated address), decimal preservation, & all 4 sections
+    onb_bundle = tmp_path / "onb_stacked.md"
+    assert (
+        run_cli(
+            [
+                "onboard",
+                "start",
+                "--account-id",
+                "acme_brokerage",
+                "--name",
+                "Acme Joint Brokerage",
+                "--institution",
+                "Acme",
+                "--type",
+                "brokerage",
+                "--currency",
+                "USD",
+                "--ownership",
+                "alex=0.5,jordan=0.5",
+                "--default-member",
+                "shared",
+                "--identifier",
+                "88112233",
+                "--identifier",
+                "XXXX2233",
+                "--csv",
+                str(stacked_csv),
+                "--pdf",
+                str(pdf_path),
+                "--output",
+                str(onb_bundle),
+            ]
+        )
+        == 0
+    )
+    onb_md = onb_bundle.read_text(encoding="utf-8")
+    # Zero leaks of full middle name, rotated street address (forward or reversed), or configured identifiers
+    for secret in ("Rivera", "Taylor", "Kim", "EVERGREEN", "NEERGREVE", "SPRINGFIELD", "99887", "88112233", "XXXX2233"):
+        assert secret not in onb_md
+    # 6+ digit decimal amounts are preserved (not corrupted to NUM_XX.00), while standalone 6-digit IDs are redacted
+    assert "900000.00" in onb_md
+    assert "-300000.00" in onb_md
+    assert "055443" not in onb_md
+    assert "301009" not in onb_md
+    # All 4 table sections are exposed in the onboarding CSV sample
+    onb_payload = json.loads([b.split("```", 1)[0].strip() for b in onb_md.split("```json\n")[1:]][-1])
+    sample_text = str(onb_payload["csv_samples"][0]["sample_lines"])
+    assert "--- Table Section 1" in sample_text
+    assert "--- Table Section 2" in sample_text
+    assert "--- Table Section 3" in sample_text
+    assert "--- Table Section 4" in sample_text
+    assert "Plan Number,Plan Name,Fund Name" in sample_text
+
+    onb_job_id = str(onb_payload["job_id"])
+    acct_token = str(onb_payload["account"]["account_token"])
+
+    # 2. Onboard finish: ungrounded period_start (2026-10-02, neither verbatim nor prior-day) must fail
+    bad_date_res = tmp_path / "onb_bad_date.json"
+    profiles_payload: list[dict[str, object]] = [
+        {
+            "csv_alias": "transactions_csv",
+            "profile_id": "acme_brok_holdings",
+            "kind": "holdings",
+            "account_column": "Account Number",
+            "filename_patterns": ["Brokerage_and_Plan*.csv"],
+            "table_section": 1,
+            "symbol_column": "Symbol",
+            "name_column": "Investment Name",
+            "quantity_column": "Shares",
+            "unit_price_column": "Share Price",
+            "market_value_column": "Total Value",
+            "cash_row_patterns": ["MONEY MARKET"],
+        },
+        {
+            "csv_alias": "transactions_csv",
+            "profile_id": "acme_brok_activity",
+            "kind": "transactions",
+            "account_column": "Account Number",
+            "filename_patterns": ["Brokerage_and_Plan*.csv"],
+            "table_section": 2,
+            "date_column": "Settlement Date",
+            "date_format": "%Y-%m-%d",
+            "description_column": "Transaction Description",
+            "amount_column": "Net Amount",
+            "negate_amount": False,
+            "transfer_row_patterns": [r"\bReinvestment\b", r"\bSweep in\b"],
+        },
+    ]
+    bad_date_res.write_text(
+        json.dumps(
+            {
+                "job_id": onb_job_id,
+                "account_token": acct_token,
+                "csv_profiles": profiles_payload,
+                "pdf_summary": {
+                    "period_start": "2026-10-02",
+                    "period_end": "2026-10-31",
+                    "currency": "USD",
+                    "opening_balance": "922500.00",
+                    "closing_balance": "925000.00",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["onboard", "finish", str(bad_date_res), "--csv", str(stacked_csv), "--pdf", str(pdf_path)]) == 1
+
+    # Prior-period closing date 09/30/2026 grounds period_start=2026-10-01 cleanly, excluding 2026-09-30 txns
+    good_onb_res = tmp_path / "onb_good.json"
+    good_onb_res.write_text(
+        json.dumps(
+            {
+                "job_id": onb_job_id,
+                "account_token": acct_token,
+                "csv_profiles": profiles_payload,
+                "pdf_summary": {
+                    "period_start": "2026-10-01",
+                    "period_end": "2026-10-31",
+                    "currency": "USD",
+                    "opening_balance": "922500.00",
+                    "closing_balance": "925000.00",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["onboard", "finish", str(good_onb_res), "--csv", str(stacked_csv), "--pdf", str(pdf_path)]) == 0
+
+    # 3. Add 401(k) account + Section 3 non-ticker holdings profile (NO symbol_column) sharing exact filename_patterns
+    accounts_cfg = AccountsConfig.model_validate(
+        yaml.safe_load((data_dir / "config" / "accounts.yaml").read_text(encoding="utf-8"))
+    )
+    accounts_cfg.accounts.append(
+        Account(
+            account_id="employer_401k",
+            name="Employer 401(k) Plan",
+            institution="Acme",
+            type=AccountType.RETIREMENT,
+            account_identifiers=["55443", "055443"],
+            currency="USD",
+            ownership={"alex": Decimal("1.0")},
+            default_member_attribution="alex",
+        )
+    )
+    write_yaml_atomic(data_dir / "config" / "accounts.yaml", accounts_cfg)
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "acme_401k_holdings.yaml",
+        CsvProfile(
+            profile_id="acme_401k_holdings",
+            kind=CsvProfileKind.HOLDINGS,
+            account_column="Plan Number",
+            filename_patterns=["Brokerage_and_Plan*.csv"],
+            table_section=3,
+            name_column="Fund Name",
+            quantity_column="Shares",
+            unit_price_column="Price",
+            market_value_column="Total Value",
+        ),
+    )
+
+    # 4. export-ai extract with --account acme_brokerage auto-selects dual-table Section 1+2 despite Section 3 pattern
+    ext_bundle = tmp_path / "ext_acme.md"
+    assert (
+        run_cli(
+            [
+                "export-ai",
+                "extract",
+                "--csv",
+                str(stacked_csv),
+                "--pdf",
+                str(pdf_path),
+                "--account",
+                "acme_brokerage",
+                "--output",
+                str(ext_bundle),
+            ]
+        )
+        == 0
+    )
+    ext_md = ext_bundle.read_text(encoding="utf-8")
+    ext_payload = json.loads([b.split("```", 1)[0].strip() for b in ext_md.split("```json\n")[1:]][-1])
+    assert ext_payload["pairs"][0]["pair_kind"] == "brokerage_dual_table_csv"
+    ext_job_id = str(ext_payload["job_id"])
+    ext_tok = str(ext_payload["pairs"][0]["account_token"])
+    ext_res = tmp_path / "ext_acme_res.json"
+    ext_res.write_text(
+        json.dumps(
+            {
+                "job_id": ext_job_id,
+                "job_type": "extract_statement",
+                "statements": [
+                    {
+                        "pair_id": "PAIR_01",
+                        "account_token": ext_tok,
+                        "period_start": "2026-10-01",
+                        "period_end": "2026-10-31",
+                        "currency": "USD",
+                        "opening_balance": "922500.00",
+                        "closing_balance": "925000.00",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["import-ai", str(ext_res)]) == 0
+
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    brok_txns = [t for t in store.get_transactions() if t.account_id == "acme_brokerage"]
+    # Only October's 2 transactions (2026-10-30) imported; September 30 was cleanly excluded
+    assert len(brok_txns) == 2
+    assert all(t.posted_date == date(2026, 10, 30) for t in brok_txns)
+    assert sum(1 for t in brok_txns if t.is_internal_transfer) == 1
+
+    # 5. Standalone ingest of the same multi-section CSV for employer_401k disambiguates Section 3 without --profile
+    archived_csv = data_dir / "archive" / "2026-10" / stacked_csv.name
+    assert archived_csv.exists()
+    assert run_cli(["ingest", str(archived_csv), "--account", "employer_401k", "--as-of", "2026-11-30"]) == 0
+
+    plan_holdings = [h for h in store.get_holdings() if h.account_id == "employer_401k"]
+    assert {h.symbol for h in plan_holdings} == {"TARGET RETIRE 2035 TR", "INSTL 500 INDEX TRUST"}
+    assert sum((h.market_value for h in plan_holdings), Decimal("0")) == Decimal("150500.00")
+
+    # 6. Zero-AI paired manual ingest also auto-selects dual-table CSV via --csv --pdf --account --dry-run
+    copy_csv = tmp_path / "Brokerage_and_Plan_2026-11-30_copy.csv"
+    copy_csv.write_bytes((data_dir / "archive" / "2026-11" / stacked_csv.name).read_bytes())
+    # Distinct SHA-256 via trailing newline so dry-run reaches full reconciliation
+    copy_csv.write_text(copy_csv.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+    copy_pdf = tmp_path / "2026-10_Statement_copy.pdf"
+    copy_pdf.write_bytes((data_dir / "archive" / "2026-10" / pdf_path.name).read_bytes() + b"\n")
+    assert (
+        run_cli(
+            [
+                "ingest",
+                "--csv",
+                str(copy_csv),
+                "--pdf",
+                str(copy_pdf),
+                "--account",
+                "acme_brokerage",
+                "--period",
+                "2026-10-01..2026-10-31",
+                "--opening",
+                "922500.00",
+                "--closing",
+                "925000.00",
+                "--dry-run",
+            ]
+        )
+        == 0
+    )
+
+    assert run_cli(["validate"]) == 0
+    rep_path = tmp_path / "nov_stacked_report.md"
+    assert run_cli(["report", "--month", "2026-11", "--output", str(rep_path)]) == 0
+    rep_md = rep_path.read_text(encoding="utf-8")
+    assert "$1,075,500.00" in rep_md
+    assert "`INSTL 500 INDEX TRUST`" in rep_md
+    assert "`TARGET RETIRE 2035 TR`" in rep_md
