@@ -26,8 +26,8 @@ from caspar.models import (
     StatementPaymentStatus,
     StoredMonthlyReview,
     WorkspaceConfig,
+    utc_now,
 )
-from caspar.workspace import utc_now
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

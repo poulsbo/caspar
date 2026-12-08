@@ -14,10 +14,8 @@ from pydantic import ValidationError as PydanticValidationError
 
 from caspar.ai_jobs import (
     ExplicitExtractPair,
-    apply_onboard_job,
     export_categorize_job,
     export_extract_job,
-    export_onboard_job,
     export_reconcile_job,
     export_review_job,
     import_ai_job,
@@ -51,7 +49,9 @@ from caspar.models import (
     VirtualAssetEntry,
     VirtualLiabilityCategory,
     VirtualLiabilityEntry,
+    utc_now,
 )
+from caspar.onboard import apply_onboard_job, export_onboard_job
 from caspar.parsers import inspect_csv_file
 from caspar.reconcile import reconcile_credit_card_payments
 from caspar.report import generate_report
@@ -60,7 +60,6 @@ from caspar.workspace import (
     init_workspace,
     load_workspace_config,
     resolve_data_dir,
-    utc_now,
     validate_workspace,
     write_yaml_atomic,
 )
@@ -532,6 +531,11 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             _info(f"Workspace valid: {data_dir}")
             return 0
 
+        if cmd == "export-csv":
+            written = store.export_csv(Path(str(args.out_dir)).expanduser().resolve())
+            _info(f"Exported {len(written)} CSV file(s) to {args.out_dir}")
+            return 0
+
         config = load_workspace_config(data_dir)
 
         if cmd == "onboard":
@@ -870,11 +874,6 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 output_path=out_p,
             )
             _info(text_summary)
-            return 0
-
-        if cmd == "export-csv":
-            written = store.export_csv(Path(str(args.out_dir)).expanduser().resolve())
-            _info(f"Exported {len(written)} CSV file(s) to {args.out_dir}")
             return 0
 
         if cmd == "override":

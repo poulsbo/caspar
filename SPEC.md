@@ -198,15 +198,49 @@ Caspar separates **user-level pointer configuration** from the **household data 
 - **Human-Owned YAML (`config/`):**
   - All files under `config/` are UTF-8 YAML (no BOM), human-editable, and Git-diffable.
   - `ingest`, `export-ai`, `import-ai`, `onboard start`, and `report` MUST NEVER overwrite or strip user entries in `config/`.
-  - Explicit human-edit CLI helpers (`onboard finish`, `override set`, `rule add`, `asset set`, `liability set`, `life-event add`, `fx set`) MUST write YAML files atomically (temporary file in same directory + atomic rename).
+  - Explicit human-edit CLI helpers (`onboard finish`, `override set`, `payment-link set`/`remove`, `rule add`/`toggle`, `asset set`, `liability set`, `life-event add`, `fx set`) MUST write YAML files atomically (temporary file in same directory + atomic rename).
   - **Strict Orthogonality for Onboarding:** `onboard finish` MUST ONLY write configuration files (`config/accounts.yaml` and `config/csv_profiles/<profile_id>.yaml`); it MUST NOT write to `ledger/caspar.db` and MUST NOT move or archive files from `inbox/`.
 - **Engine-Managed SQLite Ledger (`ledger/caspar.db`):**
   - `ledger/caspar.db` MUST be a standard SQLite 3 database storing statements, balance snapshots, holding snapshots, transactions, imported AI monthly review digests, and committed AI job IDs.
   - Monetary and numeric columns MUST be stored losslessly without binary floating-point rounding (e.g., exact decimal text representation).
   - Foreign-key integrity MUST be enforced on every connection.
-  - Every mutating command (`ingest`, `import-ai`) MUST execute its ledger writes inside a single ACID SQLite transaction so any validation or reconciliation error rolls back cleanly with **zero partial writes**.
+  - Every command that writes to `ledger/caspar.db` (`ingest`, `import-ai`, and `payment-link set`/`remove` when refreshing derived statement payment links and transfer flags) MUST execute its ledger writes inside a single ACID SQLite transaction so any validation or reconciliation error rolls back cleanly with **zero partial writes**.
   - Schema versioning MUST be recorded in the database so incompatible schema versions fail cleanly rather than silently corrupting data.
-- **Plain-Text Portability:** `caspar export-csv <out-dir>` MUST be able to dump all ledger tables from `ledger/caspar.db` into clean, deterministically sorted RFC 4180 UTF-8 CSV files at any time for ad-hoc inspection or plain-text backup.
+- **Plain-Text Portability:** `caspar export-csv <out-dir>` MUST be able to dump all ledger tables from `ledger/caspar.db` into clean, deterministically sorted RFC 4180 UTF-8 CSV files at any time—without requiring valid `config/*.yaml` files—for ad-hoc inspection or plain-text backup.
+
+#### Command × Workspace Data-Store Matrix
+**Legend:** `R` = Reads · `W` = Writes atomically / creates · `R/W` = Reads & writes · `MV` = Moves processed files (`inbox/` → `archive/YYYY-MM/`) · `—` = No access / **MUST NOT** mutate
+
+| Command | `~/.config/caspar.yaml` | `config/*` (excl. overrides) | `config/overrides.yaml` | `ledger/caspar.db` | `inbox/` → `archive/` | `ai_jobs/` | `reports/` / `<out-dir>` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `init` | `W`¹ | `W`¹ | `W`¹ | `W`¹ | `W`¹ | `W`¹ | `W`¹ |
+| `validate` | `R` | `R` | `R` | `R` | `—` | `—` | `—` |
+| `inspect-csv` | `—` | `—` | `—` | `—` | `R`² | `—` | `—` |
+| `onboard start` | `R` | `R` | `R` | `—` | `R`² | `W` | `—` |
+| `onboard finish` | `R` | `R/W`³ | `R` | `—` | `R`² | `R/W` | `—` |
+| `ingest` | `R` | `R` | `R` | `R/W`⁴ | `R / MV`⁴ | `—` | `—` |
+| `export-ai extract` | `R` | `R` | `R` | `—` | `R` | `W` | `—` |
+| `export-ai categorize\|review` | `R` | `R` | `R` | `R` | `—` | `W`⁵ | `—` |
+| `export-ai reconcile` | `R` | `R` | `R` | `R` | `R`⁶ | `W` | `—` |
+| `import-ai` | `R` | `R` | `R` | `R/W`⁴ | `R / MV`⁴˒⁷ | `R/W`⁴ | `—` |
+| `report` | `R` | `R` | `R` | `R` | `—` | `—` | `W` |
+| `export-csv` | `R` | `—` | `—` | `R` | `—` | `—` | `W`⁸ |
+| `override set` | `R` | `R` | `R/W` | `R` | `—` | `—` | `—` |
+| `payment-link set\|remove` | `R` | `R` | `R/W` | `R/W`⁹ | `—` | `—` | `—` |
+| `rule add\|toggle`, `asset set`, `liability set`, `life-event add`, `fx set` | `R` | `R/W`¹⁰ | `R` | `R`¹¹ | `—` | `—` | `—` |
+| `payment-link list`, `rule list` | `R` | `R` | `R` | `R` | `—` | `—` | `—` |
+
+1. `init` creates missing files/directories only (no overwrites without `--force`; `~/.config/caspar.yaml` updated only if absent or `--set-default`).
+2. Reads the explicitly supplied CSV/PDF file path(s) without moving or modifying them.
+3. Writes **only** `config/accounts.yaml` (if new account) and `config/csv_profiles/<profile_id>.yaml` (skipped under `--dry-run`).
+4. Skips all writes and file moves under `--dry-run`; ledger mutations execute in a single ACID transaction.
+5. `export-ai categorize` writes nothing if zero transactions need categorization.
+6. Reads archived/supplied PDF text when the mismatched statement is PDF-backed.
+7. `MV` applies to `extract_statement` jobs only; `categorize`, `reconcile`, and `review` do not touch `inbox/`/`archive/`.
+8. Writes RFC 4180 CSV dumps to `<out-dir>` only.
+9. Atomically updates `config/overrides.yaml` and refreshes derived `statement_payment_links` / transfer flags in `ledger/caspar.db` in one ACID transaction.
+10. Each helper atomically writes only its own YAML file (`rules.yaml`, `assets_liabilities.yaml`, `life_events.yaml`, or `fx_rates.yaml`).
+11. Read for cross-store validation where applicable.
 
 ### 3.4 Declarative CSV Ingestion Profiles (`config/csv_profiles/<profile_id>.yaml`)
 Caspar uses **one general declarative CSV engine** configured by per-account YAML profiles (no per-institution hardcoded parsing branches). Each profile MUST declaratively specify:

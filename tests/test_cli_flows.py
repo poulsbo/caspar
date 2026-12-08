@@ -776,12 +776,22 @@ def test_virtual_accounts_life_events_mad_report_and_export_csv(
     assert run_cli(["report", "--month", "2026-11", "--member", "alex", "--output", str(alex_report)]) == 0
     assert "$86,975.00" in alex_report.read_text(encoding="utf-8")
 
-    # Export CSV backup
+    # Export CSV backup (must work even if config/*.yaml is malformed)
     csv_out = tmp_path / "csv_backup"
     assert run_cli(["export-csv", str(csv_out)]) == 0
     assert (csv_out / "transactions.csv").exists()
     assert (csv_out / "statements.csv").exists()
     assert run_cli(["validate"]) == 0
+
+    (data_dir / "config" / "rules.yaml").write_text(":::broken_yaml:::\n  [\n", encoding="utf-8")
+    csv_out_broken = tmp_path / "csv_backup_broken_cfg"
+    assert run_cli(["export-csv", str(csv_out_broken)]) == 0
+    assert (csv_out_broken / "transactions.csv").read_text(encoding="utf-8") == (
+        csv_out / "transactions.csv"
+    ).read_text(encoding="utf-8")
+    assert (csv_out_broken / "statements.csv").read_text(encoding="utf-8") == (csv_out / "statements.csv").read_text(
+        encoding="utf-8"
+    )
 
 
 def _build_minimal_pdf(

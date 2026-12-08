@@ -1,19 +1,26 @@
-"""Mandatory, non-switchable two-pass PII redaction and single-use redaction maps."""
+"""Mandatory, non-switchable two-pass PII redaction, redaction maps, and AI bundle I/O."""
 
 from __future__ import annotations
 
 import json
 import re
+import uuid
+import zipfile
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, assert_type
 
 from pydantic import Field
 
-from caspar.models import Account, CasparError, StrictModel, WorkspaceConfig
+from caspar.models import Account, CasparError, StrictModel, WorkspaceConfig, utc_now
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
+    from caspar.models import AiJobType
+
+SCHEMA_VERSION: Final[str] = "1.0"
+_JSON_FENCE_RE: Final[re.Pattern[str]] = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
 _EMAIL_RE: Final[re.Pattern[str]] = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _PHONE_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<!\d)(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}(?!\d)"
@@ -21,6 +28,14 @@ _PHONE_RE: Final[re.Pattern[str]] = re.compile(
 _MASKED_OR_LONG_NUM_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:(?:\*{2,}|[Xx]{2,})[-\s]?\d{4}\b|(?<![\$€£\.])\b\d{6,}\b(?!\.\d)|\b\d{3}-\d{2}-\d{4}\b)"
 )
+
+
+@dataclass(frozen=True, slots=True)
+class ExportedJobInfo:
+    job_id: str
+    job_type: AiJobType
+    output_path: Path | None
+    item_count: int
 
 
 class PairedInputRecord(StrictModel):
@@ -447,3 +462,81 @@ def resolve_member_tokens(
     if not resolved:
         raise CasparError("member_tokens list cannot be empty")
     return resolved
+
+
+def new_job_id(prefix: str, month_tag: str | None = None) -> str:
+    """Allocate a fresh, globally unique AI job ID."""
+    tag = month_tag if month_tag is not None else utc_now().strftime("%Y-%m")
+    return f"{tag}_{prefix}_{uuid.uuid4().hex[:8]}"
+
+
+def write_ai_bundle(
+    out_path: Path,
+    bundle_format: Literal["zip", "md"],
+    prompt_md: str,
+    schema_obj: dict[str, object],
+    payload_obj: dict[str, object],
+) -> Path:
+    """Atomically write an offline AI job bundle in Markdown or ZIP format."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    schema_text = json.dumps(schema_obj, indent=2, sort_keys=True)
+    payload_text = json.dumps(payload_obj, indent=2, sort_keys=True)
+
+    if bundle_format == "md":
+        combined = (
+            f"{prompt_md.rstrip()}\n\n"
+            "---\n\n"
+            "## Expected Output JSON Schema\n\n"
+            f"```json\n{schema_text}\n```\n\n"
+            "---\n\n"
+            "## Redacted Input Payload\n\n"
+            f"```json\n{payload_text}\n```\n"
+        )
+        tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+        tmp.write_text(combined, encoding="utf-8")
+        tmp.replace(out_path)
+        return out_path
+
+    tmp_zip = out_path.with_suffix(".zip.tmp")
+    with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("PROMPT.md", prompt_md)
+        zf.writestr("schema.json", schema_text)
+        zf.writestr("payload.json", payload_text)
+    tmp_zip.replace(out_path)
+    return out_path
+
+
+def extract_result_json(result_path: Path) -> dict[str, object]:
+    """Read and parse the AI response JSON from a .json, .zip, or fenced .md/.txt file."""
+    if not result_path.exists():
+        raise CasparError(f"AI result file not found: {result_path}")
+    suffix = result_path.suffix.lower()
+    raw_text: str
+    if suffix == ".zip":
+        with zipfile.ZipFile(result_path, "r") as zf:
+            candidates = [n for n in zf.namelist() if n.endswith("result.json")]
+            if not candidates:
+                candidates = [n for n in zf.namelist() if n.endswith(".json")]
+            if not candidates:
+                raise CasparError(f"No JSON result found inside zip: {result_path}")
+            raw_text = zf.read(candidates[0]).decode("utf-8")
+    else:
+        content = result_path.read_text(encoding="utf-8").strip()
+        if suffix in (".md", ".txt") and not content.startswith("{"):
+            match = _JSON_FENCE_RE.search(content)
+            if match is None:
+                raise CasparError(
+                    f"No fenced ```json code block found in {result_path}. "
+                    "Ensure the AI output contains a valid JSON object."
+                )
+            raw_text = match.group(1).strip()
+        else:
+            raw_text = content
+
+    try:
+        parsed: object = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        raise CasparError(f"Malformed JSON in {result_path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise CasparError(f"Expected top-level JSON object in {result_path}")
+    return {str(k): v for k, v in parsed.items()}

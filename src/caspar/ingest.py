@@ -24,6 +24,7 @@ from caspar.models import (
     StatementRecord,
     TransactionRecord,
     WorkspaceConfig,
+    utc_now,
 )
 from caspar.parsers import (
     DiscoveredStatementPair,
@@ -45,7 +46,6 @@ from caspar.reconcile import (
     reconcile_statement,
     resolve_holding_unit_price,
 )
-from caspar.workspace import utc_now
 
 if TYPE_CHECKING:
     from collections.abc import Sequence

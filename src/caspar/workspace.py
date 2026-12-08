@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Final, assert_type
@@ -538,8 +537,3 @@ def validate_workspace(data_dir: Path) -> list[str]:
             break
 
     return errors
-
-
-def utc_now() -> datetime:
-    """Return current UTC timestamp truncated to seconds."""
-    return datetime.now(tz=UTC).replace(microsecond=0)

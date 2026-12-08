@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
 from typing import Annotated, Final, Literal, Self
@@ -33,6 +33,11 @@ class CasparError(Exception):
 
 class CasparUsageError(CasparError):
     """Error raised for CLI usage or missing/invalid user configuration (exit code 2)."""
+
+
+def utc_now() -> datetime:
+    """Return current UTC timestamp truncated to seconds."""
+    return datetime.now(tz=UTC).replace(microsecond=0)
 
 
 def _parse_exact_decimal(value: object) -> Decimal:
