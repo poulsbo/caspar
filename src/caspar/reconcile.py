@@ -650,12 +650,42 @@ _CC_PAYMENT_KEYWORDS: Final[tuple[str, ...]] = (
     "billpay",
     "pmt",
 )
+_CC_EXPLICIT_PHRASES: Final[tuple[str, ...]] = (
+    "credit card",
+    "credit crd",
+    "crcard",
+    "cardmember",
+    "card pay",
+    "card pmt",
+    "card services",
+    "card svcs",
+    "citicards",
+    "barclaycard",
+)
+_CC_KNOWN_ISSUER_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:amex|american express|discover|capital one|apple card|chase|citi|barclay|synchrony|elan|sapphire|freedom)\b"
+)
+_ACH_WORD_PATTERN: Final[re.Pattern[str]] = re.compile(r"\bach\b")
 _CC_HINT_STOPWORDS: Final[frozenset[str]] = frozenset(
     {"bank", "card", "credit", "account", "joint", "reserve", "checking", "savings", "personal", "business"}
 )
-_FUNDING_ACCOUNT_TYPES: Final[frozenset[AccountType]] = frozenset(
+FUNDING_ACCOUNT_TYPES: Final[frozenset[AccountType]] = frozenset(
     {AccountType.CHECKING, AccountType.SAVINGS, AccountType.BROKERAGE}
 )
+_FUNDING_ACCOUNT_TYPES: Final[frozenset[AccountType]] = FUNDING_ACCOUNT_TYPES
+
+
+def _matches_cc_account(haystack: str, cc_account: Account) -> bool:
+    """Return True if haystack references cc_account by institution/name token or identifier."""
+    acct_tokens = re.findall(r"[a-z0-9]{4,}", f"{cc_account.institution} {cc_account.name}".lower())
+    if any(tok not in _CC_HINT_STOPWORDS and tok in haystack for tok in acct_tokens):
+        return True
+    norm_haystack = re.sub(r"[^a-z0-9]", "", haystack)
+    for ident in cc_account.account_identifiers:
+        norm_ident = re.sub(r"[^a-z0-9]", "", ident.lower())
+        if len(norm_ident) >= 4 and norm_ident in norm_haystack:
+            return True
+    return False
 
 
 def _has_cc_payment_hint(txn: TransactionRecord, cc_account: Account) -> bool:
@@ -665,8 +695,32 @@ def _has_cc_payment_hint(txn: TransactionRecord, cc_account: Account) -> bool:
     haystack = f"{txn.normalized_merchant} {txn.raw_description}".lower()
     if any(kw in haystack for kw in _CC_PAYMENT_KEYWORDS):
         return True
-    acct_tokens = re.findall(r"[a-z0-9]{4,}", f"{cc_account.institution} {cc_account.name}".lower())
-    return any(tok not in _CC_HINT_STOPWORDS and tok in haystack for tok in acct_tokens)
+    return _matches_cc_account(haystack, cc_account)
+
+
+def detect_likely_cc_payment_targets(
+    txn: TransactionRecord,
+    cc_accounts: Sequence[Account],
+    paired_account: Account | None,
+) -> tuple[bool, tuple[str, ...]]:
+    """Detect whether an unlinked funding outflow looks like a credit card payment.
+
+    Returns (is_likely_cc_payment, suspected_card_names).
+    """
+    if paired_account is not None:
+        if paired_account.type == AccountType.CREDIT_CARD:
+            return True, (paired_account.name,)
+        return False, ()
+
+    haystack = f"{txn.normalized_merchant} {txn.raw_description}".lower()
+    matched_cards = tuple(cc.name for cc in cc_accounts if _matches_cc_account(haystack, cc))
+    has_explicit_phrase = any(phrase in haystack for phrase in _CC_EXPLICIT_PHRASES)
+    has_payment_kw = any(kw in haystack for kw in _CC_PAYMENT_KEYWORDS) or bool(_ACH_WORD_PATTERN.search(haystack))
+    has_known_issuer = bool(_CC_KNOWN_ISSUER_PATTERN.search(haystack))
+
+    if has_explicit_phrase or (has_payment_kw and (bool(matched_cards) or has_known_issuer)):
+        return True, matched_cards
+    return False, ()
 
 
 def _find_unique_exact_subset(

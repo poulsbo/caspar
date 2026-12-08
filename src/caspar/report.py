@@ -383,7 +383,31 @@ def render_markdown_report(
             )
         lines.append("")
 
-    if not attention.unverified_statements and not attention_txns and not attention.unmatched_cc_payments:
+    if attention.unlinked_cc_payments:
+        lines.append("### Likely Credit Card Payments Missing a Matching Statement")
+        lines.append("")
+        lines.append("| Txn ID | Date | Funding Account | Merchant | USD Amount | Suspected Card |")
+        lines.append("| :--- | :--- | :--- | :--- | ---: | :--- |")
+        for item in attention.unlinked_cc_payments:
+            suspected_s = ", ".join(item.suspected_cards) if item.suspected_cards else "Unconfigured / Unknown"
+            lines.append(
+                f"| `{item.txn_id}` | {item.posted_date.isoformat()} | {item.funding_account_name} | "
+                f"{item.merchant} | {_fmt_money(item.usd_amount, signed=True)} | {suspected_s} |"
+            )
+        lines.append("")
+        lines.append(
+            "_Import the missing credit card statement, link manually with "
+            "`caspar payment-link set <statement_id> --txn <txn_id>`, or classify with "
+            "`caspar override set <txn_id> --category <category_id>` if not a credit card payment._"
+        )
+        lines.append("")
+
+    if (
+        not attention.unverified_statements
+        and not attention_txns
+        and not attention.unmatched_cc_payments
+        and not attention.unlinked_cc_payments
+    ):
         lines.append(
             "_All statements are verified and no low-confidence or uncategorized transactions need attention._"
         )
@@ -447,7 +471,15 @@ def generate_report(
     cc_payments = compute_credit_card_payments(
         target_month, member_scope, config, statements, transactions, payment_links
     )
-    attention = compute_needs_attention(target_month, config, statements, transactions, cc_payments=cc_payments)
+    attention = compute_needs_attention(
+        target_month,
+        config,
+        statements,
+        transactions,
+        cc_payments=cc_payments,
+        payment_links=payment_links,
+        scope=member_scope,
+    )
     monthly_review = store.get_monthly_review(target_month)
 
     status_counts: dict[str, int] = {}
@@ -485,6 +517,11 @@ def generate_report(
     cc_piece = (
         f", {len(attention.unmatched_cc_payments)} unmatched CC payment(s)" if attention.unmatched_cc_payments else ""
     )
+    unlinked_cc_piece = (
+        f", {len(attention.unlinked_cc_payments)} unlinked likely CC payment(s)"
+        if attention.unlinked_cc_payments
+        else ""
+    )
     summary = (
         f"Caspar Report — {target_month} [{member_scope}]\n"
         f"  Net Worth:       {_fmt_money(nw.net_worth)}{mom_piece}\n"
@@ -493,7 +530,7 @@ def generate_report(
         f"  Needs Attention: {above_count} above-band categories, "
         f"{len(attention.uncategorized_txns)} uncategorized, "
         f"{len(attention.low_confidence_txns)} low-confidence AI, "
-        f"{unverified_count} non-verified statements{cc_piece}\n"
+        f"{unverified_count} non-verified statements{cc_piece}{unlinked_cc_piece}\n"
         f"  Report Written:  {dest}"
     )
     return dest, summary

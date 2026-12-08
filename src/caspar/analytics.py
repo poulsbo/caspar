@@ -32,8 +32,10 @@ from caspar.models import (
 )
 from caspar.reconcile import (
     BANK_RECON_TOLERANCE,
+    FUNDING_ACCOUNT_TYPES,
     build_life_event_txn_index,
     convert_to_usd,
+    detect_likely_cc_payment_targets,
     get_fx_rate_to_usd,
     resolve_effective_classification,
 )
@@ -196,11 +198,24 @@ class CreditCardPaymentRow:
 
 
 @dataclass(frozen=True, slots=True)
+class UnlinkedCreditCardPaymentItem:
+    txn_id: str
+    posted_date: date
+    funding_account_name: str
+    merchant: str
+    native_amount: Decimal
+    currency: str
+    usd_amount: Decimal
+    suspected_cards: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class NeedsAttentionSummary:
     unverified_statements: tuple[StatementRecord, ...]
     low_confidence_txns: tuple[CategoryEvidenceItem, ...]
     uncategorized_txns: tuple[CategoryEvidenceItem, ...]
     unmatched_cc_payments: tuple[CreditCardPaymentRow, ...] = ()
+    unlinked_cc_payments: tuple[UnlinkedCreditCardPaymentItem, ...] = ()
 
 
 def end_of_month(month: str) -> date:
@@ -909,22 +924,40 @@ def compute_needs_attention(
     statements: Sequence[StatementRecord],
     transactions: Sequence[TransactionRecord],
     cc_payments: Sequence[CreditCardPaymentRow] = (),
+    *,
+    payment_links: Sequence[StatementPaymentLinkRecord] = (),
+    scope: str = "everyone",
 ) -> NeedsAttentionSummary:
     """Compute stateless Needs Attention items directly from current ledger state."""
+    _validate_scope(scope, config)
     overrides_by_txn = {o.txn_id: o for o in config.overrides.overrides}
     life_event_by_txn = build_life_event_txn_index(config)
     accounts_by_id = {a.account_id: a for a in config.accounts.accounts}
+    txns_by_id = {t.txn_id: t for t in transactions}
+    cc_accounts = tuple(
+        sorted(
+            (a for a in config.accounts.accounts if a.type == AccountType.CREDIT_CARD),
+            key=lambda a: a.account_id,
+        )
+    )
+
+    linked_txn_ids: set[str] = set()
+    for link in payment_links:
+        linked_txn_ids.add(link.txn_id)
+        linked_txn = txns_by_id.get(link.txn_id)
+        if linked_txn is not None and linked_txn.transfer_pair_id is not None:
+            linked_txn_ids.add(linked_txn.transfer_pair_id)
 
     unverified = tuple(s for s in statements if s.reconciliation_status != ReconciliationStatus.VERIFIED)
     low_conf: list[CategoryEvidenceItem] = []
     uncategorized: list[CategoryEvidenceItem] = []
+    unlinked_cc: list[UnlinkedCreditCardPaymentItem] = []
 
     for txn in transactions:
         if txn.posted_date.strftime("%Y-%m") != month:
             continue
+        acct = accounts_by_id[txn.account_id]
         eff = resolve_effective_classification(txn, config, overrides_by_txn, life_event_by_txn)
-        if eff.is_internal_transfer:
-            continue
         usd_amt = convert_to_usd(
             txn.amount,
             txn.currency,
@@ -932,11 +965,47 @@ def compute_needs_attention(
             config.fx_rates.fx_rates,
             settled_usd_amount=txn.settled_usd_amount,
         )
+
+        # Check funding-account outflows for likely credit card payments missing a matching statement
+        # (intentionally includes outflows ruled/overridden as Internal Transfer so missing statements aren't hidden).
+        is_explicit_non_transfer = (
+            eff.origin in (ClassificationOrigin.OVERRIDE, ClassificationOrigin.RULE)
+            and eff.category_id != "internal_transfer"
+        )
+        if (
+            acct.type in FUNDING_ACCOUNT_TYPES
+            and txn.amount < Decimal("0")
+            and _scope_weight(acct.ownership, scope) > Decimal("0")
+            and txn.txn_id not in linked_txn_ids
+            and not is_explicit_non_transfer
+        ):
+            paired_acct = None
+            if txn.transfer_pair_id is not None:
+                paired_txn = txns_by_id.get(txn.transfer_pair_id)
+                if paired_txn is not None:
+                    paired_acct = accounts_by_id.get(paired_txn.account_id)
+            is_likely, suspected_cards = detect_likely_cc_payment_targets(txn, cc_accounts, paired_acct)
+            if is_likely:
+                unlinked_cc.append(
+                    UnlinkedCreditCardPaymentItem(
+                        txn_id=txn.txn_id,
+                        posted_date=txn.posted_date,
+                        funding_account_name=acct.name,
+                        merchant=txn.normalized_merchant,
+                        native_amount=txn.amount,
+                        currency=txn.currency,
+                        usd_amount=usd_amt,
+                        suspected_cards=suspected_cards,
+                    )
+                )
+
+        if eff.is_internal_transfer:
+            continue
         item = CategoryEvidenceItem(
             txn_id=txn.txn_id,
             posted_date=txn.posted_date,
             merchant=txn.normalized_merchant,
-            account_name=accounts_by_id[txn.account_id].name,
+            account_name=acct.name,
             native_amount=txn.amount,
             currency=txn.currency,
             usd_amount=usd_amt,
@@ -952,6 +1021,7 @@ def compute_needs_attention(
         ):
             low_conf.append(item)
 
+    unlinked_cc.sort(key=lambda x: (x.posted_date, x.txn_id))
     unmatched_cc = tuple(
         row
         for row in cc_payments
@@ -968,6 +1038,7 @@ def compute_needs_attention(
         low_confidence_txns=tuple(low_conf),
         uncategorized_txns=tuple(uncategorized),
         unmatched_cc_payments=unmatched_cc,
+        unlinked_cc_payments=tuple(unlinked_cc),
     )
 
 

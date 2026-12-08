@@ -2218,3 +2218,145 @@ def test_multi_section_csv_non_ticker_holdings_prior_date_grounding_and_pdf_reda
     assert "$1,075,500.00" in rep_md
     assert "`INSTL 500 INDEX TRUST`" in rep_md
     assert "`TARGET RETIRE 2035 TR`" in rep_md
+
+
+def test_unlinked_likely_credit_card_payments_missing_statement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Detect unlinked likely CC payments from a brokerage bill-pay account when a card statement is missing."""
+    data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
+    for prof_file in (data_dir / "config" / "csv_profiles").glob("*.yaml"):
+        prof_file.unlink()
+
+    write_yaml_atomic(
+        data_dir / "config" / "accounts.yaml",
+        AccountsConfig(
+            accounts=[
+                Account(
+                    account_id="fidelity_brokerage",
+                    name="Fidelity Brokerage",
+                    institution="Fidelity",
+                    type=AccountType.BROKERAGE,
+                    currency="USD",
+                    ownership={"alex": Decimal("0.5"), "jordan": Decimal("0.5")},
+                    default_member_attribution="shared",
+                ),
+                Account(
+                    account_id="sapphire_card",
+                    name="Chase Sapphire",
+                    institution="Chase",
+                    type=AccountType.CREDIT_CARD,
+                    currency="USD",
+                    ownership={"alex": Decimal("1.0")},
+                    default_member_attribution="alex",
+                ),
+                Account(
+                    account_id="citi_double_cash",
+                    name="Citi Double Cash",
+                    institution="Citi",
+                    type=AccountType.CREDIT_CARD,
+                    currency="USD",
+                    ownership={"alex": Decimal("0.5"), "jordan": Decimal("0.5")},
+                    default_member_attribution="shared",
+                ),
+            ]
+        ),
+    )
+
+    for pid, acct_id, pat, transfer_pats in (
+        ("fidelity_brokerage", "fidelity_brokerage", "fidelity_*.csv", ["REINVESTMENT MONEY MARKET"]),
+        ("sapphire_card", "sapphire_card", "sapphire_*.csv", []),
+        ("citi_double_cash", "citi_double_cash", "citi_*.csv", []),
+    ):
+        write_yaml_atomic(
+            data_dir / "config" / "csv_profiles" / f"{pid}.yaml",
+            CsvProfile(
+                profile_id=pid,
+                account_id=acct_id,
+                filename_patterns=[pat],
+                date_column="Date",
+                date_format="%Y-%m-%d",
+                description_column="Description",
+                amount_column="Amount",
+                opening_balance_column="Opening",
+                closing_balance_column="Closing",
+                transfer_row_patterns=transfer_pats,
+            ),
+        )
+
+    # Rule Citi autopay as Internal Transfer to prove missing statements are still caught even when hidden as transfer
+    assert (
+        run_cli(
+            [
+                "rule",
+                "add",
+                "--type",
+                "merchant_map",
+                "--pattern",
+                "CITI AUTOPAY",
+                "--category",
+                "internal_transfer",
+            ]
+        )
+        == 0
+    )
+
+    # 1. Ingest Chase Sapphire October statement (-$400), leaving Citi Double Cash statement missing
+    (data_dir / "inbox" / "sapphire_2026-10.csv").write_text(
+        "Date,Description,Amount,Opening,Closing\n2026-10-18,GROCERY MARKET,-400.00,0.00,-400.00\n",
+        encoding="utf-8",
+    )
+    # 2. Ingest Fidelity brokerage November bill-pay activity
+    (data_dir / "inbox" / "fidelity_2026-11.csv").write_text(
+        "Date,Description,Amount,Opening,Closing\n"
+        "2026-11-10,CHASE SAPPHIRE AUTOPAY,-400.00,50000.00,48550.00\n"
+        "2026-11-12,CITI AUTOPAY PAYMENT,-625.00,50000.00,48550.00\n"
+        "2026-11-14,AMEX EPAYMENT ACH PMT,-280.00,50000.00,48550.00\n"
+        "2026-11-15,CITY WATER BILL PAY,-95.00,50000.00,48550.00\n"
+        "2026-11-16,REINVESTMENT MONEY MARKET (SPAXX),-50.00,50000.00,48550.00\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["ingest"]) == 0
+
+    capsys.readouterr()
+    rep_before = data_dir / "reports" / "nov_missing_cc.md"
+    assert run_cli(["report", "--month", "2026-11", "--output", str(rep_before)]) == 0
+    term_before = capsys.readouterr().out
+    assert "2 unlinked likely CC payment(s)" in term_before
+
+    md_before = rep_before.read_text(encoding="utf-8")
+    section_hdr = "### Likely Credit Card Payments Missing a Matching Statement"
+    assert section_hdr in md_before
+    missing_section = md_before.split(section_hdr, 1)[1].split("### ", 1)[0]
+    assert "CITI AUTOPAY PAYMENT" in missing_section
+    assert "Citi Double Cash" in missing_section
+    assert "AMEX EPAYMENT ACH PMT" in missing_section
+    assert "Unconfigured / Unknown" in missing_section
+    assert "CHASE SAPPHIRE AUTOPAY" not in missing_section
+    assert "CITY WATER BILL PAY" not in missing_section
+    assert "REINVESTMENT MONEY MARKET" not in missing_section
+
+    # 3. Import the missing Citi Double Cash statement & silence the Amex payment via non-transfer override
+    (data_dir / "inbox" / "citi_2026-10.csv").write_text(
+        "Date,Description,Amount,Opening,Closing\n2026-10-20,AIRLINE TICKET,-625.00,0.00,-625.00\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["ingest"]) == 0
+
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    amex_txn = next(t for t in store.get_transactions() if "AMEX" in t.raw_description)
+    assert run_cli(["override", "set", amex_txn.txn_id, "--category", "utilities"]) == 0
+
+    capsys.readouterr()
+    rep_after = data_dir / "reports" / "nov_resolved_cc.md"
+    assert run_cli(["report", "--month", "2026-11", "--output", str(rep_after)]) == 0
+    term_after = capsys.readouterr().out
+    assert "unlinked likely CC payment(s)" not in term_after
+
+    md_after = rep_after.read_text(encoding="utf-8")
+    assert section_hdr not in md_after
+    assert "Citi Double Cash" in md_after
+    assert "Paid in Full" in md_after
+    assert run_cli(["validate"]) == 0
