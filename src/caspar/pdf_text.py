@@ -37,6 +37,26 @@ _TEXT_DMY_RE: Final[re.Pattern[str]] = re.compile(
     r"\.?,?\s+(\d{4})\b",
     re.IGNORECASE,
 )
+_HYPHEN_MDY_RE: Final[re.Pattern[str]] = re.compile(r"\b(\d{1,2})-(\d{1,2})-(\d{4})\b")
+_COLUMN_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r" {4,}")
+_SUMMARY_MONEY_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:[\$€£][ \t]*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?|\b(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2,6}\b)"
+)
+_SUMMARY_KEYWORD_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?<!\w)(?:401\(k\)|403\(b\))(?!\w)|"
+    r"\b(?:"
+    r"balance|beginning|previous|opening|ending|closing|total|subtotal|summary|overview|snapshot|"
+    r"net|change|value|"
+    r"credits?|debits?|deposits?|withdrawals?|payments?|purchases?|charges?|refunds?|fees?|"
+    r"interest|dividends?|gains?|losses?|income|distributions?|contributions?|transfers?|activity|cash|"
+    r"statement|period|billing|as\s+of|through|"
+    r"account|portfolio|checking|savings|brokerage|credit|card|loan|mortgage|"
+    r"ira|roth|401k|403b|529|hsa|retirement|plan|"
+    r"holdings|positions|securities|shares|market|equity|equities|etf|bonds?|funds?|"
+    r"currency|usd|eur|gbp|cad"
+    r")\b",
+    re.IGNORECASE,
+)
 
 _MONTH_MAP: Final[dict[str, int]] = {
     "jan": 1,
@@ -158,7 +178,7 @@ def _extract_grounding_dates(text: str) -> tuple[str, ...]:
                 found.add(parsed.isoformat())
 
     # Also catch hyphenated MM-DD-YYYY
-    for match in re.finditer(r"\b(\d{1,2})-(\d{1,2})-(\d{4})\b", text):
+    for match in _HYPHEN_MDY_RE.finditer(text):
         try:
             d = datetime.strptime(match.group(0), "%m-%d-%Y").date()
             found.add(d.isoformat())
@@ -166,6 +186,35 @@ def _extract_grounding_dates(text: str) -> tuple[str, ...]:
             pass
 
     return tuple(sorted(found))
+
+
+def _has_calendar_date(text: str) -> bool:
+    """Return True if text contains a recognized calendar date."""
+    return bool(
+        _ISO_DATE_RE.search(text)
+        or _SLASH_DATE_RE.search(text)
+        or _TEXT_MDY_RE.search(text)
+        or _TEXT_DMY_RE.search(text)
+        or _HYPHEN_MDY_RE.search(text)
+    )
+
+
+def _is_financial_summary_segment(segment: str) -> bool:
+    """Allowlist check for a horizontal text segment on a PDF summary page."""
+    return bool(_SUMMARY_MONEY_RE.search(segment) or _has_calendar_date(segment) or _SUMMARY_KEYWORD_RE.search(segment))
+
+
+def _filter_summary_text(page_text: str) -> str:
+    """Filter a PDF page's layout text through the financial-summary allowlist before redaction."""
+    kept_lines: list[str] = []
+    for raw_line in page_text.splitlines():
+        if not raw_line.strip():
+            continue
+        segments = [seg.strip() for seg in _COLUMN_SPLIT_RE.split(raw_line) if seg.strip()]
+        kept_segments = [seg for seg in segments if _is_financial_summary_segment(seg)]
+        if kept_segments:
+            kept_lines.append("    ".join(kept_segments))
+    return "\n".join(kept_lines)
 
 
 def extract_digital_pdf_text(
@@ -222,7 +271,12 @@ def extract_digital_pdf_text(
 
     formatted_pages = [f"--- PAGE {idx} ---\n{txt.rstrip()}" for idx, txt in enumerate(page_texts, start=1)]
     used = min(summary_pages, len(formatted_pages))
-    summary_text = "\n\n".join(formatted_pages[:used])
+    summary_chunks: list[str] = []
+    for idx, txt in enumerate(page_texts[:used], start=1):
+        filtered = _filter_summary_text(txt)
+        if filtered:
+            summary_chunks.append(f"--- PAGE {idx} ---\n{filtered}")
+    summary_text = "\n\n".join(summary_chunks)
     full_text = "\n\n".join(formatted_pages)
 
     return PdfTextExtraction(

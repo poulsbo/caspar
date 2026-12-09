@@ -807,12 +807,31 @@ def _build_minimal_pdf(
 
     stream_ops: list[str] = []
     if lines:
-        stream_ops.extend(["BT", "/F1 11 Tf", "72 740 Td", "15 TL"])
         for idx, line in enumerate(lines):
-            if idx > 0:
-                stream_ops.append("T*")
-            stream_ops.append(f"({_pdf_escape(line)}) Tj")
-        stream_ops.append("ET")
+            y_pos = 740 - idx * 15
+            if "\t" in line:
+                left, right = line.split("\t", 1)
+                stream_ops.extend(
+                    [
+                        "BT",
+                        "/F1 11 Tf",
+                        f"1 0 0 1 72 {y_pos} Tm",
+                        f"({_pdf_escape(left)}) Tj",
+                        f"1 0 0 1 320 {y_pos} Tm",
+                        f"({_pdf_escape(right)}) Tj",
+                        "ET",
+                    ]
+                )
+            else:
+                stream_ops.extend(
+                    [
+                        "BT",
+                        "/F1 11 Tf",
+                        f"1 0 0 1 72 {y_pos} Tm",
+                        f"({_pdf_escape(line)}) Tj",
+                        "ET",
+                    ]
+                )
     if rotated_lines:
         for idx, rline in enumerate(rotated_lines):
             x_pos = 540 - idx * 14
@@ -1950,6 +1969,7 @@ def test_multi_section_csv_non_ticker_holdings_prior_date_grounding_and_pdf_reda
     )
 
     # PDF with prior-period closing date ("Value on 09/30/2026"), full middle name ("Jordan Taylor Kim"),
+    # upright mailing/advisor/salutation blocks (including on a shared multi-column layout row),
     # and a 90-degree rotated envelope mailing address block that must be discarded before redaction.
     pdf_path = data_dir / "inbox" / "2026-10_Statement.pdf"
     pdf_path.write_bytes(
@@ -1958,7 +1978,11 @@ def test_multi_section_csv_non_ticker_holdings_prior_date_grounding_and_pdf_reda
                 "Acme Personal Investor Statement",
                 "Joint brokerage account XXXX2233",
                 "Alex M. Rivera & Jordan Taylor Kim",
-                "Value on 09/30/2026 $922,500.00",
+                "1234 Maple Lane",
+                "Seattle, WA 98101",
+                "Dear Valued Customer,",
+                "Your Financial Advisor: Bob Vance",
+                "999 Oak Boulevard\tValue on 09/30/2026 $922,500.00",
                 "Dividends, interest, and capital gains $2,500.00",
                 "Value on 10/31/2026 $925,000.00",
             ],
@@ -1969,7 +1993,8 @@ def test_multi_section_csv_non_ticker_holdings_prior_date_grounding_and_pdf_reda
         )
     )
 
-    # 1. Onboard start: verify zero PII leaks (middle name + rotated address), decimal preservation, & all 4 sections
+    # 1. Onboard start: verify zero PII leaks (middle name, upright/rotated addresses, unconfigured advisor,
+    #    multi-column left-hand address), decimal preservation, & all 4 sections
     onb_bundle = tmp_path / "onb_stacked.md"
     assert (
         run_cli(
@@ -2005,9 +2030,27 @@ def test_multi_section_csv_non_ticker_holdings_prior_date_grounding_and_pdf_reda
         == 0
     )
     onb_md = onb_bundle.read_text(encoding="utf-8")
-    # Zero leaks of full middle name, rotated street address (forward or reversed), or configured identifiers
-    for secret in ("Rivera", "Taylor", "Kim", "EVERGREEN", "NEERGREVE", "SPRINGFIELD", "99887", "88112233", "XXXX2233"):
+    # Zero leaks of full middle name, upright/rotated addresses, unconfigured advisor, or configured identifiers
+    for secret in (
+        "Rivera",
+        "Taylor",
+        "Kim",
+        "Maple Lane",
+        "98101",
+        "Dear Valued Customer",
+        "Bob Vance",
+        "Oak Boulevard",
+        "EVERGREEN",
+        "NEERGREVE",
+        "SPRINGFIELD",
+        "99887",
+        "88112233",
+        "XXXX2233",
+    ):
         assert secret not in onb_md
+    # Financial summary lines survive allowlist filtering intact
+    assert "Value on 09/30/2026 $922,500.00" in onb_md
+    assert "Value on 10/31/2026 $925,000.00" in onb_md
     # 6+ digit decimal amounts are preserved (not corrupted to NUM_XX.00), while standalone 6-digit IDs are redacted
     assert "900000.00" in onb_md
     assert "-300000.00" in onb_md
