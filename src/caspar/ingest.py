@@ -138,16 +138,19 @@ def build_paired_statement(
                 account,
                 allow_empty=True,
             )
-            for txn in act_parsed.transactions:
-                if summary.period_start <= txn.posted_date <= summary.period_end:
-                    txns.append(txn)
-                else:
-                    excluded_txns.append(txn)
-            if excluded_txns:
-                warnings.append(
-                    f"Period slicing ({activity_csv_path.name}): excluded {len(excluded_txns)} transaction(s) "
-                    f"outside [{summary.period_start}..{summary.period_end}]."
-                )
+            if activity_profile.slice_to_period:
+                for txn in act_parsed.transactions:
+                    if summary.period_start <= txn.posted_date <= summary.period_end:
+                        txns.append(txn)
+                    else:
+                        excluded_txns.append(txn)
+                if excluded_txns:
+                    warnings.append(
+                        f"Period slicing ({activity_csv_path.name}): excluded {len(excluded_txns)} transaction(s) "
+                        f"outside [{summary.period_start}..{summary.period_end}]."
+                    )
+            else:
+                txns.extend(act_parsed.transactions)
             if activity_csv_path.resolve() != positions_csv_path.resolve():
                 companion_files.append(
                     CompanionFile(
@@ -197,16 +200,19 @@ def build_paired_statement(
         else:
             parsed_csv = parse_csv_statement(csv_path, csv_profile, account, allow_empty=True)
             txns_in_period = []
-            for txn in parsed_csv.transactions:
-                if summary.period_start <= txn.posted_date <= summary.period_end:
-                    txns_in_period.append(txn)
-                else:
-                    excluded_txns.append(txn)
-            if excluded_txns:
-                warnings.append(
-                    f"Period slicing ({csv_path.name}): excluded {len(excluded_txns)} transaction(s) "
-                    f"outside [{summary.period_start}..{summary.period_end}]."
-                )
+            if csv_profile.slice_to_period:
+                for txn in parsed_csv.transactions:
+                    if summary.period_start <= txn.posted_date <= summary.period_end:
+                        txns_in_period.append(txn)
+                    else:
+                        excluded_txns.append(txn)
+                if excluded_txns:
+                    warnings.append(
+                        f"Period slicing ({csv_path.name}): excluded {len(excluded_txns)} transaction(s) "
+                        f"outside [{summary.period_start}..{summary.period_end}]."
+                    )
+            else:
+                txns_in_period.extend(parsed_csv.transactions)
             holdings_list = []
 
         companion_files.append(CompanionFile(path=f"{archive_prefix}/{pdf_path.name}", sha256=pdf_sha))
@@ -271,7 +277,7 @@ def validate_statement_for_commit(
     *,
     excluded_boundary_txns: Sequence[ParsedTransaction] = (),
     accept_mismatch: bool = False,
-    seen_acct_shas: set[tuple[str, str]] | None = None,
+    seen_acct_shas: set[tuple[str, str, date | None]] | None = None,
 ) -> tuple[Account, ReconciliationResult]:
     """Validate account, per-account SHA-256 uniqueness (DB + optional batch), and reconciliation before commit."""
     account_map = {a.account_id: a for a in config.accounts.accounts}
@@ -279,9 +285,11 @@ def validate_statement_for_commit(
         raise CasparError(f"Unknown account_id {parsed.account_id!r} for statement {parsed.source_file!r}")
     account = account_map[parsed.account_id]
 
-    primary_key = (parsed.account_id, parsed.file_sha256)
+    primary_is_pdf = parsed.source_format == SourceFormat.PDF_AI or parsed.source_file.lower().endswith(".pdf")
+    primary_period: date | None = None if primary_is_pdf else parsed.period_end
+    primary_key: tuple[str, str, date | None] = (parsed.account_id, parsed.file_sha256, primary_period)
     if (seen_acct_shas is not None and primary_key in seen_acct_shas) or store.has_statement_sha256(
-        parsed.file_sha256, account_id=parsed.account_id
+        parsed.file_sha256, account_id=parsed.account_id, period_end=primary_period
     ):
         raise CasparError(
             f"Duplicate statement rejected: {parsed.source_file!r} (sha256={parsed.file_sha256[:12]}...) "
@@ -291,9 +299,11 @@ def validate_statement_for_commit(
         seen_acct_shas.add(primary_key)
 
     for comp in parsed.companion_files:
-        comp_key = (parsed.account_id, comp.sha256)
+        comp_is_pdf = comp.path.lower().endswith(".pdf")
+        comp_period: date | None = None if comp_is_pdf else parsed.period_end
+        comp_key: tuple[str, str, date | None] = (parsed.account_id, comp.sha256, comp_period)
         if (seen_acct_shas is not None and comp_key in seen_acct_shas) or store.has_statement_sha256(
-            comp.sha256, account_id=parsed.account_id
+            comp.sha256, account_id=parsed.account_id, period_end=comp_period
         ):
             raise CasparError(
                 f"Duplicate companion file rejected: {comp.path!r} (sha256={comp.sha256[:12]}...) "
@@ -473,18 +483,23 @@ def commit_parsed_statement(
             if ai_job_id_to_commit is not None and ai_job_type is not None:
                 store.record_committed_ai_job(conn, ai_job_id_to_commit, ai_job_type, now)
 
+        archive_root = (data_dir / "archive").resolve()
         dest_dir = data_dir / "archive" / parsed.period_end.strftime("%Y-%m")
         if source_path is not None and source_path.exists():
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / source_path.name
-            if source_path.resolve() != dest.resolve():
-                shutil.move(str(source_path), str(dest))
+            resolved_src = source_path.resolve()
+            if not resolved_src.is_relative_to(archive_root):
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = dest_dir / source_path.name
+                if resolved_src != dest.resolve():
+                    shutil.move(str(source_path), str(dest))
         for comp_path in companion_paths:
             if comp_path.exists():
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                comp_dest = dest_dir / comp_path.name
-                if comp_path.resolve() != comp_dest.resolve():
-                    shutil.move(str(comp_path), str(comp_dest))
+                resolved_comp = comp_path.resolve()
+                if not resolved_comp.is_relative_to(archive_root):
+                    dest_dir.mkdir(parents=True, exist_ok=True)
+                    comp_dest = dest_dir / comp_path.name
+                    if resolved_comp != comp_dest.resolve():
+                        shutil.move(str(comp_path), str(comp_dest))
 
     return StatementCommitSummary(
         statement_id=statement_id,
@@ -690,7 +705,7 @@ def ingest_path(
 
     # Stage & pre-validate all parsed statements before committing any slice so failures leave zero partial writes
     staged_batches: list[tuple[Path, list[ParsedStatement]]] = []
-    seen_acct_shas: set[tuple[str, str]] = set()
+    seen_acct_shas: set[tuple[str, str, date | None]] = set()
     target_acct_opt = acct_map[explicit_account_id] if explicit_account_id is not None else None
     for file_path in files:
         if file_path.suffix.lower() != ".csv":

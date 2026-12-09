@@ -524,6 +524,7 @@ class CsvProfile(StrictModel):
     date_column: str | None = None
     date_format: str = "%Y-%m-%d"
     date_extract_regex: str | None = None
+    slice_to_period: bool = True
     description_column: str | None = None
     amount_column: str | None = None
     negate_amount: bool = False
@@ -758,6 +759,7 @@ class OnboardCsvProfileProposal(StrictModel):
     date_column: str | None = None
     date_format: str = "%Y-%m-%d"
     date_extract_regex: str | None = None
+    slice_to_period: bool = True
     description_column: str | None = None
     amount_column: str | None = None
     negate_amount: bool = False

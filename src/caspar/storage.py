@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS statements (
     reconciliation_delta TEXT NOT NULL,
     provenance TEXT NOT NULL,
     ingested_at TEXT NOT NULL,
-    UNIQUE(account_id, file_sha256)
+    UNIQUE(account_id, file_sha256, period_end)
 );
 
 CREATE TABLE IF NOT EXISTS balances (
@@ -377,19 +377,38 @@ class LedgerStore:
             conn.close()
         return issues
 
-    def has_statement_sha256(self, file_sha256: str, *, account_id: str) -> bool:
+    def has_statement_sha256(
+        self,
+        file_sha256: str,
+        *,
+        account_id: str,
+        period_end: date | None = None,
+    ) -> bool:
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT 1 FROM statements WHERE account_id = ? AND file_sha256 = ?",
-                (account_id, file_sha256),
-            ).fetchone()
-            if row is not None:
-                return True
-            comp_rows = conn.execute(
-                "SELECT companion_files_json FROM statements WHERE account_id = ?",
-                (account_id,),
-            ).fetchall()
+            if period_end is None:
+                row = conn.execute(
+                    "SELECT 1 FROM statements WHERE account_id = ? AND file_sha256 = ?",
+                    (account_id, file_sha256),
+                ).fetchone()
+                if row is not None:
+                    return True
+                comp_rows = conn.execute(
+                    "SELECT companion_files_json FROM statements WHERE account_id = ?",
+                    (account_id,),
+                ).fetchall()
+            else:
+                period_iso = period_end.isoformat()
+                row = conn.execute(
+                    "SELECT 1 FROM statements WHERE account_id = ? AND file_sha256 = ? AND period_end = ?",
+                    (account_id, file_sha256, period_iso),
+                ).fetchone()
+                if row is not None:
+                    return True
+                comp_rows = conn.execute(
+                    "SELECT companion_files_json FROM statements WHERE account_id = ? AND period_end = ?",
+                    (account_id, period_iso),
+                ).fetchall()
             for comp_row in comp_rows:
                 raw_json = _opt_str(comp_row, "companion_files_json") or "[]"
                 if file_sha256 in raw_json:

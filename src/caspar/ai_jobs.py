@@ -1169,7 +1169,7 @@ def _import_extract(
         )
 
     # Pre-check every statement's dedup (DB + in-batch) and reconciliation before writing anything
-    seen_acct_shas: set[tuple[str, str]] = set()
+    seen_acct_shas: set[tuple[str, str, date | None]] = set()
     for bundle in staged:
         validate_statement_for_commit(
             bundle.statement,

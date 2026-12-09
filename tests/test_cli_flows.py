@@ -2193,8 +2193,9 @@ def test_multi_section_csv_non_ticker_holdings_prior_date_grounding_and_pdf_reda
     assert sum((h.market_value for h in plan_holdings), Decimal("0")) == Decimal("150500.00")
 
     # 6. Zero-AI paired manual ingest also auto-selects dual-table CSV via --csv --pdf --account --dry-run
+    assert archived_csv.exists()
     copy_csv = tmp_path / "Brokerage_and_Plan_2026-11-30_copy.csv"
-    copy_csv.write_bytes((data_dir / "archive" / "2026-11" / stacked_csv.name).read_bytes())
+    copy_csv.write_bytes(archived_csv.read_bytes())
     # Distinct SHA-256 via trailing newline so dry-run reaches full reconciliation
     copy_csv.write_text(copy_csv.read_text(encoding="utf-8") + "\n", encoding="utf-8")
     copy_pdf = tmp_path / "2026-10_Statement_copy.pdf"
@@ -2369,4 +2370,357 @@ def test_unlinked_likely_credit_card_payments_missing_statement(
     assert section_hdr not in md_after
     assert "Citi Double Cash" in md_after
     assert "Paid in Full" in md_after
+    assert run_cli(["validate"]) == 0
+
+
+def test_statement_scoped_csv_refund_autopay_suspected_card_and_csv_reuse(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify slice_to_period=false, multi-refund CC AutoPay, (Cash) tag filtering, CSV reuse, and diagnostics."""
+    xdg_dir = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.delenv("CASPAR_DATA_DIR", raising=False)
+    data_dir = tmp_path / "ws"
+    assert run_cli(["init", str(data_dir)]) == 0
+    write_yaml_atomic(
+        data_dir / "config" / "household.yaml",
+        HouseholdConfig(
+            reporting_currency="USD",
+            members=[HouseholdMember(member_id="alex", name="Alex Rivera", role=MemberRole.ADULT)],
+        ),
+    )
+
+    # 1. Defect 1: Onboard statement-scoped credit card CSV with Transaction Date 2 days before period_start
+    citi_oct_csv = data_dir / "inbox" / "Statement closed Oct 26, 2026.CSV"
+    citi_oct_csv.write_text(
+        "Status,Date,Description,Debit,Credit\n"
+        "Cleared,10/20/2026,GROCERY MARKET,997.00,\n"
+        "Cleared,09/23/2026,MTA*NYCT PAYGO,3.00,\n",
+        encoding="utf-8",
+    )
+    citi_oct_pdf = data_dir / "inbox" / "October 26.pdf"
+    citi_oct_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Citi Double Cash Card  Account ending in 1863",
+                "Billing Period: 09/25/26-10/26/26",
+                "Previous balance $0.00",
+                "New balance $1,000.00",
+            ]
+        )
+    )
+    onb_bundle = tmp_path / "onb_citi.md"
+    assert (
+        run_cli(
+            [
+                "onboard",
+                "start",
+                "--account-id",
+                "citi_double_cash",
+                "--name",
+                "Citi Double Cash",
+                "--institution",
+                "Citi",
+                "--type",
+                "credit_card",
+                "--currency",
+                "USD",
+                "--ownership",
+                "alex=1.0",
+                "--default-member",
+                "alex",
+                "--identifier",
+                "1863",
+                "--csv",
+                str(citi_oct_csv),
+                "--pdf",
+                str(citi_oct_pdf),
+                "--output",
+                str(onb_bundle),
+            ]
+        )
+        == 0
+    )
+    onb_md = onb_bundle.read_text(encoding="utf-8")
+    assert "slice_to_period" in onb_md
+    onb_payload = json.loads([b.split("```", 1)[0].strip() for b in onb_md.split("```json\n")[1:]][-1])
+    onb_res = tmp_path / "onb_citi_res.json"
+    onb_res.write_text(
+        json.dumps(
+            {
+                "job_id": str(onb_payload["job_id"]),
+                "job_type": "onboard_account",
+                "account_token": str(onb_payload["account"]["account_token"]),
+                "csv_profiles": [
+                    {
+                        "csv_alias": "transactions_csv",
+                        "profile_id": "citi_double_cash_csv",
+                        "kind": "transactions",
+                        "filename_patterns": ["Statement closed *.CSV"],
+                        "date_column": "Date",
+                        "date_format": "%m/%d/%Y",
+                        "slice_to_period": False,
+                        "description_column": "Description",
+                        "debit_column": "Debit",
+                        "credit_column": "Credit",
+                    }
+                ],
+                "pdf_summary": {
+                    "period_start": "2026-09-25",
+                    "period_end": "2026-10-26",
+                    "currency": "USD",
+                    "opening_balance": "0.00",
+                    "closing_balance": "-1000.00",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["onboard", "finish", str(onb_res), "--csv", str(citi_oct_csv), "--pdf", str(citi_oct_pdf)]) == 0
+
+    # Paired ingest of Citi Oct + Nov (Nov has TWO post-close refunds reducing AutoPay from $1000 to $820.74)
+    assert (
+        run_cli(
+            [
+                "ingest",
+                "--csv",
+                str(citi_oct_csv),
+                "--pdf",
+                str(citi_oct_pdf),
+                "--period",
+                "2026-09-25..2026-10-26",
+                "--opening",
+                "0.00",
+                "--closing",
+                "-1000.00",
+            ]
+        )
+        == 0
+    )
+    citi_nov_csv = data_dir / "inbox" / "Statement closed Nov 25, 2026.CSV"
+    citi_nov_csv.write_text(
+        "Status,Date,Description,Debit,Credit\n"
+        "Cleared,11/22/2026,AUTOPAY AUTO-PMT,,-820.74\n"
+        "Cleared,11/10/2026,MERCHANT REFUND TWO,,-59.26\n"
+        "Cleared,11/06/2026,MERCHANT REFUND ONE,,-120.00\n"
+        "Cleared,10/26/2026,LATE POST PURCHASE,250.00,\n",
+        encoding="utf-8",
+    )
+    citi_nov_pdf = data_dir / "inbox" / "November 25.pdf"
+    citi_nov_pdf.write_bytes(
+        _build_minimal_pdf(["Billing Period: 10/27/26-11/25/26", "Previous $1,000.00", "New $250.00"])
+    )
+    assert (
+        run_cli(
+            [
+                "ingest",
+                "--csv",
+                str(citi_nov_csv),
+                "--pdf",
+                str(citi_nov_pdf),
+                "--period",
+                "2026-10-27..2026-11-25",
+                "--opening",
+                "-1000.00",
+                "--closing",
+                "-250.00",
+            ]
+        )
+        == 0
+    )
+
+    # 2. Defect 4a + Defect 2 + Defect 3: Add Fidelity checking account, reuse ONE multi-month CSV across Oct & Nov PDFs
+    existing_accts = AccountsConfig.model_validate(
+        yaml.safe_load((data_dir / "config" / "accounts.yaml").read_text(encoding="utf-8"))
+    )
+    accounts_cfg = AccountsConfig(
+        accounts=[
+            *existing_accts.accounts,
+            Account(
+                account_id="fid_cash",
+                name="Fidelity Joint Cash",
+                institution="Fidelity",
+                type=AccountType.CHECKING,
+                account_identifiers=["X65144398"],
+                currency="USD",
+                ownership={"alex": Decimal("1.0")},
+                default_member_attribution="alex",
+            ),
+        ]
+    )
+    write_yaml_atomic(data_dir / "config" / "accounts.yaml", accounts_cfg)
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "fid_activity.yaml",
+        CsvProfile(
+            profile_id="fid_activity",
+            kind=CsvProfileKind.TRANSACTIONS,
+            account_id="fid_cash",
+            filename_patterns=["Accounts_History_*.csv"],
+            date_column="Date",
+            date_format="%Y-%m-%d",
+            description_column="Description",
+            amount_column="Amount",
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "fid_positions.yaml",
+        CsvProfile(
+            profile_id="fid_positions",
+            kind=CsvProfileKind.HOLDINGS,
+            account_id="fid_cash",
+            filename_patterns=["Portfolio_Positions_*.csv"],
+            symbol_column="Symbol",
+            name_column="Description",
+            quantity_column="Quantity",
+            unit_price_column="Price",
+            market_value_column="Value",
+            cash_row_patterns=["SPAXX"],
+        ),
+    )
+
+    # Single multi-month CSV covering Oct & Nov (reused across two distinct monthly PDFs!)
+    fid_multi_csv = data_dir / "inbox" / "Accounts_History_Q4.csv"
+    fid_multi_csv.write_text(
+        "Date,Description,Amount\n"
+        "2026-10-15,DIRECT DEPOSIT PAYROLL (Cash),5000.00\n"
+        "2026-11-02,DIRECT DEBIT CAPITAL ONE CRCARDPMT (Cash),-500.00\n"
+        "2026-11-06,DIRECT DEBIT ALLIANT VISA PPAYMENT (Cash),-27.00\n"
+        "2026-11-06,DIRECT DEBIT TARGET CARD SRPAYMENT (Cash),-17.68\n"
+        "2026-11-12,DIRECT DEBIT AMZ_STORECRD_PPAYMENT (Cash),-384.49\n"
+        "2026-11-23,DIRECT DEBIT CITI AUTOPAY PAYMENT (Cash),-820.74\n"
+        "2026-11-24,DIRECT DEBIT VERIZON PAYMENTREC (Cash),-95.47\n",
+        encoding="utf-8",
+    )
+    fid_oct_pdf = data_dir / "inbox" / "2026-10.pdf"
+    fid_nov_pdf = data_dir / "inbox" / "2026-11.pdf"
+    fid_oct_pdf.write_bytes(
+        _build_minimal_pdf(["October 1, 2026 - October 31, 2026", "Beginning $10,000.00 Ending $15,000.00"])
+    )
+    fid_nov_pdf.write_bytes(
+        _build_minimal_pdf(["November 1, 2026 - November 30, 2026", "Beginning $15,000.00 Ending $13,154.62"])
+    )
+
+    assert (
+        run_cli(
+            [
+                "ingest",
+                "--csv",
+                str(fid_multi_csv),
+                "--pdf",
+                str(fid_oct_pdf),
+                "--period",
+                "2026-10-01..2026-10-31",
+                "--opening",
+                "10000.00",
+                "--closing",
+                "15000.00",
+            ]
+        )
+        == 0
+    )
+    archived_multi_csv = data_dir / "archive" / "2026-10" / fid_multi_csv.name
+    assert archived_multi_csv.exists()
+
+    # Reuse the EXACT SAME archived multi-month CSV with 2026-11.pdf -> succeeds cleanly and stays in archive/2026-10!
+    assert (
+        run_cli(
+            [
+                "ingest",
+                "--csv",
+                str(archived_multi_csv),
+                "--pdf",
+                str(fid_nov_pdf),
+                "--period",
+                "2026-11-01..2026-11-30",
+                "--opening",
+                "15000.00",
+                "--closing",
+                "13154.62",
+            ]
+        )
+        == 0
+    )
+    assert archived_multi_csv.exists()
+
+    # Re-ingesting the same PDF for the same account MUST still fail cleanly
+    dup_pdf_copy = tmp_path / "2026-11_dup.pdf"
+    dup_pdf_copy.write_bytes((data_dir / "archive" / "2026-11" / fid_nov_pdf.name).read_bytes())
+    assert (
+        run_cli(
+            [
+                "ingest",
+                "--csv",
+                str(archived_multi_csv),
+                "--pdf",
+                str(dup_pdf_copy),
+                "--period",
+                "2026-11-01..2026-11-30",
+                "--opening",
+                "15000.00",
+                "--closing",
+                "13154.62",
+            ]
+        )
+        == 1
+    )
+
+    # 3. Defect 4c: Standalone mid-month positions CSV inside 2026-11 produces ZERO continuity warnings
+    pos_csv = data_dir / "inbox" / "Portfolio_Positions_Nov-30-2026.csv"
+    pos_csv.write_text("Symbol,Description,Quantity,Price,Value\nSPAXX**,MONEY MARKET,,,13000.00\n", encoding="utf-8")
+    capsys.readouterr()
+    assert run_cli(["ingest", str(pos_csv), "--as-of", "2026-11-27"]) == 0
+    pos_out = capsys.readouterr().out
+    assert "Continuity warning" not in pos_out
+
+    # 4. Verify report: multi-refund AutoPay is Paid in Full, Verizon NOT flagged, unconfigured cards NOT blamed on Citi
+    rep_nov = data_dir / "reports" / "nov_fixes.md"
+    assert run_cli(["report", "--month", "2026-11", "--output", str(rep_nov)]) == 0
+    md = rep_nov.read_text(encoding="utf-8")
+
+    cc_pay_section = md.split("### Credit Card Statement Payments", 1)[1].split("### ", 1)[0]
+    assert "2026-10-26" in cc_pay_section
+    assert "Paid in Full" in cc_pay_section
+
+    missing_section = md.split("### Likely Credit Card Payments Missing a Matching Statement", 1)[1].split("### ", 1)[0]
+    assert "VERIZON PAYMENTREC" not in missing_section
+    assert "CITI AUTOPAY PAYMENT" not in missing_section
+    assert "Citi Double Cash" not in missing_section
+    for expected_merchant in (
+        "CAPITAL ONE CRCARDPMT",
+        "ALLIANT VISA PPAYMENT",
+        "TARGET CARD SRPAYMENT",
+        "AMZ_STORECRD_PPAYMENT",
+    ):
+        assert expected_merchant in missing_section
+    assert "Unconfigured / Unknown" in missing_section
+
+    # 5. Defect 4c: Capped mismatch diagnostics when >5 rows share |delta|
+    bad_csv = data_dir / "inbox" / "Statement closed Dec 25, 2026.CSV"
+    bad_rows = "\n".join(f"Cleared,12/0{i}/2026,MTA*NYCT PAYGO,3.00," for i in range(1, 9))
+    bad_csv.write_text(f"Status,Date,Description,Debit,Credit\n{bad_rows}\n", encoding="utf-8")
+    bad_pdf = data_dir / "inbox" / "December 25.pdf"
+    bad_pdf.write_bytes(_build_minimal_pdf(["Billing Period: 11/26/26-12/25/26"]))
+    capsys.readouterr()
+    assert (
+        run_cli(
+            [
+                "ingest",
+                "--csv",
+                str(bad_csv),
+                "--pdf",
+                str(bad_pdf),
+                "--period",
+                "2026-11-26..2026-12-25",
+                "--opening",
+                "-250.00",
+                "--closing",
+                "-277.00",
+            ]
+        )
+        == 1
+    )
+    err_out = capsys.readouterr().err
+    assert "... and 3 more row(s) matching |delta| (3.00)." in err_out
     assert run_cli(["validate"]) == 0

@@ -336,22 +336,33 @@ def _diagnose_bank_mismatch(
             "(check `negate_amount` in CSV profile)."
         )
 
-    # Diagnostic 1b: Single-row sign inversion
+    # Diagnostic 1b: Single-row sign inversion (capped to keep output readable)
+    max_row_findings = 5
     half_delta = delta / Decimal("2")
+    sign_matches: list[str] = []
     for idx, txn in enumerate(statement.transactions, start=1):
         if abs(txn.amount + half_delta) <= BANK_RECON_TOLERANCE:
-            findings.append(
+            sign_matches.append(
                 f"Single-row sign inversion candidate (row #{idx}, {txn.posted_date}, "
                 f"{txn.raw_description!r}, amount={txn.amount}): flipping sign resolves delta."
             )
+    findings.extend(sign_matches[:max_row_findings])
+    if len(sign_matches) > max_row_findings:
+        findings.append(
+            f"... and {len(sign_matches) - max_row_findings} more row(s) matching single-row sign inversion."
+        )
 
-    # Diagnostic 2: Single missing / duplicate / subtotal row matching |delta|
+    # Diagnostic 2: Single missing / duplicate / subtotal row matching |delta| (capped)
+    delta_matches: list[str] = []
     for idx, txn in enumerate(statement.transactions, start=1):
         if abs(abs(txn.amount) - abs(delta)) <= BANK_RECON_TOLERANCE:
-            findings.append(
+            delta_matches.append(
                 f"Row #{idx} ({txn.posted_date}, {txn.raw_description!r}, amount={txn.amount}) "
                 f"matches |delta| ({abs(delta)}) — check for duplicate or spurious subtotal row."
             )
+    findings.extend(delta_matches[:max_row_findings])
+    if len(delta_matches) > max_row_findings:
+        findings.append(f"... and {len(delta_matches) - max_row_findings} more row(s) matching |delta| ({abs(delta)}).")
 
     # Diagnostic 3: Date-boundary cutoff check (+-3 days around period_start / period_end)
     near_excluded = [
@@ -396,6 +407,7 @@ def check_continuity_warnings(
 ) -> list[str]:
     """Emit non-blocking continuity warnings against adjacent committed statements (supports out-of-order loads)."""
     warnings: list[str] = []
+    is_point_in_time = statement.opening_balance is None and statement.period_start == statement.period_end
 
     if statement.opening_balance is not None:
         earlier = [
@@ -404,6 +416,11 @@ def check_continuity_warnings(
             if s.account_id == statement.account_id
             and s.period_end < statement.period_end
             and s.closing_balance is not None
+            and not (
+                s.opening_balance is None
+                and s.period_start == s.period_end
+                and statement.period_start <= s.period_end < statement.period_end
+            )
         ]
         if earlier:
             prev = max(earlier, key=lambda s: s.period_end)
@@ -423,6 +440,7 @@ def check_continuity_warnings(
             if s.account_id == statement.account_id
             and s.period_end > statement.period_end
             and s.opening_balance is not None
+            and not (is_point_in_time and s.period_start <= statement.period_end < s.period_end)
         ]
         if later:
             nxt = min(later, key=lambda s: s.period_end)
@@ -654,6 +672,7 @@ _CC_EXPLICIT_PHRASES: Final[tuple[str, ...]] = (
     "credit card",
     "credit crd",
     "crcard",
+    "storecrd",
     "cardmember",
     "card pay",
     "card pmt",
@@ -661,13 +680,45 @@ _CC_EXPLICIT_PHRASES: Final[tuple[str, ...]] = (
     "card svcs",
     "citicards",
     "barclaycard",
+    "applecard",
 )
 _CC_KNOWN_ISSUER_PATTERN: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:amex|american express|discover|capital one|apple card|chase|citi|barclay|synchrony|elan|sapphire|freedom)\b"
+    r"\b(?:amex|american express|discover|capital one|apple card|applecard|chase|citi|barclay|synchrony|elan|"
+    r"sapphire|freedom|visa|mastercard|target card|alliant)\b"
 )
 _ACH_WORD_PATTERN: Final[re.Pattern[str]] = re.compile(r"\bach\b")
+_BROKERAGE_SETTLEMENT_TAG_PATTERN: Final[re.Pattern[str]] = re.compile(r"\s*\((?:cash|margin)\)\s*$")
 _CC_HINT_STOPWORDS: Final[frozenset[str]] = frozenset(
-    {"bank", "card", "credit", "account", "joint", "reserve", "checking", "savings", "personal", "business"}
+    {
+        "bank",
+        "card",
+        "credit",
+        "account",
+        "joint",
+        "reserve",
+        "checking",
+        "savings",
+        "personal",
+        "business",
+        "cash",
+        "cashback",
+        "double",
+        "rewards",
+        "gold",
+        "platinum",
+        "preferred",
+        "unlimited",
+        "select",
+        "plus",
+        "blue",
+        "everyday",
+        "margin",
+        "payment",
+        "autopay",
+        "store",
+        "visa",
+        "mastercard",
+    }
 )
 FUNDING_ACCOUNT_TYPES: Final[frozenset[AccountType]] = frozenset(
     {AccountType.CHECKING, AccountType.SAVINGS, AccountType.BROKERAGE}
@@ -675,12 +726,20 @@ FUNDING_ACCOUNT_TYPES: Final[frozenset[AccountType]] = frozenset(
 _FUNDING_ACCOUNT_TYPES: Final[frozenset[AccountType]] = FUNDING_ACCOUNT_TYPES
 
 
+def _clean_cc_haystack(text: str) -> str:
+    return _BROKERAGE_SETTLEMENT_TAG_PATTERN.sub("", text.strip().lower())
+
+
 def _matches_cc_account(haystack: str, cc_account: Account) -> bool:
     """Return True if haystack references cc_account by institution/name token or identifier."""
+    clean_haystack = _clean_cc_haystack(haystack)
     acct_tokens = re.findall(r"[a-z0-9]{4,}", f"{cc_account.institution} {cc_account.name}".lower())
-    if any(tok not in _CC_HINT_STOPWORDS and tok in haystack for tok in acct_tokens):
-        return True
-    norm_haystack = re.sub(r"[^a-z0-9]", "", haystack)
+    for tok in acct_tokens:
+        if tok in _CC_HINT_STOPWORDS:
+            continue
+        if re.search(rf"\b{re.escape(tok)}\b", clean_haystack):
+            return True
+    norm_haystack = re.sub(r"[^a-z0-9]", "", clean_haystack)
     for ident in cc_account.account_identifiers:
         norm_ident = re.sub(r"[^a-z0-9]", "", ident.lower())
         if len(norm_ident) >= 4 and norm_ident in norm_haystack:
@@ -692,7 +751,7 @@ def _has_cc_payment_hint(txn: TransactionRecord, cc_account: Account) -> bool:
     """Return True if a transaction looks like a payment toward cc_account."""
     if txn.is_internal_transfer or txn.auto_category_id == "internal_transfer":
         return True
-    haystack = f"{txn.normalized_merchant} {txn.raw_description}".lower()
+    haystack = f"{_clean_cc_haystack(txn.normalized_merchant)} {_clean_cc_haystack(txn.raw_description)}"
     if any(kw in haystack for kw in _CC_PAYMENT_KEYWORDS):
         return True
     return _matches_cc_account(haystack, cc_account)
@@ -712,7 +771,7 @@ def detect_likely_cc_payment_targets(
             return True, (paired_account.name,)
         return False, ()
 
-    haystack = f"{txn.normalized_merchant} {txn.raw_description}".lower()
+    haystack = f"{_clean_cc_haystack(txn.normalized_merchant)} {_clean_cc_haystack(txn.raw_description)}"
     matched_cards = tuple(cc.name for cc in cc_accounts if _matches_cc_account(haystack, cc))
     has_explicit_phrase = any(phrase in haystack for phrase in _CC_EXPLICIT_PHRASES)
     has_payment_kw = any(kw in haystack for kw in _CC_PAYMENT_KEYWORDS) or bool(_ACH_WORD_PATTERN.search(haystack))
@@ -721,6 +780,69 @@ def detect_likely_cc_payment_targets(
     if has_explicit_phrase or (has_payment_kw and (bool(matched_cards) or has_known_issuer)):
         return True, matched_cards
     return False, ()
+
+
+def find_post_close_credit_adjustment(
+    stmt: StatementRecord,
+    max_payment_date: date,
+    target_adjustment: Decimal,
+    transactions: Sequence[TransactionRecord],
+    *,
+    excluded_txn_ids: frozenset[str] = frozenset(),
+    tolerance: Decimal = BANK_RECON_TOLERANCE,
+) -> tuple[Decimal, int] | None:
+    """Match post-close non-payment credit/refund inflows on a credit card summing to target_adjustment.
+
+    Supports single or multiple refunds, testing:
+    1. All non-payment credits in (period_end, max_payment_date],
+    2. All non-payment credits in (period_end, max_payment_date - 1 day] (issuer AutoPay cutoff timing),
+    3. A unique non-empty subset when <= 8 candidate credits exist.
+    Returns (credit_sum, credit_count) on a unique match, else None.
+    """
+    if target_adjustment <= tolerance:
+        return None
+    credits = [
+        t
+        for t in transactions
+        if t.account_id == stmt.account_id
+        and t.statement_id != stmt.statement_id
+        and t.txn_id not in excluded_txn_ids
+        and t.amount > Decimal("0")
+        and t.currency == stmt.currency
+        and t.transfer_pair_id is None
+        and not t.is_internal_transfer
+        and stmt.period_end < t.posted_date <= max_payment_date
+        and not any(
+            kw in f"{t.normalized_merchant} {t.raw_description}".lower()
+            for kw in ("autopay", "payment", "pmt", "epay", "bill pay", "pay off")
+        )
+    ]
+    if not credits:
+        return None
+
+    all_sum = sum((c.amount for c in credits), Decimal("0"))
+    if abs(all_sum - target_adjustment) <= tolerance:
+        return all_sum, len(credits)
+
+    cutoff_day = max_payment_date - timedelta(days=1)
+    prior_credits = [c for c in credits if c.posted_date <= cutoff_day]
+    if prior_credits and len(prior_credits) < len(credits):
+        prior_sum = sum((c.amount for c in prior_credits), Decimal("0"))
+        if abs(prior_sum - target_adjustment) <= tolerance:
+            return prior_sum, len(prior_credits)
+
+    if len(credits) <= 8:
+        subset_matches: list[tuple[Decimal, int]] = []
+        for k in range(1, len(credits) + 1):
+            for combo in itertools.combinations(credits, k):
+                combo_sum = sum((c.amount for c in combo), Decimal("0"))
+                if abs(combo_sum - target_adjustment) <= tolerance:
+                    subset_matches.append((combo_sum, k))
+                    if len(subset_matches) > 1:
+                        return None
+        if len(subset_matches) == 1:
+            return subset_matches[0]
+    return None
 
 
 def _find_unique_exact_subset(
@@ -850,6 +972,7 @@ def reconcile_credit_card_payments(
         # Tier 1: Transfer-paired funding-account outflows whose paired leg is a post-close inflow on this card
         tier1_native: list[tuple[TransactionRecord, Decimal]] = []
         tier1_usd: list[tuple[TransactionRecord, Decimal]] = []
+        tier1_cc_dates: dict[str, date] = {}
         for txn in transactions:
             if txn.txn_id in used_txn_ids or txn.amount >= Decimal("0"):
                 continue
@@ -871,16 +994,39 @@ def reconcile_credit_card_payments(
             if not in_window:
                 continue
             amt = _txn_amount_for_stmt(txn, stmt)
+            tier1_cc_dates[txn.txn_id] = max(cc_leg.posted_date, txn.posted_date)
             if txn.currency == stmt.currency:
                 tier1_native.append((txn, amt))
             else:
                 tier1_usd.append((txn, amt))
 
         matched: list[TransactionRecord] | None = None
+        auto_notes: str | None = None
         if tier1_native:
             matched = _find_unique_exact_subset(tier1_native, due_native, BANK_RECON_TOLERANCE)
         if matched is None and tier1_usd:
             matched = _find_unique_exact_subset(tier1_usd, due_usd, max(Decimal("0.05"), Decimal("0.005") * due_usd))
+
+        # Tier 1b: Refund-adjusted AutoPay (unique Tier 1 transfer-paired payment + post-close card credits == due)
+        if matched is None and tier1_native:
+            refund_candidates: list[tuple[TransactionRecord, Decimal, int]] = []
+            for txn, amt in tier1_native:
+                shortfall = due_native - amt
+                if shortfall <= BANK_RECON_TOLERANCE:
+                    continue
+                adj = find_post_close_credit_adjustment(
+                    stmt,
+                    tier1_cc_dates[txn.txn_id],
+                    shortfall,
+                    transactions,
+                    excluded_txn_ids=frozenset(used_txn_ids),
+                )
+                if adj is not None:
+                    refund_candidates.append((txn, adj[0], adj[1]))
+            if len(refund_candidates) == 1:
+                best_txn, adj_sum, adj_cnt = refund_candidates[0]
+                matched = [best_txn]
+                auto_notes = f"AutoPay reduced by {adj_sum:.2f} {stmt.currency} ({adj_cnt} post-close credit(s))"
 
         # Tier 2: Hinted unpaired funding-account outflows (e.g. next card statement not yet imported)
         if matched is None:
@@ -943,7 +1089,7 @@ def reconcile_credit_card_payments(
                         statement_id=stmt.statement_id,
                         txn_id=txn.txn_id,
                         source=StatementPaymentLinkSource.AUTO,
-                        notes=None,
+                        notes=auto_notes,
                         linked_at=now,
                     )
                 )

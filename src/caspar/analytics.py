@@ -36,6 +36,7 @@ from caspar.reconcile import (
     build_life_event_txn_index,
     convert_to_usd,
     detect_likely_cc_payment_targets,
+    find_post_close_credit_adjustment,
     get_fx_rate_to_usd,
     resolve_effective_classification,
 )
@@ -887,7 +888,29 @@ def compute_credit_card_payments(
             if abs(delta) <= BANK_RECON_TOLERANCE:
                 status = StatementPaymentStatus.PAID_IN_FULL
             elif delta > BANK_RECON_TOLERANCE:
-                status = StatementPaymentStatus.PARTIAL
+                max_pay_date = max(t.posted_date for t in linked_txns)
+                for linked_t in linked_txns:
+                    if linked_t.transfer_pair_id is not None:
+                        paired_t = txns_by_id.get(linked_t.transfer_pair_id)
+                        if paired_t is not None and paired_t.posted_date > max_pay_date:
+                            max_pay_date = paired_t.posted_date
+                excluded_ids = frozenset(t.txn_id for t in linked_txns)
+                credit_adj = find_post_close_credit_adjustment(
+                    stmt,
+                    max_pay_date,
+                    delta,
+                    transactions,
+                    excluded_txn_ids=excluded_ids,
+                )
+                if credit_adj is not None:
+                    status = StatementPaymentStatus.PAID_IN_FULL
+                    delta = Decimal("0.00")
+                    if not note_text:
+                        note_text = (
+                            f"Adjusted for {credit_adj[0]:.2f} {stmt.currency} ({credit_adj[1]} post-close credit(s))"
+                        )
+                else:
+                    status = StatementPaymentStatus.PARTIAL
             else:
                 status = StatementPaymentStatus.OVERPAID
         else:

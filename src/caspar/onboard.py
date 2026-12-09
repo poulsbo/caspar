@@ -206,7 +206,9 @@ def export_onboard_job(
         "- **Rules:**\n"
         "  1. Output ONLY valid JSON conforming strictly to `schema.json` (no extra properties).\n"
         f"  2. Use exact `account_token` (`{acct_token}`) and exact `csv_alias` values from `payload.json`.\n"
-        "  3. Prefer Posted/Settlement Date over Transaction Date for `date_column`.\n"
+        "  3. Prefer Posted/Settlement Date over Transaction Date for `date_column`. If the CSV is a "
+        "statement-scoped download whose single date column is Transaction Date (so early rows may predate "
+        "`period_start` by 1-3 days), set `slice_to_period: false`.\n"
         "  4. Sign convention: Caspar requires outflows negative (`-`), inflows positive (`+`), "
         "asset balances positive (`>= 0`), liability/credit-card balances negative (`<= 0`). "
         "Use `amount_column` + `negate_amount: true|false`, OR paired unsigned `debit_column` + `credit_column`.\n"
@@ -259,6 +261,7 @@ def _proposal_to_csv_profile(
         date_column=prop.date_column,
         date_format=prop.date_format,
         date_extract_regex=prop.date_extract_regex,
+        slice_to_period=prop.slice_to_period,
         description_column=prop.description_column,
         amount_column=prop.amount_column,
         negate_amount=prop.negate_amount,
