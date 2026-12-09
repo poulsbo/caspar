@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
-import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -16,6 +14,7 @@ from caspar.models import (
     CsvProfile,
     CsvProfileKind,
     HoldingSnapshot,
+    LoggedInputFile,
     ParsedStatement,
     ParsedTransaction,
     PdfSummaryAnchor,
@@ -28,7 +27,7 @@ from caspar.models import (
 )
 from caspar.parsers import (
     DiscoveredStatementPair,
-    discover_inbox_pairs,
+    discover_statement_files,
     match_csv_profile,
     match_dual_table_profiles,
     parse_csv_statement,
@@ -40,12 +39,17 @@ from caspar.reconcile import (
     check_continuity_warnings,
     compute_file_sha256,
     find_transfer_pairs,
+    make_holding_id,
+    make_snapshot_id,
+    make_statement_id,
+    make_txn_id,
     match_rule_for_transaction,
     normalize_merchant,
     reconcile_credit_card_payments,
     reconcile_statement,
     resolve_holding_unit_price,
 )
+from caspar.workspace import resolve_statement_file, resolve_statement_target
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -70,6 +74,7 @@ class StatementCommitSummary:
     rule_classified: int
     uncategorized: int
     warnings: tuple[str, ...] = ()
+    logged_inputs: tuple[LoggedInputFile, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,14 +89,13 @@ class BuiltPairedStatement:
     """Result of combining deterministic CSV parse(s) with an authoritative PDF summary anchor."""
 
     statement: ParsedStatement
-    primary_path: Path
-    companion_paths: tuple[Path, ...]
     excluded_boundary_txns: tuple[ParsedTransaction, ...]
     warnings: tuple[str, ...]
 
 
 def build_paired_statement(
     *,
+    statements_dir: Path,
     account: Account,
     pdf_path: Path,
     summary: PdfSummaryAnchor,
@@ -104,27 +108,28 @@ def build_paired_statement(
     activity_profile: CsvProfile | None = None,
 ) -> BuiltPairedStatement:
     """Combine deterministic CSV parse(s) with a PDF summary anchor for cross-reconciliation."""
-    if not pdf_path.exists():
-        raise CasparError(f"Paired PDF file not found: {pdf_path}")
-    pdf_sha = compute_file_sha256(pdf_path.read_bytes())
-    archive_prefix = f"archive/{summary.period_end.strftime('%Y-%m')}"
+    expected_sdir = account.resolved_source_dir()
+    resolved_pdf, pdf_rel, _ = resolve_statement_file(pdf_path, statements_dir, expected_source_dir=expected_sdir)
+    pdf_sha = compute_file_sha256(resolved_pdf.read_bytes())
 
     warnings: list[str] = []
     excluded_txns: list[ParsedTransaction] = []
     companion_files: list[CompanionFile] = []
-    companion_paths: list[Path] = []
 
     # Case A: Brokerage Positions CSV (+ optional Activity CSV) + PDF
     if positions_csv_path is not None:
         if positions_profile is None:
             raise CasparError("Positions CSV profile is required when positions_csv_path is supplied")
+        resolved_pos, pos_rel, _ = resolve_statement_file(
+            positions_csv_path, statements_dir, expected_source_dir=expected_sdir
+        )
         pos_parsed = parse_csv_statement(
-            positions_csv_path,
+            resolved_pos,
             positions_profile,
             account,
             as_of_date=summary.period_end,
+            source_rel_path=pos_rel,
         )
-        primary_path = positions_csv_path
         primary_sha = pos_parsed.file_sha256
         holdings = list(pos_parsed.holdings)
         txns: list[ParsedTransaction] = []
@@ -132,11 +137,15 @@ def build_paired_statement(
         if activity_csv_path is not None:
             if activity_profile is None:
                 raise CasparError("Activity CSV profile is required when activity_csv_path is supplied")
+            resolved_act, act_rel, _ = resolve_statement_file(
+                activity_csv_path, statements_dir, expected_source_dir=expected_sdir
+            )
             act_parsed = parse_csv_statement(
-                activity_csv_path,
+                resolved_act,
                 activity_profile,
                 account,
                 allow_empty=True,
+                source_rel_path=act_rel,
             )
             if activity_profile.slice_to_period:
                 for txn in act_parsed.transactions:
@@ -146,26 +155,24 @@ def build_paired_statement(
                         excluded_txns.append(txn)
                 if excluded_txns:
                     warnings.append(
-                        f"Period slicing ({activity_csv_path.name}): excluded {len(excluded_txns)} transaction(s) "
+                        f"Period slicing ({resolved_act.name}): excluded {len(excluded_txns)} transaction(s) "
                         f"outside [{summary.period_start}..{summary.period_end}]."
                     )
             else:
                 txns.extend(act_parsed.transactions)
-            if activity_csv_path.resolve() != positions_csv_path.resolve():
+            if resolved_act != resolved_pos:
                 companion_files.append(
                     CompanionFile(
-                        path=f"{archive_prefix}/{activity_csv_path.name}",
+                        path=act_rel,
                         sha256=act_parsed.file_sha256,
                     )
                 )
-                companion_paths.append(activity_csv_path)
 
-        companion_files.append(CompanionFile(path=f"{archive_prefix}/{pdf_path.name}", sha256=pdf_sha))
-        companion_paths.append(pdf_path)
+        companion_files.append(CompanionFile(path=pdf_rel, sha256=pdf_sha))
 
         stmt = ParsedStatement(
             account_id=account.account_id,
-            source_file=primary_path.name,
+            source_file=pos_rel,
             source_format=SourceFormat.CSV_PDF_PAIR,
             file_sha256=primary_sha,
             companion_files=companion_files,
@@ -182,8 +189,6 @@ def build_paired_statement(
         )
         return BuiltPairedStatement(
             statement=stmt,
-            primary_path=primary_path,
-            companion_paths=tuple(companion_paths),
             excluded_boundary_txns=tuple(excluded_txns),
             warnings=tuple(warnings),
         )
@@ -192,13 +197,26 @@ def build_paired_statement(
     if csv_path is not None:
         if csv_profile is None:
             raise CasparError("CSV profile is required when csv_path is supplied")
+        resolved_csv, csv_rel, _ = resolve_statement_file(csv_path, statements_dir, expected_source_dir=expected_sdir)
 
         if csv_profile.kind == CsvProfileKind.HOLDINGS:
-            parsed_csv = parse_csv_statement(csv_path, csv_profile, account, as_of_date=summary.period_end)
+            parsed_csv = parse_csv_statement(
+                resolved_csv,
+                csv_profile,
+                account,
+                as_of_date=summary.period_end,
+                source_rel_path=csv_rel,
+            )
             txns_in_period: list[ParsedTransaction] = []
             holdings_list = list(parsed_csv.holdings)
         else:
-            parsed_csv = parse_csv_statement(csv_path, csv_profile, account, allow_empty=True)
+            parsed_csv = parse_csv_statement(
+                resolved_csv,
+                csv_profile,
+                account,
+                allow_empty=True,
+                source_rel_path=csv_rel,
+            )
             txns_in_period = []
             if csv_profile.slice_to_period:
                 for txn in parsed_csv.transactions:
@@ -208,19 +226,18 @@ def build_paired_statement(
                         excluded_txns.append(txn)
                 if excluded_txns:
                     warnings.append(
-                        f"Period slicing ({csv_path.name}): excluded {len(excluded_txns)} transaction(s) "
+                        f"Period slicing ({resolved_csv.name}): excluded {len(excluded_txns)} transaction(s) "
                         f"outside [{summary.period_start}..{summary.period_end}]."
                     )
             else:
                 txns_in_period.extend(parsed_csv.transactions)
             holdings_list = []
 
-        companion_files.append(CompanionFile(path=f"{archive_prefix}/{pdf_path.name}", sha256=pdf_sha))
-        companion_paths.append(pdf_path)
+        companion_files.append(CompanionFile(path=pdf_rel, sha256=pdf_sha))
 
         stmt = ParsedStatement(
             account_id=account.account_id,
-            source_file=csv_path.name,
+            source_file=csv_rel,
             source_format=SourceFormat.CSV_PDF_PAIR,
             file_sha256=parsed_csv.file_sha256,
             companion_files=companion_files,
@@ -237,8 +254,6 @@ def build_paired_statement(
         )
         return BuiltPairedStatement(
             statement=stmt,
-            primary_path=csv_path,
-            companion_paths=tuple(companion_paths),
             excluded_boundary_txns=tuple(excluded_txns),
             warnings=tuple(warnings),
         )
@@ -246,7 +261,7 @@ def build_paired_statement(
     # Case C: Coarse PDF-only balance summary (e.g., spousal IRA or dormant account with no CSV)
     stmt = ParsedStatement(
         account_id=account.account_id,
-        source_file=pdf_path.name,
+        source_file=pdf_rel,
         source_format=SourceFormat.PDF_AI,
         file_sha256=pdf_sha,
         companion_files=[],
@@ -263,8 +278,6 @@ def build_paired_statement(
     )
     return BuiltPairedStatement(
         statement=stmt,
-        primary_path=pdf_path,
-        companion_paths=(),
         excluded_boundary_txns=(),
         warnings=tuple(warnings),
     )
@@ -329,12 +342,9 @@ def validate_statement_for_commit(
 
 def commit_parsed_statement(
     parsed: ParsedStatement,
-    source_path: Path | None,
-    data_dir: Path,
     config: WorkspaceConfig,
     store: LedgerStore,
     *,
-    companion_paths: Sequence[Path] = (),
     excluded_boundary_txns: Sequence[ParsedTransaction] = (),
     extra_warnings: Sequence[str] = (),
     accept_mismatch: bool = False,
@@ -355,13 +365,17 @@ def commit_parsed_statement(
     warnings = [*extra_warnings, *check_continuity_warnings(parsed, store.get_statements())]
 
     now = utc_now()
-    statement_id = f"stmt-{parsed.period_end.strftime('%Y%m')}-{uuid.uuid4().hex[:8]}"
-    archive_rel = f"archive/{parsed.period_end.strftime('%Y-%m')}/{parsed.source_file}"
+    statement_id = make_statement_id(
+        parsed.account_id,
+        parsed.file_sha256,
+        parsed.period_end,
+        [c.sha256 for c in parsed.companion_files],
+    )
 
     statement_rec = StatementRecord(
         statement_id=statement_id,
         account_id=parsed.account_id,
-        source_file=archive_rel,
+        source_file=parsed.source_file,
         source_format=parsed.source_format,
         file_sha256=parsed.file_sha256,
         companion_files=list(parsed.companion_files),
@@ -382,7 +396,12 @@ def commit_parsed_statement(
     if parsed.closing_balance is not None:
         balances.append(
             BalanceSnapshot(
-                snapshot_id=f"bal-{uuid.uuid4().hex[:10]}",
+                snapshot_id=make_snapshot_id(
+                    parsed.account_id,
+                    statement_id,
+                    parsed.period_end,
+                    BalanceSource.STATEMENT,
+                ),
                 account_id=parsed.account_id,
                 statement_id=statement_id,
                 as_of_date=parsed.period_end,
@@ -393,15 +412,25 @@ def commit_parsed_statement(
         )
 
     holdings: list[HoldingSnapshot] = []
+    sym_counts: dict[str, int] = {}
     for hold in parsed.holdings:
         unit_price, price_source = resolve_holding_unit_price(hold)
+        sym_up = hold.symbol.upper()
+        occ = sym_counts.get(sym_up, 0) + 1
+        sym_counts[sym_up] = occ
         holdings.append(
             HoldingSnapshot(
-                holding_id=f"hold-{uuid.uuid4().hex[:10]}",
+                holding_id=make_holding_id(
+                    parsed.account_id,
+                    statement_id,
+                    parsed.period_end,
+                    sym_up,
+                    occ,
+                ),
                 account_id=parsed.account_id,
                 statement_id=statement_id,
                 as_of_date=parsed.period_end,
-                symbol=hold.symbol.upper(),
+                symbol=sym_up,
                 name=hold.name,
                 asset_class=hold.asset_class,
                 quantity=hold.quantity,
@@ -426,7 +455,7 @@ def commit_parsed_statement(
         existing_fps.add(fp)
         merchant = normalize_merchant(ptxn.normalized_merchant or ptxn.raw_description)
         base_txn = TransactionRecord(
-            txn_id=f"txn-{uuid.uuid4().hex[:10]}",
+            txn_id=make_txn_id(parsed.account_id, fp),
             account_id=parsed.account_id,
             statement_id=statement_id,
             posted_date=ptxn.posted_date,
@@ -483,23 +512,13 @@ def commit_parsed_statement(
             if ai_job_id_to_commit is not None and ai_job_type is not None:
                 store.record_committed_ai_job(conn, ai_job_id_to_commit, ai_job_type, now)
 
-        archive_root = (data_dir / "archive").resolve()
-        dest_dir = data_dir / "archive" / parsed.period_end.strftime("%Y-%m")
-        if source_path is not None and source_path.exists():
-            resolved_src = source_path.resolve()
-            if not resolved_src.is_relative_to(archive_root):
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                dest = dest_dir / source_path.name
-                if resolved_src != dest.resolve():
-                    shutil.move(str(source_path), str(dest))
-        for comp_path in companion_paths:
-            if comp_path.exists():
-                resolved_comp = comp_path.resolve()
-                if not resolved_comp.is_relative_to(archive_root):
-                    dest_dir.mkdir(parents=True, exist_ok=True)
-                    comp_dest = dest_dir / comp_path.name
-                    if resolved_comp != comp_dest.resolve():
-                        shutil.move(str(comp_path), str(comp_dest))
+    primary_role = "pdf" if parsed.source_file.lower().endswith(".pdf") else "csv"
+    logged_inputs: list[LoggedInputFile] = [
+        LoggedInputFile(role=primary_role, path=parsed.source_file, sha256=parsed.file_sha256),
+    ]
+    for comp in parsed.companion_files:
+        comp_role = "pdf" if comp.path.lower().endswith(".pdf") else "csv"
+        logged_inputs.append(LoggedInputFile(role=comp_role, path=comp.path, sha256=comp.sha256))
 
     return StatementCommitSummary(
         statement_id=statement_id,
@@ -514,6 +533,7 @@ def commit_parsed_statement(
         rule_classified=rule_classified,
         uncategorized=uncategorized,
         warnings=tuple(warnings),
+        logged_inputs=tuple(logged_inputs),
     )
 
 
@@ -543,11 +563,46 @@ def _resolve_paired_account(
     return acct_map[explicit_account_id]
 
 
+def _ensure_account_source_dir(account: Account, file_source_dir: str, label: str) -> None:
+    expected = account.resolved_source_dir()
+    if expected != file_source_dir:
+        raise CasparError(
+            f"Account {account.account_id!r} uses source_dir {expected!r}, which does not match "
+            f"{label} inside {file_source_dir!r}."
+        )
+
+
+def _slice_already_committed(
+    parsed: ParsedStatement,
+    committed_stmts: Sequence[StatementRecord],
+    *,
+    has_explicit_as_of: bool = False,
+) -> bool:
+    for stmt in committed_stmts:
+        if stmt.account_id != parsed.account_id:
+            continue
+        shas = {stmt.file_sha256, *(c.sha256 for c in stmt.companion_files)}
+        if parsed.file_sha256 not in shas:
+            continue
+        if stmt.period_end == parsed.period_end:
+            return True
+        if stmt.source_format == SourceFormat.CSV_PDF_PAIR:
+            if (
+                not parsed.holdings
+                and stmt.period_start <= parsed.period_start
+                and parsed.period_end <= stmt.period_end
+            ):
+                return True
+            if parsed.holdings and not has_explicit_as_of:
+                return True
+    return False
+
+
 def ingest_paired_manual(
     *,
     pdf_path: Path,
     summary: PdfSummaryAnchor,
-    data_dir: Path,
+    statements_dir: Path,
     config: WorkspaceConfig,
     store: LedgerStore,
     account_id: str | None = None,
@@ -562,7 +617,7 @@ def ingest_paired_manual(
 ) -> StatementCommitSummary:
     """Zero-AI fast path: cross-reconcile explicit CSV(s) + PDF (or PDF-only) using CLI summary anchors."""
     acct_map = {a.account_id: a for a in config.accounts.accounts}
-    resolved_pdf = pdf_path.expanduser().resolve()
+    resolved_pdf, pdf_rel, file_source_dir = resolve_statement_file(pdf_path, statements_dir)
     target_acct: Account | None = None
     if account_id is not None:
         if account_id not in acct_map:
@@ -570,16 +625,31 @@ def ingest_paired_manual(
         target_acct = acct_map[account_id]
 
     if positions_csv_path is not None:
-        pos_p = positions_csv_path.expanduser().resolve()
+        pos_p, _, _ = resolve_statement_file(
+            positions_csv_path,
+            statements_dir,
+            expected_source_dir=file_source_dir,
+        )
         pos_prof = match_csv_profile(
             pos_p,
             config.csv_profiles,
             explicit_positions_profile_id or explicit_profile_id,
             required_kind=CsvProfileKind.HOLDINGS,
             target_account=target_acct,
+            file_source_dir=file_source_dir,
+            accounts=config.accounts.accounts,
         )
         account = _resolve_paired_account(pos_prof, account_id, acct_map)
-        act_p = activity_csv_path.expanduser().resolve() if activity_csv_path is not None else None
+        _ensure_account_source_dir(account, file_source_dir, pdf_rel)
+        act_p = (
+            resolve_statement_file(
+                activity_csv_path,
+                statements_dir,
+                expected_source_dir=file_source_dir,
+            )[0]
+            if activity_csv_path is not None
+            else None
+        )
         act_prof = (
             match_csv_profile(
                 act_p,
@@ -587,6 +657,8 @@ def ingest_paired_manual(
                 explicit_activity_profile_id,
                 required_kind=CsvProfileKind.TRANSACTIONS,
                 target_account=account,
+                file_source_dir=file_source_dir,
+                accounts=config.accounts.accounts,
             )
             if act_p is not None
             else None
@@ -598,6 +670,7 @@ def ingest_paired_manual(
             )
         prov = f"paired-manual:{pos_prof.profile_id}" + (f"+{act_prof.profile_id}" if act_prof else "")
         bundle = build_paired_statement(
+            statements_dir=statements_dir,
             account=account,
             pdf_path=resolved_pdf,
             summary=summary,
@@ -608,7 +681,11 @@ def ingest_paired_manual(
             activity_profile=act_prof,
         )
     elif csv_path is not None:
-        c_p = csv_path.expanduser().resolve()
+        c_p, _, _ = resolve_statement_file(
+            csv_path,
+            statements_dir,
+            expected_source_dir=file_source_dir,
+        )
         dual_match = (
             match_dual_table_profiles(
                 c_p,
@@ -616,6 +693,8 @@ def ingest_paired_manual(
                 positions_profile_id=explicit_positions_profile_id,
                 activity_profile_id=explicit_activity_profile_id,
                 target_account=target_acct,
+                file_source_dir=file_source_dir,
+                accounts=config.accounts.accounts,
             )
             if explicit_profile_id is None
             else None
@@ -623,7 +702,9 @@ def ingest_paired_manual(
         if dual_match is not None:
             dual_pos, dual_act = dual_match
             account = _resolve_paired_account(dual_pos, account_id, acct_map)
+            _ensure_account_source_dir(account, file_source_dir, pdf_rel)
             bundle = build_paired_statement(
+                statements_dir=statements_dir,
                 account=account,
                 pdf_path=resolved_pdf,
                 summary=summary,
@@ -634,9 +715,18 @@ def ingest_paired_manual(
                 activity_profile=dual_act,
             )
         else:
-            c_prof = match_csv_profile(c_p, config.csv_profiles, explicit_profile_id, target_account=target_acct)
+            c_prof = match_csv_profile(
+                c_p,
+                config.csv_profiles,
+                explicit_profile_id,
+                target_account=target_acct,
+                file_source_dir=file_source_dir,
+                accounts=config.accounts.accounts,
+            )
             account = _resolve_paired_account(c_prof, account_id, acct_map)
+            _ensure_account_source_dir(account, file_source_dir, pdf_rel)
             bundle = build_paired_statement(
+                statements_dir=statements_dir,
                 account=account,
                 pdf_path=resolved_pdf,
                 summary=summary,
@@ -645,7 +735,9 @@ def ingest_paired_manual(
                 csv_profile=c_prof,
             )
     elif target_acct is not None:
+        _ensure_account_source_dir(target_acct, file_source_dir, pdf_rel)
         bundle = build_paired_statement(
+            statements_dir=statements_dir,
             account=target_acct,
             pdf_path=resolved_pdf,
             summary=summary,
@@ -656,11 +748,8 @@ def ingest_paired_manual(
 
     return commit_parsed_statement(
         bundle.statement,
-        bundle.primary_path,
-        data_dir,
         config,
         store,
-        companion_paths=bundle.companion_paths,
         excluded_boundary_txns=bundle.excluded_boundary_txns,
         extra_warnings=bundle.warnings,
         accept_mismatch=accept_mismatch,
@@ -670,20 +759,34 @@ def ingest_paired_manual(
 
 def ingest_path(
     target: Path | None,
-    data_dir: Path,
+    statements_dir: Path,
     config: WorkspaceConfig,
     store: LedgerStore,
     *,
+    source_dir: str | None = None,
     explicit_profile_id: str | None = None,
     explicit_account_id: str | None = None,
     as_of_date: date | None = None,
     accept_mismatch: bool = False,
     dry_run: bool = False,
 ) -> IngestRunSummary:
-    """Ingest standalone deterministic CSV statements and detect paired CSV+PDF statements in inbox/."""
-    scan_target = target.expanduser().resolve() if target is not None else (data_dir / "inbox")
-    if not scan_target.exists():
-        raise CasparError(f"Ingest path does not exist: {scan_target}")
+    """Ingest standalone deterministic CSV statements and detect paired CSV+PDF statements in statements_dir."""
+    stmt_root = statements_dir.expanduser().resolve()
+    if target is not None:
+        scan_target = resolve_statement_target(target, stmt_root)
+    elif source_dir is not None:
+        cand = (stmt_root / source_dir).resolve()
+        if not cand.is_relative_to(stmt_root) or cand.parent != stmt_root or source_dir.startswith("."):
+            raise CasparError(
+                f"Invalid --source-dir {source_dir!r}: must be a top-level subdirectory inside {stmt_root}"
+            )
+        if not cand.is_dir():
+            raise CasparError(f"Source directory does not exist: {cand}")
+        scan_target = cand
+    else:
+        if not stmt_root.is_dir():
+            raise CasparError(f"Statements directory does not exist: {stmt_root}")
+        scan_target = stmt_root
 
     acct_map = {a.account_id: a for a in config.accounts.accounts}
     if explicit_account_id is not None and explicit_account_id not in acct_map:
@@ -691,36 +794,46 @@ def ingest_path(
 
     pending_pairs: list[DiscoveredStatementPair] = []
     pending_pdfs: list[Path] = []
-    files: list[Path]
-
-    if scan_target.is_file():
-        if scan_target.suffix.lower() == ".pdf":
-            return IngestRunSummary(committed=(), pending_pairs=(), pending_pdfs=(scan_target,))
-        files = [scan_target]
-    else:
-        discovered_pairs, unpaired_other, unpaired_pdfs = discover_inbox_pairs(scan_target)
-        pending_pairs.extend(discovered_pairs)
-        pending_pdfs.extend(unpaired_pdfs)
-        files = unpaired_other
-
-    # Stage & pre-validate all parsed statements before committing any slice so failures leave zero partial writes
-    staged_batches: list[tuple[Path, list[ParsedStatement]]] = []
+    staged_batches: list[list[ParsedStatement]] = []
     seen_acct_shas: set[tuple[str, str, date | None]] = set()
     target_acct_opt = acct_map[explicit_account_id] if explicit_account_id is not None else None
-    for file_path in files:
-        if file_path.suffix.lower() != ".csv":
-            continue
+
+    if scan_target.is_file():
+        resolved_file, rel_path, file_source_dir = resolve_statement_file(scan_target, stmt_root)
+        if resolved_file.suffix.lower() == ".pdf":
+            return IngestRunSummary(committed=(), pending_pairs=(), pending_pdfs=(resolved_file,))
+        if resolved_file.suffix.lower() != ".csv":
+            return IngestRunSummary(committed=(), pending_pairs=(), pending_pdfs=())
         profile = match_csv_profile(
-            file_path,
+            resolved_file,
             config.csv_profiles,
             explicit_profile_id,
             target_account=target_acct_opt,
+            file_source_dir=file_source_dir,
+            accounts=config.accounts.accounts,
         )
         if explicit_account_id is not None:
             target_account = _resolve_paired_account(profile, explicit_account_id, acct_map)
-            parsed_list = [parse_csv_statement(file_path, profile, target_account, as_of_date=as_of_date)]
+            _ensure_account_source_dir(target_account, file_source_dir, rel_path)
+            parsed_list = [
+                parse_csv_statement(
+                    resolved_file,
+                    profile,
+                    target_account,
+                    as_of_date=as_of_date,
+                    source_rel_path=rel_path,
+                )
+            ]
         else:
-            parsed_list = parse_csv_statements(file_path, profile, config, as_of_date=as_of_date)
+            parsed_list = parse_csv_statements(
+                resolved_file,
+                profile,
+                config,
+                as_of_date=as_of_date,
+                source_rel_path=rel_path,
+            )
+            for parsed in parsed_list:
+                _ensure_account_source_dir(acct_map[parsed.account_id], file_source_dir, rel_path)
         for parsed in parsed_list:
             validate_statement_for_commit(
                 parsed,
@@ -729,17 +842,117 @@ def ingest_path(
                 accept_mismatch=accept_mismatch,
                 seen_acct_shas=seen_acct_shas,
             )
-        staged_batches.append((file_path, parsed_list))
+        staged_batches.append(parsed_list)
+    else:
+        disc = discover_statement_files(scan_target, stmt_root)
+        if disc.misplaced_root_files:
+            names = ", ".join(p.name for p in disc.misplaced_root_files)
+            raise CasparError(
+                f"Misplaced statement file(s) at root of statements_dir ({stmt_root}): {names}. "
+                "Move them into <statements_dir>/<source_dir>/<YYYY>/ before ingesting."
+            )
+
+        accts_by_dir: dict[str, list[Account]] = {}
+        for acct in config.accounts.accounts:
+            accts_by_dir.setdefault(acct.resolved_source_dir(), []).append(acct)
+
+        committed_stmts = store.get_statements()
+
+        def _is_pdf_committed_in_dir(pdf_p: Path, sdir: str) -> bool:
+            pdf_sha = compute_file_sha256(pdf_p.read_bytes())
+            return any(
+                store.has_statement_sha256(pdf_sha, account_id=acct.account_id, period_end=None)
+                for acct in accts_by_dir.get(sdir, ())
+            )
+
+        for pair in disc.pairs:
+            if not _is_pdf_committed_in_dir(pair.pdf_path, pair.source_dir):
+                pending_pairs.append(pair)
+        for sdir, pdf_p in disc.unpaired_pdfs:
+            if not _is_pdf_committed_in_dir(pdf_p, sdir):
+                pending_pdfs.append(pdf_p)
+
+        for file_source_dir, file_path in disc.unpaired_csvs:
+            if explicit_profile_id is None and file_source_dir not in accts_by_dir:
+                continue
+            rel_path = file_path.resolve().relative_to(stmt_root).as_posix()
+            csv_sha = compute_file_sha256(file_path.read_bytes())
+            dir_acct_ids = {a.account_id for a in accts_by_dir.get(file_source_dir, ())}
+            already_paired_in_dir = any(
+                s.source_format == SourceFormat.CSV_PDF_PAIR
+                and s.account_id in dir_acct_ids
+                and csv_sha in {s.file_sha256, *(c.sha256 for c in s.companion_files)}
+                for s in committed_stmts
+            )
+            if explicit_profile_id is None and already_paired_in_dir:
+                dual_match = match_dual_table_profiles(
+                    file_path,
+                    config.csv_profiles,
+                    target_account=target_acct_opt,
+                    file_source_dir=file_source_dir,
+                    accounts=config.accounts.accounts,
+                )
+                if dual_match is not None and as_of_date is None:
+                    continue
+
+            profile = match_csv_profile(
+                file_path,
+                config.csv_profiles,
+                explicit_profile_id,
+                target_account=target_acct_opt,
+                file_source_dir=file_source_dir,
+                accounts=config.accounts.accounts,
+            )
+            try:
+                if explicit_account_id is not None:
+                    target_account = _resolve_paired_account(profile, explicit_account_id, acct_map)
+                    _ensure_account_source_dir(target_account, file_source_dir, rel_path)
+                    parsed_list = [
+                        parse_csv_statement(
+                            file_path,
+                            profile,
+                            target_account,
+                            as_of_date=as_of_date,
+                            source_rel_path=rel_path,
+                        )
+                    ]
+                else:
+                    parsed_list = parse_csv_statements(
+                        file_path,
+                        profile,
+                        config,
+                        as_of_date=as_of_date,
+                        source_rel_path=rel_path,
+                    )
+                    for parsed in parsed_list:
+                        _ensure_account_source_dir(acct_map[parsed.account_id], file_source_dir, rel_path)
+            except CasparError as exc:
+                if already_paired_in_dir and "contained zero parseable transactions" in str(exc):
+                    continue
+                raise
+
+            new_slices = [
+                p
+                for p in parsed_list
+                if not _slice_already_committed(p, committed_stmts, has_explicit_as_of=(as_of_date is not None))
+            ]
+            if not new_slices:
+                continue
+            for parsed in new_slices:
+                validate_statement_for_commit(
+                    parsed,
+                    config,
+                    store,
+                    accept_mismatch=accept_mismatch,
+                    seen_acct_shas=seen_acct_shas,
+                )
+            staged_batches.append(new_slices)
 
     committed: list[StatementCommitSummary] = []
-    for file_path, parsed_list in staged_batches:
-        for idx, parsed in enumerate(parsed_list):
-            # Only move source_path after the last account slice of a multi-account CSV
-            src_to_archive = file_path if idx == len(parsed_list) - 1 else None
+    for parsed_list in staged_batches:
+        for parsed in parsed_list:
             summary = commit_parsed_statement(
                 parsed,
-                src_to_archive,
-                data_dir,
                 config,
                 store,
                 accept_mismatch=accept_mismatch,

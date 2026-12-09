@@ -35,12 +35,23 @@ _PLACEHOLDER_CELLS: Final[frozenset[str]] = frozenset({"", "--", "-", "n/a", "na
 
 @dataclass(frozen=True, slots=True)
 class DiscoveredStatementPair:
-    """Auto-discovered CSV + PDF pair sharing a stem in inbox/."""
+    """Auto-discovered CSV + PDF pair sharing a stem inside a statement directory."""
 
+    source_dir: str
     pdf_path: Path
     csv_path: Path | None = None
     positions_csv_path: Path | None = None
     activity_csv_path: Path | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StatementTreeDiscovery:
+    """Recursive statement file discovery across <statements_dir>/<source_dir>/."""
+
+    misplaced_root_files: tuple[Path, ...]
+    pairs: tuple[DiscoveredStatementPair, ...]
+    unpaired_csvs: tuple[tuple[str, Path], ...]
+    unpaired_pdfs: tuple[tuple[str, Path], ...]
 
 
 def _clean_optional_money_str(raw: str) -> Decimal | None:
@@ -108,6 +119,8 @@ def match_csv_profile(
     *,
     required_kind: CsvProfileKind | None = None,
     target_account: Account | None = None,
+    file_source_dir: str | None = None,
+    accounts: Sequence[Account] | None = None,
 ) -> CsvProfile:
     """Match a CSV file to exactly one profile; fail loudly on zero or multiple matches."""
     if explicit_profile_id is not None:
@@ -118,10 +131,30 @@ def match_csv_profile(
                         f"CSV profile {prof.profile_id!r} has kind={prof.kind.value!r}, "
                         f"expected {required_kind.value!r}"
                     )
+                if file_source_dir is not None and prof.source_dir is not None and prof.source_dir != file_source_dir:
+                    raise CasparError(
+                        f"CSV profile {prof.profile_id!r} is scoped to source_dir {prof.source_dir!r}, "
+                        f"which conflicts with file source_dir {file_source_dir!r}"
+                    )
                 return prof
         raise CasparError(f"Unknown CSV profile: {explicit_profile_id!r}")
 
-    candidates = [p for p in profiles if required_kind is None or p.kind == required_kind]
+    acct_dir_by_id = {a.account_id: a.resolved_source_dir() for a in accounts} if accounts is not None else {}
+    candidates: list[CsvProfile] = []
+    for prof in profiles:
+        if required_kind is not None and prof.kind != required_kind:
+            continue
+        if file_source_dir is not None:
+            if prof.source_dir is not None and prof.source_dir != file_source_dir:
+                continue
+            if (
+                prof.account_id is not None
+                and prof.account_id in acct_dir_by_id
+                and acct_dir_by_id[prof.account_id] != file_source_dir
+            ):
+                continue
+        candidates.append(prof)
+
     filename = csv_path.name
     matched: list[CsvProfile] = []
     for prof in candidates:
@@ -143,10 +176,16 @@ def match_csv_profile(
             if len(scoped) == 1:
                 return scoped[0]
 
+    if len(matched) > 1 and file_source_dir is not None:
+        explicit_scoped = [p for p in matched if p.source_dir == file_source_dir]
+        if len(explicit_scoped) == 1:
+            matched = explicit_scoped
+
     if not matched:
         kind_note = f" (kind={required_kind.value})" if required_kind is not None else ""
+        dir_note = f" in source_dir {file_source_dir!r}" if file_source_dir is not None else ""
         raise CasparError(
-            f"No CSV profile{kind_note} matched {filename!r}. Add a profile under config/csv_profiles/ "
+            f"No CSV profile{kind_note} matched {filename!r}{dir_note}. Add a profile under config/csv_profiles/ "
             "or pass --profile <profile_id>."
         )
     if len(matched) > 1:
@@ -165,6 +204,8 @@ def match_dual_table_profiles(
     positions_profile_id: str | None = None,
     activity_profile_id: str | None = None,
     target_account: Account | None = None,
+    file_source_dir: str | None = None,
+    accounts: Sequence[Account] | None = None,
 ) -> tuple[CsvProfile, CsvProfile] | None:
     """Detect a stacked dual-table CSV matching both a holdings and a transactions table_section profile."""
     try:
@@ -174,6 +215,8 @@ def match_dual_table_profiles(
             positions_profile_id,
             required_kind=CsvProfileKind.HOLDINGS,
             target_account=target_account,
+            file_source_dir=file_source_dir,
+            accounts=accounts,
         )
         dual_act = match_csv_profile(
             csv_path,
@@ -181,6 +224,8 @@ def match_dual_table_profiles(
             activity_profile_id,
             required_kind=CsvProfileKind.TRANSACTIONS,
             target_account=target_account,
+            file_source_dir=file_source_dir,
+            accounts=accounts,
         )
     except CasparError:
         return None
@@ -358,6 +403,7 @@ def _parse_csv_transactions_rows(
     sha256: str,
     *,
     allow_empty: bool = False,
+    source_rel_path: str | None = None,
 ) -> list[ParsedStatement]:
     assert profile.date_column is not None
     assert profile.description_column is not None
@@ -474,6 +520,7 @@ def _parse_csv_transactions_rows(
         )
 
     statements: list[ParsedStatement] = []
+    source_name = source_rel_path or csv_path.name
     for acct_id in sorted(accounts_seen.keys()):
         account = accounts_seen[acct_id]
         txns = txns_by_acct.get(acct_id, [])
@@ -490,7 +537,7 @@ def _parse_csv_transactions_rows(
         statements.append(
             ParsedStatement(
                 account_id=account.account_id,
-                source_file=csv_path.name,
+                source_file=source_name,
                 source_format=SourceFormat.CSV,
                 file_sha256=sha256,
                 period_start=period_start,
@@ -514,6 +561,7 @@ def _parse_csv_holdings_rows(
     sha256: str,
     *,
     as_of_date: date | None = None,
+    source_rel_path: str | None = None,
 ) -> list[ParsedStatement]:
     assert profile.symbol_column is not None or profile.name_column is not None
     assert profile.quantity_column is not None
@@ -618,6 +666,7 @@ def _parse_csv_holdings_rows(
 
     snap_date = as_of_date if as_of_date is not None else date.today()
     statements: list[ParsedStatement] = []
+    source_name = source_rel_path or csv_path.name
     for acct_id in sorted(accounts_seen.keys()):
         account = accounts_seen[acct_id]
         holds = holdings_by_acct.get(acct_id, [])
@@ -627,7 +676,7 @@ def _parse_csv_holdings_rows(
         statements.append(
             ParsedStatement(
                 account_id=account.account_id,
-                source_file=csv_path.name,
+                source_file=source_name,
                 source_format=SourceFormat.CSV,
                 file_sha256=sha256,
                 period_start=snap_date,
@@ -660,6 +709,7 @@ def parse_csv_statements(
     config: WorkspaceConfig,
     *,
     as_of_date: date | None = None,
+    source_rel_path: str | None = None,
 ) -> list[ParsedStatement]:
     """Parse a single-account or multi-account CSV (transactions or holdings) via a declarative CsvProfile."""
     reader, sha256 = _open_csv_dict_reader(csv_path, profile)
@@ -673,8 +723,23 @@ def parse_csv_statements(
         target = acct_map[profile.account_id]
 
     if profile.kind == CsvProfileKind.HOLDINGS:
-        return _parse_csv_holdings_rows(reader, csv_path, profile, target, sha256, as_of_date=as_of_date)
-    return _parse_csv_transactions_rows(reader, csv_path, profile, target, sha256)
+        return _parse_csv_holdings_rows(
+            reader,
+            csv_path,
+            profile,
+            target,
+            sha256,
+            as_of_date=as_of_date,
+            source_rel_path=source_rel_path,
+        )
+    return _parse_csv_transactions_rows(
+        reader,
+        csv_path,
+        profile,
+        target,
+        sha256,
+        source_rel_path=source_rel_path,
+    )
 
 
 def parse_csv_statement(
@@ -684,14 +749,71 @@ def parse_csv_statement(
     *,
     allow_empty: bool = False,
     as_of_date: date | None = None,
+    source_rel_path: str | None = None,
 ) -> ParsedStatement:
     """Parse a single-account CSV statement (transactions or holdings) using a declarative CsvProfile."""
     reader, sha256 = _open_csv_dict_reader(csv_path, profile)
     if profile.kind == CsvProfileKind.HOLDINGS:
-        results = _parse_csv_holdings_rows(reader, csv_path, profile, account, sha256, as_of_date=as_of_date)
+        results = _parse_csv_holdings_rows(
+            reader,
+            csv_path,
+            profile,
+            account,
+            sha256,
+            as_of_date=as_of_date,
+            source_rel_path=source_rel_path,
+        )
     else:
-        results = _parse_csv_transactions_rows(reader, csv_path, profile, account, sha256, allow_empty=allow_empty)
+        results = _parse_csv_transactions_rows(
+            reader,
+            csv_path,
+            profile,
+            account,
+            sha256,
+            allow_empty=allow_empty,
+            source_rel_path=source_rel_path,
+        )
     return results[0]
+
+
+def find_unconfigured_accounts_in_csv(
+    csv_path: Path,
+    profile: CsvProfile,
+    config: WorkspaceConfig,
+) -> list[str]:
+    """Return sorted unique account_column identifiers in csv_path that match no configured account."""
+    if profile.account_column is None:
+        return []
+    reader, _ = _open_csv_dict_reader(csv_path, profile)
+    if reader.fieldnames is None or profile.account_column not in reader.fieldnames:
+        return []
+
+    has_date_col = profile.date_column is not None and profile.date_column in reader.fieldnames
+    has_mv_col = profile.market_value_column is not None and profile.market_value_column in reader.fieldnames
+
+    unmatched: set[str] = set()
+    for row in reader:
+        joined = " ".join(v for v in row.values() if isinstance(v, str))
+        if not joined.strip():
+            continue
+        if any(re.search(pat, joined, re.IGNORECASE) for pat in profile.ignore_row_patterns):
+            continue
+        if profile.kind == CsvProfileKind.TRANSACTIONS and has_date_col:
+            assert profile.date_column is not None
+            if not (row.get(profile.date_column) or "").strip():
+                continue
+        if profile.kind == CsvProfileKind.HOLDINGS and has_mv_col:
+            assert profile.market_value_column is not None
+            raw_mv = (row.get(profile.market_value_column) or "").strip()
+            if _clean_optional_money_str(raw_mv) is None:
+                continue
+
+        raw_cell = (row.get(profile.account_column) or "").strip()
+        if not raw_cell:
+            continue
+        if not any(_account_matches_cell(raw_cell, acct) for acct in config.accounts.accounts):
+            unmatched.add(raw_cell)
+    return sorted(unmatched)
 
 
 def inspect_csv_file(csv_path: Path) -> str:
@@ -724,40 +846,89 @@ def inspect_csv_file(csv_path: Path) -> str:
     return "\n".join(out)
 
 
-def discover_inbox_pairs(
-    inbox_dir: Path,
-) -> tuple[list[DiscoveredStatementPair], list[Path], list[Path]]:
-    """Auto-discover CSV+PDF stem pairs, remaining non-PDF files, and unpaired PDFs in inbox/."""
-    files = sorted(p for p in inbox_dir.iterdir() if p.is_file() and not p.name.startswith("."))
-    pdfs = {p.stem: p for p in files if p.suffix.lower() == ".pdf"}
-    csvs = {p.stem: p for p in files if p.suffix.lower() == ".csv"}
+def discover_statement_files(scan_root: Path, statements_dir: Path) -> StatementTreeDiscovery:
+    """Recursively discover stem-paired CSV+PDFs, unpaired CSVs/PDFs, and misplaced root files."""
+    root_dir = statements_dir.expanduser().resolve()
+    target_dir = scan_root.expanduser().resolve()
 
+    misplaced_root: list[Path] = []
+    files_by_dir: dict[Path, list[tuple[str, Path]]] = {}
+
+    if target_dir.is_dir():
+        for path in sorted(target_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            resolved_path = path.resolve()
+            if not resolved_path.is_relative_to(root_dir):
+                continue
+            rel = resolved_path.relative_to(root_dir)
+            if any(part.startswith(".") for part in rel.parts):
+                continue
+            suffix = resolved_path.suffix.lower()
+            if suffix not in (".csv", ".pdf"):
+                continue
+            if len(rel.parts) == 1:
+                misplaced_root.append(resolved_path)
+                continue
+            source_dir = rel.parts[0]
+            files_by_dir.setdefault(resolved_path.parent, []).append((source_dir, resolved_path))
+
+    misplaced_root.sort(key=lambda p: p.relative_to(root_dir).as_posix())
     pairs: list[DiscoveredStatementPair] = []
-    used_files: set[Path] = set()
+    unpaired_csvs: list[tuple[str, Path]] = []
+    unpaired_pdfs: list[tuple[str, Path]] = []
 
-    for stem in sorted(pdfs.keys()):
-        pdf_p = pdfs[stem]
-        pos_p = csvs.get(f"{stem}_positions")
-        act_p = csvs.get(f"{stem}_activity")
-        exact_csv = csvs.get(stem)
+    for parent_dir in sorted(files_by_dir.keys(), key=lambda d: d.relative_to(root_dir).as_posix()):
+        dir_entries = files_by_dir[parent_dir]
+        source_dir = dir_entries[0][0]
+        pdfs = {p.stem: p for _, p in dir_entries if p.suffix.lower() == ".pdf"}
+        csvs = {p.stem: p for _, p in dir_entries if p.suffix.lower() == ".csv"}
+        used_files: set[Path] = set()
 
-        if pos_p is not None:
-            pairs.append(
-                DiscoveredStatementPair(
-                    pdf_path=pdf_p,
-                    positions_csv_path=pos_p,
-                    activity_csv_path=act_p,
+        for stem in sorted(pdfs.keys()):
+            pdf_p = pdfs[stem]
+            pos_p = csvs.get(f"{stem}_positions")
+            act_p = csvs.get(f"{stem}_activity")
+            exact_csv = csvs.get(stem)
+
+            if pos_p is not None:
+                pairs.append(
+                    DiscoveredStatementPair(
+                        source_dir=source_dir,
+                        pdf_path=pdf_p,
+                        positions_csv_path=pos_p,
+                        activity_csv_path=act_p,
+                    )
                 )
-            )
-            used_files.add(pdf_p)
-            used_files.add(pos_p)
-            if act_p is not None:
-                used_files.add(act_p)
-        elif exact_csv is not None:
-            pairs.append(DiscoveredStatementPair(pdf_path=pdf_p, csv_path=exact_csv))
-            used_files.add(pdf_p)
-            used_files.add(exact_csv)
+                used_files.add(pdf_p)
+                used_files.add(pos_p)
+                if act_p is not None:
+                    used_files.add(act_p)
+            elif exact_csv is not None:
+                pairs.append(
+                    DiscoveredStatementPair(
+                        source_dir=source_dir,
+                        pdf_path=pdf_p,
+                        csv_path=exact_csv,
+                    )
+                )
+                used_files.add(pdf_p)
+                used_files.add(exact_csv)
 
-    unpaired_other = [p for p in files if p not in used_files and p.suffix.lower() != ".pdf"]
-    unpaired_pdfs = [p for p in files if p not in used_files and p.suffix.lower() == ".pdf"]
-    return pairs, unpaired_other, unpaired_pdfs
+        for sdir, p in sorted(dir_entries, key=lambda item: item[1].relative_to(root_dir).as_posix()):
+            if p in used_files:
+                continue
+            if p.suffix.lower() == ".csv":
+                unpaired_csvs.append((sdir, p))
+            else:
+                unpaired_pdfs.append((sdir, p))
+
+    pairs.sort(key=lambda pair: pair.pdf_path.relative_to(root_dir).as_posix())
+    unpaired_csvs.sort(key=lambda item: item[1].relative_to(root_dir).as_posix())
+    unpaired_pdfs.sort(key=lambda item: item[1].relative_to(root_dir).as_posix())
+    return StatementTreeDiscovery(
+        misplaced_root_files=tuple(misplaced_root),
+        pairs=tuple(pairs),
+        unpaired_csvs=tuple(unpaired_csvs),
+        unpaired_pdfs=tuple(unpaired_pdfs),
+    )

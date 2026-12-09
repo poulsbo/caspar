@@ -15,11 +15,13 @@ from caspar.models import (
     CasparError,
     CsvProfile,
     CsvProfileKind,
+    LoggedInputFile,
     OnboardAccountResult,
     OnboardCsvProfileProposal,
     ReconciliationStatus,
     WorkspaceConfig,
 )
+from caspar.ops_log import save_applied_ai_result
 from caspar.parsers import match_csv_profile, split_csv_sections_with_lines
 from caspar.pdf_text import extract_digital_pdf_text, verify_verbatim_grounding
 from caspar.reconcile import compute_file_sha256, reconcile_statement
@@ -35,7 +37,7 @@ from caspar.redaction import (
     save_redaction_map,
     write_ai_bundle,
 )
-from caspar.workspace import write_yaml_atomic
+from caspar.workspace import resolve_statement_file, write_yaml_atomic
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -58,6 +60,8 @@ class OnboardFinishSummary:
     saved_profiles: tuple[Path, ...]
     reconciliation_summary: str
     warnings: tuple[str, ...] = ()
+    applied_result_file: str | None = None
+    logged_inputs: tuple[LoggedInputFile, ...] = ()
 
 
 def _sample_csv_text(csv_path: Path) -> str:
@@ -88,6 +92,7 @@ def _sample_csv_text(csv_path: Path) -> str:
 
 def export_onboard_job(
     data_dir: Path,
+    statements_dir: Path,
     config: WorkspaceConfig,
     *,
     pdf_path: Path,
@@ -103,15 +108,25 @@ def export_onboard_job(
     """Step 1 (`caspar onboard start`): redact CSV sample(s) + PDF summary text into an offline AI job."""
     if (existing_account_id is None) == (new_account is None):
         raise CasparError("Provide either --account <existing_account_id> OR new-account flags, not both.")
+    if positions_csv_path is None and csv_path is None:
+        raise CasparError("onboard start requires --csv <path> or --positions-csv <path> alongside --pdf <path>.")
 
     acct_map = {a.account_id: a for a in config.accounts.accounts}
     member_ids = {m.member_id for m in config.household.members}
     target_account: Account
 
+    resolved_pdf, pdf_rel, file_source_dir = resolve_statement_file(pdf_path, statements_dir)
+
     if existing_account_id is not None:
         if existing_account_id not in acct_map:
             raise CasparError(f"Account {existing_account_id!r} not found in config/accounts.yaml.")
         target_account = acct_map[existing_account_id]
+        expected_sdir = target_account.resolved_source_dir()
+        if expected_sdir != file_source_dir:
+            raise CasparError(
+                f"Account {target_account.account_id!r} uses source_dir {expected_sdir!r}, "
+                f"which does not match {pdf_rel!r} inside {file_source_dir!r}."
+            )
     else:
         assert new_account is not None
         if new_account.account_id in acct_map:
@@ -127,28 +142,39 @@ def export_onboard_job(
             and new_account.default_member_attribution not in member_ids
         ):
             raise CasparError(f"Invalid --default-member {new_account.default_member_attribution!r}")
+        if new_account.source_dir is None:
+            new_account = new_account.model_copy(update={"source_dir": file_source_dir})
+        elif new_account.source_dir != file_source_dir:
+            raise CasparError(
+                f"New account source_dir {new_account.source_dir!r} does not match "
+                f"{pdf_rel!r} inside {file_source_dir!r}."
+            )
         target_account = new_account
 
     csv_inputs: list[tuple[str, str, Path]] = []  # (alias, role, resolved_path)
     if positions_csv_path is not None:
-        pos_p = positions_csv_path.expanduser().resolve()
-        if not pos_p.exists():
-            raise CasparError(f"Positions CSV not found: {pos_p}")
+        pos_p, _, _ = resolve_statement_file(
+            positions_csv_path,
+            statements_dir,
+            expected_source_dir=file_source_dir,
+        )
         csv_inputs.append(("positions_csv", "positions", pos_p))
         if activity_csv_path is not None:
-            act_p = activity_csv_path.expanduser().resolve()
-            if not act_p.exists():
-                raise CasparError(f"Activity CSV not found: {act_p}")
+            act_p, _, _ = resolve_statement_file(
+                activity_csv_path,
+                statements_dir,
+                expected_source_dir=file_source_dir,
+            )
             csv_inputs.append(("activity_csv", "activity", act_p))
-    elif csv_path is not None:
-        c_p = csv_path.expanduser().resolve()
-        if not c_p.exists():
-            raise CasparError(f"CSV file not found: {c_p}")
-        csv_inputs.append(("transactions_csv", "transactions", c_p))
     else:
-        raise CasparError("onboard start requires --csv <path> or --positions-csv <path> alongside --pdf <path>.")
+        assert csv_path is not None
+        c_p, _, _ = resolve_statement_file(
+            csv_path,
+            statements_dir,
+            expected_source_dir=file_source_dir,
+        )
+        csv_inputs.append(("transactions_csv", "transactions", c_p))
 
-    resolved_pdf = pdf_path.expanduser().resolve()
     pdf_extract = extract_digital_pdf_text(resolved_pdf, summary_pages=summary_pages)
 
     job_id = new_job_id("onboard")
@@ -241,12 +267,20 @@ def _proposal_to_csv_profile(
     prop: OnboardCsvProfileProposal,
     account_id: str,
     rmap: RedactionMap,
+    *,
+    source_dir: str,
 ) -> CsvProfile:
     """Convert an AI onboarding proposal into a strictly validated CsvProfile."""
+    if prop.source_dir is not None and prop.source_dir != source_dir:
+        raise CasparError(
+            f"Proposed CSV profile {prop.profile_id!r} specifies source_dir={prop.source_dir!r}, "
+            f"which conflicts with account source_dir {source_dir!r}."
+        )
     patterns = [detokenize_markdown(p, rmap) for p in prop.filename_patterns]
     return CsvProfile(
         profile_id=prop.profile_id,
         kind=prop.kind,
+        source_dir=source_dir,
         account_id=None if prop.account_column is not None else account_id,
         account_column=prop.account_column,
         filename_patterns=patterns,
@@ -287,6 +321,7 @@ def _proposal_to_csv_profile(
 def apply_onboard_job(
     result_path: Path,
     data_dir: Path,
+    statements_dir: Path,
     config: WorkspaceConfig,
     *,
     pdf_path: Path,
@@ -326,28 +361,43 @@ def apply_onboard_job(
             raise CasparError(f"Account {account_id!r} not found in config/accounts.yaml.")
         target_account = acct_map[account_id]
 
-    # Verify supplied files match exact SHA-256 hashes from Step 1
+    expected_sdir = target_account.resolved_source_dir()
+
+    # Verify supplied files reside under <statements_dir>/<source_dir>/ and match Step 1 SHA-256 hashes
     supplied_files: dict[str, Path] = {}
-    resolved_pdf = pdf_path.expanduser().resolve()
-    if not resolved_pdf.exists():
-        raise CasparError(f"PDF file not found: {resolved_pdf}")
+    supplied_rels: dict[str, str] = {}
+    resolved_pdf, pdf_rel, _ = resolve_statement_file(
+        pdf_path,
+        statements_dir,
+        expected_source_dir=expected_sdir,
+    )
     supplied_files["pdf"] = resolved_pdf
+    supplied_rels["pdf"] = pdf_rel
 
     if positions_csv_path is not None:
-        pos_p = positions_csv_path.expanduser().resolve()
-        if not pos_p.exists():
-            raise CasparError(f"Positions CSV not found: {pos_p}")
+        pos_p, pos_rel, _ = resolve_statement_file(
+            positions_csv_path,
+            statements_dir,
+            expected_source_dir=expected_sdir,
+        )
         supplied_files["positions_csv"] = pos_p
+        supplied_rels["positions_csv"] = pos_rel
         if activity_csv_path is not None:
-            act_p = activity_csv_path.expanduser().resolve()
-            if not act_p.exists():
-                raise CasparError(f"Activity CSV not found: {act_p}")
+            act_p, act_rel, _ = resolve_statement_file(
+                activity_csv_path,
+                statements_dir,
+                expected_source_dir=expected_sdir,
+            )
             supplied_files["activity_csv"] = act_p
+            supplied_rels["activity_csv"] = act_rel
     elif csv_path is not None:
-        c_p = csv_path.expanduser().resolve()
-        if not c_p.exists():
-            raise CasparError(f"CSV file not found: {c_p}")
+        c_p, c_rel, _ = resolve_statement_file(
+            csv_path,
+            statements_dir,
+            expected_source_dir=expected_sdir,
+        )
         supplied_files["transactions_csv"] = c_p
+        supplied_rels["transactions_csv"] = c_rel
     else:
         raise CasparError("onboard finish requires --csv <path> or --positions-csv <path> alongside --pdf <path>.")
 
@@ -356,6 +406,7 @@ def apply_onboard_job(
             f"File inputs for onboard finish ({sorted(supplied_files.keys())}) do not match "
             f"files sampled in onboard start ({sorted(rmap.file_hashes.keys())})."
         )
+    supplied_shas: dict[str, str] = {}
     for alias, path_val in supplied_files.items():
         actual_sha = compute_file_sha256(path_val.read_bytes())
         expected_sha = rmap.file_hashes[alias]
@@ -364,6 +415,7 @@ def apply_onboard_job(
                 f"File mismatch for {alias!r} ({path_val.name}): SHA-256 does not match the file sampled "
                 f"in `caspar onboard start` ({result.job_id}). Pass the exact same file pair."
             )
+        supplied_shas[alias] = actual_sha
 
     # Gate 1: Verbatim PDF text-layer grounding
     verify_verbatim_grounding(
@@ -397,7 +449,7 @@ def apply_onboard_job(
             )
         seen_new_ids.add(prop.profile_id)
         try:
-            prof = _proposal_to_csv_profile(prop, account_id, rmap)
+            prof = _proposal_to_csv_profile(prop, account_id, rmap, source_dir=expected_sdir)
         except PydanticValidationError as exc:
             raise CasparError(f"Invalid proposed CSV profile {prop.profile_id!r}:\n{exc}") from exc
         proposed_profiles.append((prop.csv_alias, prof))
@@ -407,6 +459,7 @@ def apply_onboard_job(
         *[p for p in config.csv_profiles if p.profile_id not in seen_new_ids],
         *[p for _, p in proposed_profiles],
     ]
+    accounts_with_target = [*[a for a in config.accounts.accounts if a.account_id != account_id], target_account]
     for alias, prof in proposed_profiles:
         csv_file = supplied_files[alias]
         matched = match_csv_profile(
@@ -414,6 +467,8 @@ def apply_onboard_job(
             combined_profiles,
             required_kind=prof.kind,
             target_account=target_account,
+            file_source_dir=expected_sdir,
+            accounts=accounts_with_target,
         )
         if matched.profile_id != prof.profile_id:
             raise CasparError(
@@ -430,6 +485,7 @@ def apply_onboard_job(
         act_path = supplied_files[txns_pair[0]] if txns_pair is not None else None
         act_prof = txns_pair[1] if txns_pair is not None else None
         bundle = build_paired_statement(
+            statements_dir=statements_dir,
             account=target_account,
             pdf_path=resolved_pdf,
             summary=result.pdf_summary,
@@ -443,6 +499,7 @@ def apply_onboard_job(
         assert txns_pair is not None
         txn_alias, txn_prof = txns_pair
         bundle = build_paired_statement(
+            statements_dir=statements_dir,
             account=target_account,
             pdf_path=resolved_pdf,
             summary=result.pdf_summary,
@@ -470,7 +527,17 @@ def apply_onboard_job(
             "and re-run `caspar onboard finish`."
         )
 
+    logged_inputs: list[LoggedInputFile] = [
+        LoggedInputFile(
+            role="pdf" if alias == "pdf" else "csv",
+            path=supplied_rels[alias],
+            sha256=supplied_shas[alias],
+        )
+        for alias in sorted(supplied_files.keys())
+    ]
+
     saved_paths: list[Path] = []
+    applied_rel: str | None = None
     if not dry_run:
         if creating_account:
             updated_accounts = [
@@ -488,6 +555,8 @@ def apply_onboard_job(
             saved_paths.append(dest_prof)
 
         mark_redaction_map_applied(data_dir, result.job_id)
+        applied_rel, applied_sha = save_applied_ai_result(data_dir, result.job_id, raw_obj)
+        logged_inputs.append(LoggedInputFile(role="ai_result", path=applied_rel, sha256=applied_sha))
 
     profile_transfers = sum(1 for t in bundle.statement.transactions if t.is_profile_transfer)
     recon_note = (
@@ -502,4 +571,6 @@ def apply_onboard_job(
         saved_profiles=tuple(saved_paths),
         reconciliation_summary=recon_note,
         warnings=bundle.warnings,
+        applied_result_file=applied_rel,
+        logged_inputs=tuple(logged_inputs),
     )

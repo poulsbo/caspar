@@ -32,6 +32,8 @@ from caspar.models import (
     UserPointerConfig,
     WorkspaceConfig,
 )
+from caspar.ops_log import OPS_LOG_FILENAME, read_operation_log
+from caspar.reconcile import compute_file_sha256
 from caspar.storage import LedgerStore
 
 DEFAULT_CATEGORIES: Final[tuple[Category, ...]] = (
@@ -157,6 +159,95 @@ def resolve_data_dir(cli_data_dir: str | None = None) -> Path:
     )
 
 
+def resolve_statements_dir(
+    data_dir: Path,
+    config: WorkspaceConfig,
+    cli_statements_dir: str | None = None,
+) -> Path:
+    """Resolve statements root strictly: --statements-dir > CASPAR_STATEMENTS_DIR > caspar.yaml > household.yaml."""
+    if cli_statements_dir is not None and cli_statements_dir.strip():
+        return Path(cli_statements_dir.strip()).expanduser().resolve()
+
+    env_dir = os.environ.get("CASPAR_STATEMENTS_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+
+    cfg_file = user_config_path()
+    pointer = load_user_pointer_config(cfg_file)
+    if pointer is not None and pointer.statements_dir is not None and pointer.statements_dir.strip():
+        raw_ptr = Path(pointer.statements_dir.strip()).expanduser()
+        if not raw_ptr.is_absolute():
+            raw_ptr = (cfg_file.parent / raw_ptr).resolve()
+        return raw_ptr.resolve()
+
+    raw_hh = Path(config.household.statements_dir.strip()).expanduser()
+    if not raw_hh.is_absolute():
+        raw_hh = (data_dir / raw_hh).resolve()
+    return raw_hh.resolve()
+
+
+def resolve_statement_file(
+    raw_path: Path,
+    statements_dir: Path,
+    *,
+    expected_source_dir: str | None = None,
+) -> tuple[Path, str, str]:
+    """Validate that a statement file lives inside <statements_dir>/<source_dir>/ and return (abs, posix_rel, dir)."""
+    stmt_root = statements_dir.expanduser().resolve()
+    expanded = raw_path.expanduser()
+    if expanded.is_absolute():
+        resolved = expanded.resolve()
+    else:
+        rel_candidate = (stmt_root / expanded).resolve()
+        resolved = rel_candidate if rel_candidate.exists() else expanded.resolve()
+
+    if not resolved.exists():
+        raise CasparError(f"Statement file not found: {resolved}")
+    if not resolved.is_file():
+        raise CasparError(f"Statement path is not a file: {resolved}")
+    if not resolved.is_relative_to(stmt_root):
+        raise CasparError(
+            f"Statement file {resolved} is outside configured statements_dir ({stmt_root}). "
+            "Place statement files under <statements_dir>/<source_dir>/<YYYY>/ before running Caspar."
+        )
+    rel = resolved.relative_to(stmt_root)
+    if len(rel.parts) < 2:
+        raise CasparError(
+            f"Statement file {resolved.name!r} is directly at the root of statements_dir ({stmt_root}). "
+            "Move it into a <source_dir>/ subdirectory (e.g., <statements_dir>/<source_dir>/2026/)."
+        )
+    file_source_dir = rel.parts[0]
+    if any(part.startswith(".") for part in rel.parts):
+        raise CasparError(f"Statement file {rel.as_posix()!r} cannot reside inside a hidden directory or filename.")
+    if expected_source_dir is not None and file_source_dir != expected_source_dir:
+        raise CasparError(
+            f"Statement file {rel.as_posix()!r} is in source_dir {file_source_dir!r}, expected {expected_source_dir!r}."
+        )
+    return resolved, rel.as_posix(), file_source_dir
+
+
+def resolve_statement_target(raw_path: Path, statements_dir: Path) -> Path:
+    """Resolve a file or directory target for ingest strictly inside statements_dir."""
+    stmt_root = statements_dir.expanduser().resolve()
+    expanded = raw_path.expanduser()
+    if expanded.is_absolute():
+        resolved = expanded.resolve()
+    else:
+        rel_candidate = (stmt_root / expanded).resolve()
+        resolved = rel_candidate if rel_candidate.exists() else expanded.resolve()
+
+    if not resolved.exists():
+        raise CasparError(f"Ingest path does not exist: {resolved}")
+    if not resolved.is_relative_to(stmt_root):
+        raise CasparError(
+            f"Ingest path {resolved} is outside configured statements_dir ({stmt_root}). "
+            "Caspar only ingests files located inside statements_dir."
+        )
+    if resolved.is_file():
+        resolve_statement_file(resolved, stmt_root)
+    return resolved
+
+
 def _read_yaml_raw(path: Path) -> object:
     try:
         text = path.read_text(encoding="utf-8")
@@ -197,18 +288,37 @@ def _load_model[T: BaseModel](path: Path, model_cls: type[T]) -> T:
 def init_workspace(
     data_dir: Path,
     *,
+    statements_dir: str | None = None,
     force: bool = False,
     set_default: bool = False,
 ) -> tuple[list[Path], list[Path], bool]:
     """Initialize a Caspar workspace and optionally update ~/.config/caspar.yaml."""
     root = data_dir.expanduser().resolve()
+    pointer_stmt_dir: str | None = None
+    if statements_dir is not None and statements_dir.strip():
+        raw_stmt = Path(statements_dir.strip()).expanduser()
+        resolved_stmt_dir = raw_stmt.resolve()
+        if resolved_stmt_dir == root:
+            raise CasparUsageError(
+                "statements_dir cannot be the same directory as data_dir; "
+                "pass a subdirectory (such as 'statements') or a separate directory."
+            )
+        if resolved_stmt_dir.is_relative_to(root):
+            hh_stmt_cfg = resolved_stmt_dir.relative_to(root).as_posix()
+        else:
+            hh_stmt_cfg = str(resolved_stmt_dir)
+            pointer_stmt_dir = str(resolved_stmt_dir)
+    else:
+        hh_stmt_cfg = "statements"
+        resolved_stmt_dir = (root / "statements").resolve()
+
     subdirs = (
         root / "config" / "csv_profiles",
-        root / "inbox",
-        root / "archive",
+        resolved_stmt_dir,
         root / "ledger",
         root / "ai_jobs" / "outbox",
         root / "ai_jobs" / "inbox",
+        root / "ai_jobs" / "applied",
         root / "ai_jobs" / ".redaction_maps",
         root / "reports",
     )
@@ -223,6 +333,7 @@ def init_workspace(
             root / "config" / "household.yaml",
             HouseholdConfig(
                 reporting_currency="USD",
+                statements_dir=hh_stmt_cfg,
                 members=[HouseholdMember(member_id="primary", name="Primary Member", role=MemberRole.ADULT)],
             ),
         ),
@@ -260,7 +371,7 @@ def init_workspace(
     cfg_file = user_config_path()
     wrote_user_cfg = False
     if not cfg_file.exists() or set_default:
-        write_yaml_atomic(cfg_file, UserPointerConfig(data_dir=str(root)))
+        write_yaml_atomic(cfg_file, UserPointerConfig(data_dir=str(root), statements_dir=pointer_stmt_dir))
         wrote_user_cfg = True
 
     return created, skipped, wrote_user_cfg
@@ -301,8 +412,8 @@ def load_workspace_config(data_dir: Path) -> WorkspaceConfig:
     return assert_type(result, WorkspaceConfig)
 
 
-def validate_workspace(data_dir: Path) -> list[str]:
-    """Validate all YAML configs, SQLite ledger integrity, and cross-store references."""
+def validate_workspace(data_dir: Path, *, cli_statements_dir: str | None = None) -> list[str]:
+    """Validate all YAML configs, statements_dir, ops_log.jsonl, SQLite ledger integrity, and cross-store refs."""
     errors: list[str] = []
 
     cfg_file = user_config_path()
@@ -317,6 +428,20 @@ def validate_workspace(data_dir: Path) -> list[str]:
     except CasparError as exc:
         errors.append(str(exc))
         return errors
+
+    statements_dir: Path | None = None
+    try:
+        statements_dir = resolve_statements_dir(data_dir, config, cli_statements_dir)
+        if not statements_dir.is_dir():
+            errors.append(f"Missing statements_dir directory: {statements_dir}")
+    except CasparError as exc:
+        errors.append(str(exc))
+
+    if (data_dir / OPS_LOG_FILENAME).exists():
+        try:
+            read_operation_log(data_dir)
+        except CasparError as exc:
+            errors.append(str(exc))
 
     # Unique member IDs
     member_ids: set[str] = set()
@@ -427,9 +552,46 @@ def validate_workspace(data_dir: Path) -> list[str]:
     holdings = store.get_holdings()
     transactions = store.get_transactions()
 
+    stmt_root = statements_dir.resolve() if statements_dir is not None and statements_dir.is_dir() else None
     for stmt in statements:
         if stmt.account_id not in account_ids:
             errors.append(f"ledger/caspar.db (statement {stmt.statement_id}): unknown account_id {stmt.account_id!r}")
+        if stmt_root is not None:
+            src_path = (stmt_root / stmt.source_file).resolve()
+            if not src_path.is_relative_to(stmt_root):
+                errors.append(
+                    f"ledger/caspar.db (statement {stmt.statement_id}): "
+                    f"source_file {stmt.source_file!r} escapes statements_dir"
+                )
+            elif not src_path.is_file():
+                errors.append(
+                    f"ledger/caspar.db (statement {stmt.statement_id}): missing source file {stmt.source_file!r}"
+                )
+            else:
+                actual_sha = compute_file_sha256(src_path.read_bytes())
+                if actual_sha != stmt.file_sha256:
+                    errors.append(
+                        f"ledger/caspar.db (statement {stmt.statement_id}): "
+                        f"SHA-256 mismatch for source file {stmt.source_file!r}"
+                    )
+            for comp in stmt.companion_files:
+                comp_path = (stmt_root / comp.path).resolve()
+                if not comp_path.is_relative_to(stmt_root):
+                    errors.append(
+                        f"ledger/caspar.db (statement {stmt.statement_id}): "
+                        f"companion file {comp.path!r} escapes statements_dir"
+                    )
+                elif not comp_path.is_file():
+                    errors.append(
+                        f"ledger/caspar.db (statement {stmt.statement_id}): missing companion file {comp.path!r}"
+                    )
+                else:
+                    comp_sha = compute_file_sha256(comp_path.read_bytes())
+                    if comp_sha != comp.sha256:
+                        errors.append(
+                            f"ledger/caspar.db (statement {stmt.statement_id}): "
+                            f"SHA-256 mismatch for companion file {comp.path!r}"
+                        )
 
     for bal in balances:
         if bal.account_id not in account_ids:

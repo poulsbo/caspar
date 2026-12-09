@@ -17,6 +17,7 @@ from caspar.models import (
     Account,
     AccountType,
     AssetClass,
+    BalanceSource,
     CasparError,
     ClassificationOrigin,
     FxRate,
@@ -73,6 +74,51 @@ def normalize_merchant(raw_description: str) -> str:
 
 def compute_file_sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
+
+
+def make_statement_id(
+    account_id: str,
+    file_sha256: str,
+    period_end: date,
+    companion_shas: Sequence[str] = (),
+) -> str:
+    """Derive deterministic statement_id from account, SHA-256 digests, and period_end."""
+    joined_comp = ",".join(sorted(companion_shas))
+    raw = f"{account_id}|{file_sha256}|{period_end.isoformat()}|{joined_comp}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return f"stmt-{period_end.strftime('%Y%m')}-{digest[:10]}"
+
+
+def make_txn_id(account_id: str, dedup_fingerprint: str) -> str:
+    """Derive deterministic txn_id from account_id and dedup_fingerprint."""
+    raw = f"{account_id}|{dedup_fingerprint}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return f"txn-{digest[:12]}"
+
+
+def make_snapshot_id(
+    account_id: str,
+    statement_id: str | None,
+    as_of_date: date,
+    source: BalanceSource,
+) -> str:
+    """Derive deterministic balance snapshot_id."""
+    raw = f"{account_id}|{statement_id or ''}|{as_of_date.isoformat()}|{source.value}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return f"bal-{digest[:12]}"
+
+
+def make_holding_id(
+    account_id: str,
+    statement_id: str | None,
+    as_of_date: date,
+    symbol: str,
+    occurrence: int = 1,
+) -> str:
+    """Derive deterministic holding_id."""
+    raw = f"{account_id}|{statement_id or ''}|{as_of_date.isoformat()}|{symbol.upper()}|{occurrence}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    return f"hold-{digest[:12]}"
 
 
 def build_dedup_fingerprints(

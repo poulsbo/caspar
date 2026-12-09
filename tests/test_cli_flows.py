@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import zipfile
 from datetime import date
@@ -23,7 +24,9 @@ from caspar.models import (
     HouseholdConfig,
     HouseholdMember,
     MemberRole,
+    OperationLogEntry,
 )
+from caspar.ops_log import OPS_LOG_FILENAME, read_operation_log
 from caspar.storage import LedgerStore
 from caspar.workspace import write_yaml_atomic
 
@@ -42,6 +45,7 @@ def _setup_household_clean_fx(
     xdg_dir = tmp_path / "xdg"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
     monkeypatch.delenv("CASPAR_DATA_DIR", raising=False)
+    monkeypatch.delenv("CASPAR_STATEMENTS_DIR", raising=False)
 
     data_dir = tmp_path / "caspar-data"
     assert run_cli(["init", str(data_dir)]) == 0
@@ -143,6 +147,7 @@ def test_config_resolution_init_and_no_cwd_fallback(
     xdg_dir = tmp_path / "xdg"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
     monkeypatch.delenv("CASPAR_DATA_DIR", raising=False)
+    monkeypatch.delenv("CASPAR_STATEMENTS_DIR", raising=False)
 
     # Without ~/.config/caspar.yaml, validate must fail with exit 2 even inside a directory with config/household.yaml
     ws_dir = tmp_path / "ws"
@@ -174,7 +179,9 @@ def test_ingest_csv_transfers_dedup_holdings_and_ambiguous_profile(
     data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
 
     # Create a checking CSV with 2 identical legitimate same-day coffees, payroll, and a card payment transfer
-    checking_csv = data_dir / "inbox" / "chase_checking_2026-11.csv"
+    chase_dir = data_dir / "statements" / "chase_bank" / "2026"
+    chase_dir.mkdir(parents=True, exist_ok=True)
+    checking_csv = chase_dir / "chase_checking_2026-11.csv"
     checking_csv.write_text(
         "Date,Description,Amount,Opening,Closing,Running\n"
         "2026-11-01,ACME PAYROLL,5000.00,10000.00,14490.00,15000.00\n"
@@ -221,7 +228,7 @@ def test_ingest_csv_transfers_dedup_holdings_and_ambiguous_profile(
             closing_balance_column="Closing",
         ),
     )
-    cc_csv = data_dir / "inbox" / "sapphire_2026-11.csv"
+    cc_csv = chase_dir / "sapphire_2026-11.csv"
     cc_csv.write_text(
         "Date,Description,Amount,Opening,Closing\n"
         "2026-11-10,TRADER JOE'S #124,-120.00,-500.00,-120.00\n"
@@ -244,7 +251,9 @@ def test_ingest_csv_transfers_dedup_holdings_and_ambiguous_profile(
             cash_row_patterns=[r"VMFXX"],
         ),
     )
-    brok_csv = data_dir / "inbox" / "vanguard_holdings_2026-11.csv"
+    vg_dir = data_dir / "statements" / "vanguard" / "2026"
+    vg_dir.mkdir(parents=True, exist_ok=True)
+    brok_csv = vg_dir / "vanguard_holdings_2026-11.csv"
     brok_csv.write_text(
         "Symbol,Name,Shares,MarketValue\n"
         "VTI,Vanguard Total Stock ETF,100,28500.00\n"
@@ -252,8 +261,10 @@ def test_ingest_csv_transfers_dedup_holdings_and_ambiguous_profile(
         encoding="utf-8",
     )
 
-    # Also place a dummy PDF in inbox/ to confirm ingest reports it cleanly without crashing
-    (data_dir / "inbox" / "wise_2026-11.pdf").write_bytes(b"%PDF-1.4 dummy pdf")
+    # Also place a dummy PDF under wise/2026/ to confirm ingest reports it cleanly without crashing
+    wise_dir = data_dir / "statements" / "wise" / "2026"
+    wise_dir.mkdir(parents=True, exist_ok=True)
+    (wise_dir / "wise_2026-11.pdf").write_bytes(b"%PDF-1.4 dummy pdf")
 
     assert run_cli(["ingest"]) == 0
     out = capsys.readouterr().out
@@ -275,10 +286,9 @@ def test_ingest_csv_transfers_dedup_holdings_and_ambiguous_profile(
     assert vti.unit_price == Decimal("285")
     assert vti.price_source.value == "derived_from_statement"
 
-    # Duplicate SHA-256 re-ingest must fail cleanly
-    archived_csv = data_dir / "archive" / "2026-11" / "chase_checking_2026-11.csv"
-    assert archived_csv.exists()
-    assert run_cli(["ingest", str(archived_csv)]) == 1
+    # Duplicate SHA-256 explicit re-ingest must fail cleanly; source stays in place
+    assert checking_csv.exists()
+    assert run_cli(["ingest", str(checking_csv)]) == 1
     assert run_cli(["validate"]) == 0
 
 
@@ -291,7 +301,9 @@ def test_reconciliation_diagnostics_and_ai_reconcile_job(
     data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
 
     # Statement has a $15.00 missing bank fee: opening 1000 - 100 = 900, closing = 885 -> delta = -15.00
-    bad_csv = data_dir / "inbox" / "chase_checking_2026-11.csv"
+    chase_dir = data_dir / "statements" / "chase_bank" / "2026"
+    chase_dir.mkdir(parents=True, exist_ok=True)
+    bad_csv = chase_dir / "chase_checking_2026-11.csv"
     bad_csv.write_text(
         "Date,Description,Amount,Opening,Closing,Running\n2026-11-05,GROCERY MARKET,-100.00,1000.00,885.00,900.00\n",
         encoding="utf-8",
@@ -406,7 +418,9 @@ def test_offline_ai_pii_redaction_few_shot_and_override_non_clobber(
     data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
 
     # Ingest checking CSV containing PII in raw descriptions (member name, email, phone, account-like number)
-    csv_file = data_dir / "inbox" / "chase_checking_2026-11.csv"
+    chase_dir = data_dir / "statements" / "chase_bank" / "2026"
+    chase_dir.mkdir(parents=True, exist_ok=True)
+    csv_file = chase_dir / "chase_checking_2026-11.csv"
     csv_file.write_text(
         "Date,Description,Amount,Opening,Closing,Running\n"
         "2026-11-02,ZELLE ALEX RIVERA alex@example.com 555-867-5309 ACCT 77441199,-200.00,5000.00,4550.00,4800.00\n"
@@ -625,6 +639,8 @@ def test_virtual_accounts_life_events_mad_report_and_export_csv(
         == 0
     )
 
+    chase_dir = data_dir / "statements" / "chase_bank" / "2026"
+    chase_dir.mkdir(parents=True, exist_ok=True)
     for m_key, ob, cb, pay, groc, wire in months_data:
         rows = [
             "Date,Description,Amount,Opening,Closing",
@@ -633,7 +649,7 @@ def test_virtual_accounts_life_events_mad_report_and_export_csv(
         ]
         if wire is not None:
             rows.append(f"{m_key}-15,ESCROW WIRE HOME DOWN PAYMENT,{wire},{ob},{cb}")
-        p = data_dir / "inbox" / f"chase_checking_{m_key}.csv"
+        p = chase_dir / f"chase_checking_{m_key}.csv"
         p.write_text("\n".join(rows) + "\n", encoding="utf-8")
         assert run_cli(["ingest"]) == 0
 
@@ -885,7 +901,9 @@ def test_onboard_two_step_orthogonal_and_pii_redaction(
     data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
 
     # Non-matching filenames with banner rows, separate Debit/Credit columns, footer total, and PII
-    amex_csv = data_dir / "inbox" / "amex_download_nov.csv"
+    amex_dir = data_dir / "statements" / "american_express" / "2026"
+    amex_dir.mkdir(parents=True, exist_ok=True)
+    amex_csv = amex_dir / "amex_download_nov.csv"
     amex_csv.write_text(
         "American Express Card Statement Export\n"
         "Cardholder: Alex Rivera (Account 88332211)\n"
@@ -898,7 +916,7 @@ def test_onboard_two_step_orthogonal_and_pii_redaction(
         "TOTAL ACTIVITY,300.00,50.00\n",
         encoding="utf-8",
     )
-    amex_pdf = data_dir / "inbox" / "Statement_2026_11_18.pdf"
+    amex_pdf = amex_dir / "Statement_2026_11_18.pdf"
     amex_pdf.write_bytes(
         _build_minimal_pdf(
             [
@@ -1040,7 +1058,7 @@ def test_onboard_two_step_orthogonal_and_pii_redaction(
     assert any(a["account_id"] == "amex_gold" for a in accts_after["accounts"])
     assert run_cli(["validate"]) == 0
 
-    # Orthogonal guarantee: ZERO database writes and ZERO inbox file moves!
+    # Orthogonal guarantee: ZERO database writes and ZERO statement file moves!
     store = LedgerStore(data_dir / "ledger" / "caspar.db")
     assert store.get_statements() == []
     assert store.get_transactions() == []
@@ -1106,7 +1124,9 @@ def test_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     )
 
     # 1. Explicit non-matching credit-card pair -> export-ai extract -> verbatim grounding check -> verified import
-    card_csv = data_dir / "inbox" / "raw_card_nov.csv"
+    chase_dir = data_dir / "statements" / "chase_bank" / "2026"
+    chase_dir.mkdir(parents=True, exist_ok=True)
+    card_csv = chase_dir / "raw_card_nov.csv"
     card_csv.write_text(
         "Chase Card Download\n"
         "Posted,Merchant,Debit,Credit\n"
@@ -1116,7 +1136,7 @@ def test_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
         "Footer summary ignored\n",
         encoding="utf-8",
     )
-    card_pdf = data_dir / "inbox" / "statement_nov_sapphire.pdf"
+    card_pdf = chase_dir / "statement_nov_sapphire.pdf"
     card_pdf.write_bytes(
         _build_minimal_pdf(
             [
@@ -1191,7 +1211,7 @@ def test_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     assert card_csv.exists()
     assert card_pdf.exists()
 
-    # Exact verbatim figures -> verified paired commit & archival
+    # Exact verbatim figures -> verified paired commit (files stay in place)
     good_card_res = data_dir / "ai_jobs" / "inbox" / "card_good.json"
     good_card_res.write_text(
         json.dumps(
@@ -1216,23 +1236,28 @@ def test_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
         encoding="utf-8",
     )
     assert run_cli(["import-ai", str(good_card_res)]) == 0
-    assert (data_dir / "archive" / "2026-11" / "raw_card_nov.csv").exists()
-    assert (data_dir / "archive" / "2026-11" / "statement_nov_sapphire.pdf").exists()
+    assert card_csv.exists()
+    assert card_pdf.exists()
+    card_stmt = LedgerStore(data_dir / "ledger" / "caspar.db").get_statements()[0]
+    assert card_stmt.source_file == "chase_bank/2026/raw_card_nov.csv"
+    assert [c.path for c in card_stmt.companion_files] == ["chase_bank/2026/statement_nov_sapphire.pdf"]
 
-    # 2. Auto-discovered Brokerage Positions + Activity + PDF stem pair in inbox/
-    (data_dir / "inbox" / "vanguard_2026-11_positions.csv").write_text(
+    # 2. Auto-discovered Brokerage Positions + Activity + PDF stem pair in statements/vanguard/2026/
+    vg_dir = data_dir / "statements" / "vanguard" / "2026"
+    vg_dir.mkdir(parents=True, exist_ok=True)
+    (vg_dir / "vanguard_2026-11_positions.csv").write_text(
         "Symbol,Investment Name,Shares,Share Price,Total Value\n"
         "VTI,Vanguard Total Stock ETF,100,285.00,28500.00\n"
         "VMFXX,Federal Money Market Settlement Fund,1500,1.00,1500.00\n",
         encoding="utf-8",
     )
-    (data_dir / "inbox" / "vanguard_2026-11_activity.csv").write_text(
+    (vg_dir / "vanguard_2026-11_activity.csv").write_text(
         "Trade Date,Transaction Description,Net Amount\n"
         "2026-11-05,Buy VTI 10 shares,-2850.00\n"
         "2026-11-20,Dividend VTI,125.00\n",
         encoding="utf-8",
     )
-    (data_dir / "inbox" / "vanguard_2026-11.pdf").write_bytes(
+    (vg_dir / "vanguard_2026-11.pdf").write_bytes(
         _build_minimal_pdf(
             [
                 "Vanguard Brokerage Statement",
@@ -1251,7 +1276,7 @@ def test_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     assert "vanguard_2026-11_positions.csv" in ingest_pair_out
     assert "vanguard_2026-11_activity.csv" in ingest_pair_out
     assert "export-ai extract" in ingest_pair_out
-    assert (data_dir / "inbox" / "vanguard_2026-11.pdf").exists()
+    assert (vg_dir / "vanguard_2026-11.pdf").exists()
     assert all(
         s.account_id != "vanguard_taxable" for s in LedgerStore(data_dir / "ledger" / "caspar.db").get_statements()
     )
@@ -1301,12 +1326,12 @@ def test_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     assert sum((h.market_value for h in vg_holds), Decimal("0")) == Decimal("30000.00")
 
     # 3. Zero-AI manual paired fast path on `caspar ingest`
-    dec_csv = data_dir / "inbox" / "sapphire_2026-12.csv"
+    dec_csv = chase_dir / "sapphire_2026-12.csv"
     dec_csv.write_text(
         "Posted,Merchant,Debit,Credit\n12/05/2026,COFFEE ROASTERS,25.00,\n",
         encoding="utf-8",
     )
-    dec_pdf = data_dir / "inbox" / "sapphire_2026-12.pdf"
+    dec_pdf = chase_dir / "sapphire_2026-12.pdf"
     dec_pdf.write_bytes(_build_minimal_pdf(["Sapphire Reserve 2026-12-01 to 2026-12-31 New Balance $275.00"]))
     assert (
         run_cli(
@@ -1326,10 +1351,11 @@ def test_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
         )
         == 0
     )
-    assert (data_dir / "archive" / "2026-12" / "sapphire_2026-12.pdf").exists()
+    assert dec_pdf.exists()
+    assert dec_csv.exists()
 
     # 4. Encrypted & Scanned PDF rejection with actionable recovery guidance
-    enc_pdf = tmp_path / "encrypted.pdf"
+    enc_pdf = chase_dir / "encrypted.pdf"
     enc_pdf.write_bytes(_build_minimal_pdf(["Secret"], encrypted=True))
     capsys.readouterr()
     assert (
@@ -1338,7 +1364,7 @@ def test_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
                 "export-ai",
                 "extract",
                 "--csv",
-                str(data_dir / "archive" / "2026-12" / "sapphire_2026-12.csv"),
+                str(dec_csv),
                 "--pdf",
                 str(enc_pdf),
             ]
@@ -1349,7 +1375,7 @@ def test_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
     assert "encrypted.pdf" in enc_err
     assert "decrypt" in enc_err.lower()
 
-    scan_pdf = tmp_path / "scanned.pdf"
+    scan_pdf = chase_dir / "scanned.pdf"
     scan_pdf.write_bytes(_build_minimal_pdf([]))
     capsys.readouterr()
     assert (
@@ -1358,7 +1384,7 @@ def test_paired_csv_pdf_extract_brokerage_grounding_and_manual_fast_path(
                 "export-ai",
                 "extract",
                 "--csv",
-                str(data_dir / "archive" / "2026-12" / "sapphire_2026-12.csv"),
+                str(dec_csv),
                 "--pdf",
                 str(scan_pdf),
             ]
@@ -1380,7 +1406,9 @@ def test_report_sign_safe_uncategorized_stale_statements_and_coverage_note(
     data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
 
     # 1. Checking statement from August only (>45d stale when reporting November)
-    old_checking = data_dir / "inbox" / "chase_checking_2026-08.csv"
+    chase_dir = data_dir / "statements" / "chase_bank" / "2026"
+    chase_dir.mkdir(parents=True, exist_ok=True)
+    old_checking = chase_dir / "chase_checking_2026-08.csv"
     old_checking.write_text(
         "Date,Description,Amount,Opening,Closing\n2026-08-15,AUGUST PAYROLL,3000.00,1000.00,4000.00\n",
         encoding="utf-8",
@@ -1402,14 +1430,14 @@ def test_report_sign_safe_uncategorized_stale_statements_and_coverage_note(
             closing_balance_column="Closing",
         ),
     )
-    cc_csv = data_dir / "inbox" / "sapphire_2026-11.csv"
+    cc_csv = chase_dir / "sapphire_2026-11.csv"
     cc_csv.write_text(
         "Date,Description,Amount,Opening,Closing\n"
         "2026-11-05,CASHBACK REWARD CREDIT,200.00,-200.00,-50.00\n"
         "2026-11-10,CORNER CAFE,-50.00,-200.00,-50.00\n",
         encoding="utf-8",
     )
-    cc_pdf = data_dir / "inbox" / "sapphire_2026-11.pdf"
+    cc_pdf = chase_dir / "sapphire_2026-11.pdf"
     cc_pdf.write_bytes(_build_minimal_pdf(["Sapphire Reserve 2026-10-19 to 2026-11-18 Closing Balance $50.00"]))
     assert (
         run_cli(
@@ -1473,13 +1501,15 @@ def test_credit_card_statement_payment_auto_and_manual_linking(
         ),
     )
 
+    chase_dir = data_dir / "statements" / "chase_bank" / "2026"
+    chase_dir.mkdir(parents=True, exist_ok=True)
     # 1. Three Sapphire card CSV statements (Sep -$500 partial refund case, Oct -$350 1-pay, Nov -$300 2-pay split)
     for stem, end, amt, bal in (
         ("sapphire_2026-09", "2026-09-18", "-500.00", "-500.00"),
         ("sapphire_2026-10", "2026-10-18", "-350.00", "-350.00"),
         ("sapphire_2026-11", "2026-11-18", "-300.00", "-300.00"),
     ):
-        (data_dir / "inbox" / f"{stem}.csv").write_text(
+        (chase_dir / f"{stem}.csv").write_text(
             f"Date,Description,Amount,Opening,Closing\n{end},RETAIL PURCHASE,{amt},0.00,{bal}\n",
             encoding="utf-8",
         )
@@ -1489,20 +1519,20 @@ def test_credit_card_statement_payment_auto_and_manual_linking(
     #    - Oct 12: -$450.00 autopay for Sep -$500 statement (reduced by $50 post-close return -> must NOT guess!)
     #    - Nov 10: -$350.00 autopay for Oct -$350 statement (single exact auto-match BEFORE Dec card statement!)
     #    - Nov 25 (-$100) + Dec 08 (-$200): 2-payment prepayment split for Nov -$300 statement (exact subset match!)
-    (data_dir / "inbox" / "chase_checking_2026-10.csv").write_text(
+    (chase_dir / "chase_checking_2026-10.csv").write_text(
         "Date,Description,Amount,Opening,Closing\n"
         "2026-10-01,ACME PAYROLL,5000.00,10000.00,14550.00\n"
         "2026-10-12,CHASE SAPPHIRE AUTOPAY,-450.00,10000.00,14550.00\n",
         encoding="utf-8",
     )
-    (data_dir / "inbox" / "chase_checking_2026-11.csv").write_text(
+    (chase_dir / "chase_checking_2026-11.csv").write_text(
         "Date,Description,Amount,Opening,Closing\n"
         "2026-11-01,ACME PAYROLL,5000.00,14550.00,19100.00\n"
         "2026-11-10,CHASE SAPPHIRE AUTOPAY,-350.00,14550.00,19100.00\n"
         "2026-11-25,CHASE CARD PAYMENT,-100.00,14550.00,19100.00\n",
         encoding="utf-8",
     )
-    (data_dir / "inbox" / "chase_checking_2026-12.csv").write_text(
+    (chase_dir / "chase_checking_2026-12.csv").write_text(
         "Date,Description,Amount,Opening,Closing\n2026-12-08,CHASE CARD PAYMENT,-200.00,19100.00,18900.00\n",
         encoding="utf-8",
     )
@@ -1619,7 +1649,9 @@ def test_multi_account_csv_consolidated_pdf_and_coarse_pdf_only(
     )
 
     # Multi-account Activity CSV (unhyphenated account numbers, leading blanks, core SPAXX sweep, disclaimer footer)
-    hist_csv = tmp_path / "Accounts_History_2026-11-30.csv"
+    fid_dir = data_dir / "statements" / "fidelity" / "2026"
+    fid_dir.mkdir(parents=True, exist_ok=True)
+    hist_csv = fid_dir / "Accounts_History_2026-11-30.csv"
     hist_csv.write_text(
         "\n\n"
         "Run Date,Account,Account Number,Action,Symbol,Description,Amount ($)\n"
@@ -1635,7 +1667,7 @@ def test_multi_account_csv_consolidated_pdf_and_coarse_pdf_only(
     )
 
     # Consolidated multi-account digital PDF (hyphenated numbers + middle-initial member name ALEX M RIVERA)
-    pdf_path = tmp_path / "Consolidated_2026-10.pdf"
+    pdf_path = fid_dir / "Consolidated_2026-10.pdf"
     pdf_path.write_bytes(
         _build_minimal_pdf(
             [
@@ -1830,8 +1862,15 @@ def test_multi_account_csv_consolidated_pdf_and_coarse_pdf_only(
     stmts = store.get_statements()
     assert len(stmts) == 3
     assert all(s.reconciliation_status.value == "verified" for s in stmts)
-    assert (data_dir / "archive" / "2026-10" / hist_csv.name).exists()
-    assert (data_dir / "archive" / "2026-10" / pdf_path.name).exists()
+    assert hist_csv.exists()
+    assert pdf_path.exists()
+    by_acct = {s.account_id: s for s in stmts}
+    assert by_acct["cma_checking"].source_file == f"fidelity/2026/{hist_csv.name}"
+    assert [c.path for c in by_acct["cma_checking"].companion_files] == [f"fidelity/2026/{pdf_path.name}"]
+    assert by_acct["roth_ira"].source_file == f"fidelity/2026/{hist_csv.name}"
+    assert [c.path for c in by_acct["roth_ira"].companion_files] == [f"fidelity/2026/{pdf_path.name}"]
+    assert by_acct["spouse_ira"].source_file == f"fidelity/2026/{pdf_path.name}"
+    assert by_acct["spouse_ira"].companion_files == []
 
     # 3. Standalone multi-account Positions CSV: --account slicing, atomic pre-check, and per-account dedup
     write_yaml_atomic(
@@ -1850,7 +1889,7 @@ def test_multi_account_csv_consolidated_pdf_and_coarse_pdf_only(
             cash_row_patterns=[r"\*\*$", "HELD IN MONEY MARKET"],
         ),
     )
-    pos_csv = tmp_path / "Portfolio_Positions_Nov-30-2026.csv"
+    pos_csv = hist_csv.parent / "Portfolio_Positions_Nov-30-2026.csv"
     pos_csv.write_text(
         "Account number,Symbol,Description,Quantity,Last price,Current value,\n"
         "X99112233,SPAXX**,HELD IN MONEY MARKET,,,$2000.00,\n"
@@ -1862,17 +1901,17 @@ def test_multi_account_csv_consolidated_pdf_and_coarse_pdf_only(
     # Slice only roth_ira first using --account
     assert run_cli(["ingest", str(pos_csv), "--account", "roth_ira", "--as-of", "2026-11-30"]) == 0
     assert len(store.get_statements()) == 4
-    archived_pos = data_dir / "archive" / "2026-11" / pos_csv.name
+    assert pos_csv.exists()
     # Re-ingesting the full multi-account CSV fails atomically on roth_ira without partially committing cma_checking
-    assert run_cli(["ingest", str(archived_pos), "--as-of", "2026-11-30"]) == 1
+    assert run_cli(["ingest", str(pos_csv), "--as-of", "2026-11-30"]) == 1
     assert len(store.get_statements()) == 4
     # Ingesting the remaining cma_checking slice succeeds, while re-ingesting cma_checking fails
-    assert run_cli(["ingest", str(archived_pos), "--account", "cma_checking", "--as-of", "2026-11-30"]) == 0
+    assert run_cli(["ingest", str(pos_csv), "--account", "cma_checking", "--as-of", "2026-11-30"]) == 0
     assert len(store.get_statements()) == 5
-    assert run_cli(["ingest", str(archived_pos), "--account", "cma_checking", "--as-of", "2026-11-30"]) == 1
+    assert run_cli(["ingest", str(pos_csv), "--account", "cma_checking", "--as-of", "2026-11-30"]) == 1
 
     # 4. Multi-account Positions CSV + consolidated PDF with explicit --account ignores unconfigured CSV rows
-    pos_extra_csv = tmp_path / "Portfolio_Positions_Extra.csv"
+    pos_extra_csv = hist_csv.parent / "Portfolio_Positions_Extra.csv"
     pos_extra_csv.write_text(
         "Account number,Symbol,Description,Quantity,Last price,Current value,\n"
         "UNCONFIGURED-999,VTI,VANGUARD TOTAL,10,$250.00,$2500.00,\n"
@@ -1886,7 +1925,7 @@ def test_multi_account_csv_consolidated_pdf_and_coarse_pdf_only(
                 "export-ai",
                 "extract",
                 "--pdf",
-                str(data_dir / "archive" / "2026-10" / pdf_path.name),
+                str(pdf_path),
                 "--positions-csv",
                 str(pos_extra_csv),
                 "--account",
@@ -1924,6 +1963,7 @@ def test_multi_section_csv_non_ticker_holdings_prior_date_grounding_and_pdf_reda
     xdg_dir = tmp_path / "xdg"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
     monkeypatch.delenv("CASPAR_DATA_DIR", raising=False)
+    monkeypatch.delenv("CASPAR_STATEMENTS_DIR", raising=False)
 
     data_dir = tmp_path / "ws"
     assert run_cli(["init", str(data_dir)]) == 0
@@ -1944,7 +1984,9 @@ def test_multi_section_csv_non_ticker_holdings_prior_date_grounding_and_pdf_reda
         f"88112233,2026-08-{day:02d},2026-08-{day:02d},Dividend,Dividend Received,VMMXX,1.00,1.0,1.00,0.0,1.00,"
         for day in range(1, 26)
     )
-    stacked_csv = data_dir / "inbox" / "Brokerage_and_Plan_2026-11-30.csv"
+    acme_dir = data_dir / "statements" / "acme" / "2026"
+    acme_dir.mkdir(parents=True, exist_ok=True)
+    stacked_csv = acme_dir / "Brokerage_and_Plan_2026-11-30.csv"
     stacked_csv.write_text(
         "Account Number,Investment Name,Symbol,Shares,Share Price,Total Value,\n"
         "88112233,ACME FEDERAL MONEY MARKET,MMFXX,900000.00,1,900000.00,\n"
@@ -1971,7 +2013,7 @@ def test_multi_section_csv_non_ticker_holdings_prior_date_grounding_and_pdf_reda
     # PDF with prior-period closing date ("Value on 09/30/2026"), full middle name ("Jordan Taylor Kim"),
     # upright mailing/advisor/salutation blocks (including on a shared multi-column layout row),
     # and a 90-degree rotated envelope mailing address block that must be discarded before redaction.
-    pdf_path = data_dir / "inbox" / "2026-10_Statement.pdf"
+    pdf_path = acme_dir / "2026-10_Statement.pdf"
     pdf_path.write_bytes(
         _build_minimal_pdf(
             [
@@ -2227,22 +2269,22 @@ def test_multi_section_csv_non_ticker_holdings_prior_date_grounding_and_pdf_reda
     assert sum(1 for t in brok_txns if t.is_internal_transfer) == 1
 
     # 5. Standalone ingest of the same multi-section CSV for employer_401k disambiguates Section 3 without --profile
-    archived_csv = data_dir / "archive" / "2026-10" / stacked_csv.name
-    assert archived_csv.exists()
-    assert run_cli(["ingest", str(archived_csv), "--account", "employer_401k", "--as-of", "2026-11-30"]) == 0
+    assert stacked_csv.exists()
+    assert pdf_path.exists()
+    assert run_cli(["ingest", str(stacked_csv), "--account", "employer_401k", "--as-of", "2026-11-30"]) == 0
 
     plan_holdings = [h for h in store.get_holdings() if h.account_id == "employer_401k"]
     assert {h.symbol for h in plan_holdings} == {"TARGET RETIRE 2035 TR", "INSTL 500 INDEX TRUST"}
     assert sum((h.market_value for h in plan_holdings), Decimal("0")) == Decimal("150500.00")
 
     # 6. Zero-AI paired manual ingest also auto-selects dual-table CSV via --csv --pdf --account --dry-run
-    assert archived_csv.exists()
-    copy_csv = tmp_path / "Brokerage_and_Plan_2026-11-30_copy.csv"
-    copy_csv.write_bytes(archived_csv.read_bytes())
+    assert stacked_csv.exists()
+    copy_csv = stacked_csv.parent / "Brokerage_and_Plan_2026-11-30_copy.csv"
+    copy_csv.write_bytes(stacked_csv.read_bytes())
     # Distinct SHA-256 via trailing newline so dry-run reaches full reconciliation
     copy_csv.write_text(copy_csv.read_text(encoding="utf-8") + "\n", encoding="utf-8")
-    copy_pdf = tmp_path / "2026-10_Statement_copy.pdf"
-    copy_pdf.write_bytes((data_dir / "archive" / "2026-10" / pdf_path.name).read_bytes() + b"\n")
+    copy_pdf = pdf_path.parent / "2026-10_Statement_copy.pdf"
+    copy_pdf.write_bytes(pdf_path.read_bytes() + b"\n")
     assert (
         run_cli(
             [
@@ -2358,12 +2400,16 @@ def test_unlinked_likely_credit_card_payments_missing_statement(
     )
 
     # 1. Ingest Chase Sapphire October statement (-$400), leaving Citi Double Cash statement missing
-    (data_dir / "inbox" / "sapphire_2026-10.csv").write_text(
+    chase_dir = data_dir / "statements" / "chase" / "2026"
+    chase_dir.mkdir(parents=True, exist_ok=True)
+    (chase_dir / "sapphire_2026-10.csv").write_text(
         "Date,Description,Amount,Opening,Closing\n2026-10-18,GROCERY MARKET,-400.00,0.00,-400.00\n",
         encoding="utf-8",
     )
     # 2. Ingest Fidelity brokerage November bill-pay activity
-    (data_dir / "inbox" / "fidelity_2026-11.csv").write_text(
+    fid12_dir = data_dir / "statements" / "fidelity" / "2026"
+    fid12_dir.mkdir(parents=True, exist_ok=True)
+    (fid12_dir / "fidelity_2026-11.csv").write_text(
         "Date,Description,Amount,Opening,Closing\n"
         "2026-11-10,CHASE SAPPHIRE AUTOPAY,-400.00,50000.00,48550.00\n"
         "2026-11-12,CITI AUTOPAY PAYMENT,-625.00,50000.00,48550.00\n"
@@ -2393,7 +2439,9 @@ def test_unlinked_likely_credit_card_payments_missing_statement(
     assert "REINVESTMENT MONEY MARKET" not in missing_section
 
     # 3. Import the missing Citi Double Cash statement & silence the Amex payment via non-transfer override
-    (data_dir / "inbox" / "citi_2026-10.csv").write_text(
+    citi12_dir = data_dir / "statements" / "citi" / "2026"
+    citi12_dir.mkdir(parents=True, exist_ok=True)
+    (citi12_dir / "citi_2026-10.csv").write_text(
         "Date,Description,Amount,Opening,Closing\n2026-10-20,AIRLINE TICKET,-625.00,0.00,-625.00\n",
         encoding="utf-8",
     )
@@ -2425,6 +2473,7 @@ def test_statement_scoped_csv_refund_autopay_suspected_card_and_csv_reuse(
     xdg_dir = tmp_path / "xdg"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
     monkeypatch.delenv("CASPAR_DATA_DIR", raising=False)
+    monkeypatch.delenv("CASPAR_STATEMENTS_DIR", raising=False)
     data_dir = tmp_path / "ws"
     assert run_cli(["init", str(data_dir)]) == 0
     write_yaml_atomic(
@@ -2436,14 +2485,16 @@ def test_statement_scoped_csv_refund_autopay_suspected_card_and_csv_reuse(
     )
 
     # 1. Defect 1: Onboard statement-scoped credit card CSV with Transaction Date 2 days before period_start
-    citi_oct_csv = data_dir / "inbox" / "Statement closed Oct 26, 2026.CSV"
+    citi_dir = data_dir / "statements" / "citi" / "2026"
+    citi_dir.mkdir(parents=True, exist_ok=True)
+    citi_oct_csv = citi_dir / "Statement closed Oct 26, 2026.CSV"
     citi_oct_csv.write_text(
         "Status,Date,Description,Debit,Credit\n"
         "Cleared,10/20/2026,GROCERY MARKET,997.00,\n"
         "Cleared,09/23/2026,MTA*NYCT PAYGO,3.00,\n",
         encoding="utf-8",
     )
-    citi_oct_pdf = data_dir / "inbox" / "October 26.pdf"
+    citi_oct_pdf = citi_dir / "October 26.pdf"
     citi_oct_pdf.write_bytes(
         _build_minimal_pdf(
             [
@@ -2542,7 +2593,7 @@ def test_statement_scoped_csv_refund_autopay_suspected_card_and_csv_reuse(
         )
         == 0
     )
-    citi_nov_csv = data_dir / "inbox" / "Statement closed Nov 25, 2026.CSV"
+    citi_nov_csv = citi_dir / "Statement closed Nov 25, 2026.CSV"
     citi_nov_csv.write_text(
         "Status,Date,Description,Debit,Credit\n"
         "Cleared,11/22/2026,AUTOPAY AUTO-PMT,,-820.74\n"
@@ -2551,7 +2602,7 @@ def test_statement_scoped_csv_refund_autopay_suspected_card_and_csv_reuse(
         "Cleared,10/26/2026,LATE POST PURCHASE,250.00,\n",
         encoding="utf-8",
     )
-    citi_nov_pdf = data_dir / "inbox" / "November 25.pdf"
+    citi_nov_pdf = citi_dir / "November 25.pdf"
     citi_nov_pdf.write_bytes(
         _build_minimal_pdf(["Billing Period: 10/27/26-11/25/26", "Previous $1,000.00", "New $250.00"])
     )
@@ -2624,7 +2675,9 @@ def test_statement_scoped_csv_refund_autopay_suspected_card_and_csv_reuse(
     )
 
     # Single multi-month CSV covering Oct & Nov (reused across two distinct monthly PDFs!)
-    fid_multi_csv = data_dir / "inbox" / "Accounts_History_Q4.csv"
+    fid_dir = data_dir / "statements" / "fidelity" / "2026"
+    fid_dir.mkdir(parents=True, exist_ok=True)
+    fid_multi_csv = fid_dir / "Accounts_History_Q4.csv"
     fid_multi_csv.write_text(
         "Date,Description,Amount\n"
         "2026-10-15,DIRECT DEPOSIT PAYROLL (Cash),5000.00\n"
@@ -2636,8 +2689,8 @@ def test_statement_scoped_csv_refund_autopay_suspected_card_and_csv_reuse(
         "2026-11-24,DIRECT DEBIT VERIZON PAYMENTREC (Cash),-95.47\n",
         encoding="utf-8",
     )
-    fid_oct_pdf = data_dir / "inbox" / "2026-10.pdf"
-    fid_nov_pdf = data_dir / "inbox" / "2026-11.pdf"
+    fid_oct_pdf = fid_dir / "2026-10.pdf"
+    fid_nov_pdf = fid_dir / "2026-11.pdf"
     fid_oct_pdf.write_bytes(
         _build_minimal_pdf(["October 1, 2026 - October 31, 2026", "Beginning $10,000.00 Ending $15,000.00"])
     )
@@ -2663,16 +2716,21 @@ def test_statement_scoped_csv_refund_autopay_suspected_card_and_csv_reuse(
         )
         == 0
     )
-    archived_multi_csv = data_dir / "archive" / "2026-10" / fid_multi_csv.name
-    assert archived_multi_csv.exists()
+    assert fid_multi_csv.exists()
+    assert fid_oct_pdf.exists()
+    fid_oct_stmt = next(
+        s for s in LedgerStore(data_dir / "ledger" / "caspar.db").get_statements() if s.account_id == "fid_cash"
+    )
+    assert fid_oct_stmt.source_file == "fidelity/2026/Accounts_History_Q4.csv"
+    assert [c.path for c in fid_oct_stmt.companion_files] == ["fidelity/2026/2026-10.pdf"]
 
-    # Reuse the EXACT SAME archived multi-month CSV with 2026-11.pdf -> succeeds cleanly and stays in archive/2026-10!
+    # Reuse the EXACT SAME in-place multi-month CSV with 2026-11.pdf -> succeeds cleanly!
     assert (
         run_cli(
             [
                 "ingest",
                 "--csv",
-                str(archived_multi_csv),
+                str(fid_multi_csv),
                 "--pdf",
                 str(fid_nov_pdf),
                 "--period",
@@ -2685,17 +2743,18 @@ def test_statement_scoped_csv_refund_autopay_suspected_card_and_csv_reuse(
         )
         == 0
     )
-    assert archived_multi_csv.exists()
+    assert fid_multi_csv.exists()
+    assert fid_nov_pdf.exists()
 
     # Re-ingesting the same PDF for the same account MUST still fail cleanly
-    dup_pdf_copy = tmp_path / "2026-11_dup.pdf"
-    dup_pdf_copy.write_bytes((data_dir / "archive" / "2026-11" / fid_nov_pdf.name).read_bytes())
+    dup_pdf_copy = fid_dir / "2026-11_dup.pdf"
+    dup_pdf_copy.write_bytes(fid_nov_pdf.read_bytes())
     assert (
         run_cli(
             [
                 "ingest",
                 "--csv",
-                str(archived_multi_csv),
+                str(fid_multi_csv),
                 "--pdf",
                 str(dup_pdf_copy),
                 "--period",
@@ -2710,7 +2769,7 @@ def test_statement_scoped_csv_refund_autopay_suspected_card_and_csv_reuse(
     )
 
     # 3. Defect 4c: Standalone mid-month positions CSV inside 2026-11 produces ZERO continuity warnings
-    pos_csv = data_dir / "inbox" / "Portfolio_Positions_Nov-30-2026.csv"
+    pos_csv = fid_dir / "Portfolio_Positions_Nov-30-2026.csv"
     pos_csv.write_text("Symbol,Description,Quantity,Price,Value\nSPAXX**,MONEY MARKET,,,13000.00\n", encoding="utf-8")
     capsys.readouterr()
     assert run_cli(["ingest", str(pos_csv), "--as-of", "2026-11-27"]) == 0
@@ -2740,10 +2799,12 @@ def test_statement_scoped_csv_refund_autopay_suspected_card_and_csv_reuse(
     assert "Unconfigured / Unknown" in missing_section
 
     # 5. Defect 4c: Capped mismatch diagnostics when >5 rows share |delta|
-    bad_csv = data_dir / "inbox" / "Statement closed Dec 25, 2026.CSV"
+    citi_dir = data_dir / "statements" / "citi" / "2026"
+    citi_dir.mkdir(parents=True, exist_ok=True)
+    bad_csv = citi_dir / "Statement closed Dec 25, 2026.CSV"
     bad_rows = "\n".join(f"Cleared,12/0{i}/2026,MTA*NYCT PAYGO,3.00," for i in range(1, 9))
     bad_csv.write_text(f"Status,Date,Description,Debit,Credit\n{bad_rows}\n", encoding="utf-8")
-    bad_pdf = data_dir / "inbox" / "December 25.pdf"
+    bad_pdf = citi_dir / "December 25.pdf"
     bad_pdf.write_bytes(_build_minimal_pdf(["Billing Period: 11/26/26-12/25/26"]))
     capsys.readouterr()
     assert (
@@ -2767,3 +2828,1259 @@ def test_statement_scoped_csv_refund_autopay_suspected_card_and_csv_reuse(
     err_out = capsys.readouterr().err
     assert "... and 3 more row(s) matching |delta| (3.00)." in err_out
     assert run_cli(["validate"]) == 0
+
+
+def test_statements_dir_precedence_and_strict_containment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify statements_dir resolution precedence and strict containment under <statements_dir>/<source_dir>/."""
+    xdg_dir = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.delenv("CASPAR_DATA_DIR", raising=False)
+    monkeypatch.delenv("CASPAR_STATEMENTS_DIR", raising=False)
+
+    data_dir = tmp_path / "ws"
+    user_stmts = tmp_path / "user_stmts"
+    env_stmts = tmp_path / "env_stmts"
+    cli_stmts = tmp_path / "cli_stmts"
+    hh_stmts = tmp_path / "hh_stmts"
+
+    assert run_cli(["init", str(data_dir), "--statements-dir", str(user_stmts)]) == 0
+    assert user_stmts.is_dir()
+    pointer = yaml.safe_load((xdg_dir / "caspar.yaml").read_text(encoding="utf-8"))
+    assert pointer["statements_dir"] == str(user_stmts)
+
+    write_yaml_atomic(
+        data_dir / "config" / "household.yaml",
+        HouseholdConfig(
+            reporting_currency="USD",
+            statements_dir=str(hh_stmts),
+            members=[HouseholdMember(member_id="alex", name="Alex Rivera", role=MemberRole.ADULT)],
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "accounts.yaml",
+        AccountsConfig(
+            accounts=[
+                Account(
+                    account_id="chase_checking",
+                    name="Chase Checking",
+                    institution="Chase Bank",
+                    type=AccountType.CHECKING,
+                    currency="USD",
+                    ownership={"alex": Decimal("1.0")},
+                    default_member_attribution="alex",
+                ),
+                Account(
+                    account_id="vanguard_taxable",
+                    name="Vanguard Brokerage",
+                    institution="Vanguard",
+                    type=AccountType.BROKERAGE,
+                    currency="USD",
+                    ownership={"alex": Decimal("1.0")},
+                    default_member_attribution="alex",
+                ),
+            ]
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "chase_checking.yaml",
+        CsvProfile(
+            profile_id="chase_checking",
+            account_id="chase_checking",
+            filename_patterns=["chase_checking_*.csv"],
+            date_column="Date",
+            date_format="%Y-%m-%d",
+            description_column="Description",
+            amount_column="Amount",
+            opening_balance_column="Opening",
+            closing_balance_column="Closing",
+        ),
+    )
+
+    for root, fname, amt in (
+        (cli_stmts, "chase_checking_cli.csv", "100.00"),
+        (env_stmts, "chase_checking_env.csv", "200.00"),
+        (user_stmts, "chase_checking_user.csv", "300.00"),
+        (hh_stmts, "chase_checking_hh.csv", "400.00"),
+    ):
+        sdir = root / "chase_bank" / "2026"
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / fname).write_text(
+            f"Date,Description,Amount,Opening,Closing\n2026-10-10,PAYROLL,{amt},0.00,{amt}\n",
+            encoding="utf-8",
+        )
+
+    # 1. --statements-dir beats CASPAR_STATEMENTS_DIR, user config, and household.yaml
+    monkeypatch.setenv("CASPAR_STATEMENTS_DIR", str(env_stmts))
+    capsys.readouterr()
+    assert run_cli(["--statements-dir", str(cli_stmts), "ingest", "--dry-run"]) == 0
+    cli_out = capsys.readouterr().out
+    assert "chase_checking_cli.csv" in cli_out
+    assert "chase_checking_env.csv" not in cli_out
+
+    # 2. CASPAR_STATEMENTS_DIR beats user config and household.yaml
+    assert run_cli(["ingest", "--dry-run"]) == 0
+    env_out = capsys.readouterr().out
+    assert "chase_checking_env.csv" in env_out
+    assert "chase_checking_user.csv" not in env_out
+
+    # 3. User config (~/.config/caspar.yaml) beats household.yaml
+    monkeypatch.delenv("CASPAR_STATEMENTS_DIR", raising=False)
+    assert run_cli(["ingest", "--dry-run"]) == 0
+    user_out = capsys.readouterr().out
+    assert "chase_checking_user.csv" in user_out
+    assert "chase_checking_hh.csv" not in user_out
+
+    # 4. household.yaml statements_dir applies when ~/.config/caspar.yaml omits statements_dir
+    (xdg_dir / "caspar.yaml").write_text(yaml.safe_dump({"data_dir": str(data_dir)}), encoding="utf-8")
+    assert run_cli(["ingest", "--dry-run"]) == 0
+    hh_out = capsys.readouterr().out
+    assert "chase_checking_hh.csv" in hh_out
+
+    # Restore pointer to user_stmts and verify strict containment across commands
+    (xdg_dir / "caspar.yaml").write_text(
+        yaml.safe_dump({"data_dir": str(data_dir), "statements_dir": str(user_stmts)}),
+        encoding="utf-8",
+    )
+
+    outside_csv = tmp_path / "chase_checking_outside.csv"
+    outside_csv.write_text(
+        "Date,Description,Amount,Opening,Closing\n2026-10-10,PAYROLL,100.00,0.00,100.00\n",
+        encoding="utf-8",
+    )
+    outside_pdf = tmp_path / "chase_outside.pdf"
+    outside_pdf.write_bytes(_build_minimal_pdf(["Statement 2026-10-01 to 2026-10-31 Ending $100.00"]))
+
+    bare_csv = user_stmts / "chase_checking_bare.csv"
+    bare_csv.write_text(outside_csv.read_text(encoding="utf-8"), encoding="utf-8")
+
+    vg_dir = user_stmts / "vanguard" / "2026"
+    vg_dir.mkdir(parents=True, exist_ok=True)
+    wrong_dir_csv = vg_dir / "chase_checking_wrong.csv"
+    wrong_dir_csv.write_text(outside_csv.read_text(encoding="utf-8"), encoding="utf-8")
+    wrong_dir_pdf = vg_dir / "chase_wrong.pdf"
+    wrong_dir_pdf.write_bytes(outside_pdf.read_bytes())
+
+    assert run_cli(["ingest", str(outside_csv)]) == 1
+    assert run_cli(["ingest", str(bare_csv)]) == 1
+    assert run_cli(["ingest", str(wrong_dir_csv)]) == 1
+    assert run_cli(["ingest", str(wrong_dir_csv), "--profile", "chase_checking"]) == 1
+    assert run_cli(["ingest", "--source-dir", "chase_bank", str(wrong_dir_csv)]) == 2
+    assert run_cli(["export-ai", "extract", "--csv", str(outside_csv), "--pdf", str(outside_pdf)]) == 1
+    assert (
+        run_cli(
+            [
+                "onboard",
+                "start",
+                "--account",
+                "chase_checking",
+                "--csv",
+                str(outside_csv),
+                "--pdf",
+                str(outside_pdf),
+            ]
+        )
+        == 1
+    )
+    assert (
+        run_cli(
+            [
+                "onboard",
+                "start",
+                "--account",
+                "chase_checking",
+                "--csv",
+                str(wrong_dir_csv),
+                "--pdf",
+                str(wrong_dir_pdf),
+            ]
+        )
+        == 1
+    )
+    assert (
+        run_cli(
+            [
+                "onboard",
+                "start",
+                "--account-id",
+                "bad_chase",
+                "--name",
+                "Bad Chase",
+                "--institution",
+                "Chase Bank",
+                "--source-dir",
+                "chase_bank",
+                "--type",
+                "checking",
+                "--ownership",
+                "alex=1.0",
+                "--csv",
+                str(wrong_dir_csv),
+                "--pdf",
+                str(wrong_dir_pdf),
+            ]
+        )
+        == 1
+    )
+    assert LedgerStore(data_dir / "ledger" / "caspar.db").get_statements() == []
+
+
+def test_source_dir_decoupling_and_filename_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Accounts sharing institution='Fidelity' isolate colliding filenames via Account/CsvProfile.source_dir."""
+    data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
+    for pf in (data_dir / "config" / "csv_profiles").glob("*.yaml"):
+        pf.unlink()
+
+    write_yaml_atomic(
+        data_dir / "config" / "accounts.yaml",
+        AccountsConfig(
+            accounts=[
+                Account(
+                    account_id="fidelity_brokerage",
+                    name="Fidelity Consolidated",
+                    institution="Fidelity",
+                    type=AccountType.BROKERAGE,
+                    currency="USD",
+                    ownership={"alex": Decimal("1.0")},
+                    default_member_attribution="alex",
+                ),
+                Account(
+                    account_id="fidelity_visa",
+                    name="Fidelity Rewards Visa",
+                    institution="Fidelity",
+                    source_dir="fidelity_visa",
+                    type=AccountType.CREDIT_CARD,
+                    currency="USD",
+                    ownership={"alex": Decimal("1.0")},
+                    default_member_attribution="alex",
+                ),
+            ]
+        ),
+    )
+    for pid, acct_id, sdir in (
+        ("fid_brok_generic", "fidelity_brokerage", "fidelity"),
+        ("fid_visa_generic", "fidelity_visa", "fidelity_visa"),
+    ):
+        write_yaml_atomic(
+            data_dir / "config" / "csv_profiles" / f"{pid}.yaml",
+            CsvProfile(
+                profile_id=pid,
+                account_id=acct_id,
+                source_dir=sdir,
+                filename_patterns=["activity.csv"],
+                date_column="Date",
+                date_format="%Y-%m-%d",
+                description_column="Description",
+                amount_column="Amount",
+                opening_balance_column="Opening",
+                closing_balance_column="Closing",
+            ),
+        )
+
+    fid_dir = data_dir / "statements" / "fidelity" / "2026"
+    visa_dir = data_dir / "statements" / "fidelity_visa" / "2026"
+    fid_dir.mkdir(parents=True, exist_ok=True)
+    visa_dir.mkdir(parents=True, exist_ok=True)
+
+    (fid_dir / "activity.csv").write_text(
+        "Date,Description,Amount,Opening,Closing\n2026-10-10,DIVIDEND,250.00,5000.00,5250.00\n",
+        encoding="utf-8",
+    )
+    (visa_dir / "activity.csv").write_text(
+        "Date,Description,Amount,Opening,Closing\n2026-10-12,AIRLINE TICKET,-300.00,0.00,-300.00\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["validate"]) == 0
+
+    # Scoped ingest commits ONLY fidelity_visa/2026/activity.csv
+    assert run_cli(["ingest", "--source-dir", "fidelity_visa"]) == 0
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    stmts_after_visa = store.get_statements()
+    assert len(stmts_after_visa) == 1
+    assert stmts_after_visa[0].account_id == "fidelity_visa"
+    assert stmts_after_visa[0].source_file == "fidelity_visa/2026/activity.csv"
+
+    # Full ingest skips fidelity_visa idempotently and ingests fidelity/2026/activity.csv
+    assert run_cli(["ingest"]) == 0
+    all_stmts = {s.account_id: s.source_file for s in store.get_statements()}
+    assert all_stmts == {
+        "fidelity_visa": "fidelity_visa/2026/activity.csv",
+        "fidelity_brokerage": "fidelity/2026/activity.csv",
+    }
+
+    # Backtest supports both --institution "Fidelity" (2 statements) and --source-dir fidelity_visa (1 statement)
+    capsys.readouterr()
+    assert run_cli(["backtest", "--institution", "Fidelity"]) == 0
+    assert "2/2 statement(s) matched identically" in capsys.readouterr().out
+    assert run_cli(["backtest", "--source-dir", "fidelity_visa"]) == 0
+    assert "1/1 statement(s) matched identically" in capsys.readouterr().out
+
+
+def test_scan_triage_integrity_and_idempotent_directory_ingest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """caspar scan triages tree buckets, enforces integrity/root placement, and directory ingest is idempotent."""
+    data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
+
+    # Add a multi-account Fidelity profile where one CSV row belongs to an unconfigured account
+    existing_accts = AccountsConfig.model_validate(
+        yaml.safe_load((data_dir / "config" / "accounts.yaml").read_text(encoding="utf-8"))
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "accounts.yaml",
+        AccountsConfig(
+            accounts=[
+                *existing_accts.accounts,
+                Account(
+                    account_id="fid_cma",
+                    name="Fidelity CMA",
+                    institution="Fidelity",
+                    type=AccountType.CHECKING,
+                    account_identifiers=["X9911"],
+                    currency="USD",
+                    ownership={"alex": Decimal("1.0")},
+                    default_member_attribution="alex",
+                ),
+            ]
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "sapphire_card.yaml",
+        CsvProfile(
+            profile_id="sapphire_card",
+            account_id="sapphire_card",
+            filename_patterns=["sapphire_*.csv"],
+            date_column="Date",
+            date_format="%Y-%m-%d",
+            description_column="Description",
+            amount_column="Amount",
+            opening_balance_column="Opening",
+            closing_balance_column="Closing",
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "fid_multi.yaml",
+        CsvProfile(
+            profile_id="fid_multi",
+            account_column="Account",
+            filename_patterns=["fid_hist_*.csv"],
+            date_column="Date",
+            date_format="%Y-%m-%d",
+            description_column="Description",
+            amount_column="Amount",
+        ),
+    )
+
+    stmts_root = data_dir / "statements"
+    chase_dir = stmts_root / "chase_bank" / "2026"
+    vg_dir = stmts_root / "vanguard" / "2026"
+    fid_dir = stmts_root / "fidelity" / "2026"
+    new_dir = stmts_root / "new_bank" / "2026"
+    for d in (chase_dir, vg_dir, fid_dir, new_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    chase_csv = chase_dir / "chase_checking_2026-10.csv"
+    chase_orig = "Date,Description,Amount,Opening,Closing\n2026-10-05,ACME PAYROLL,3000.00,1000.00,4000.00\n"
+    chase_csv.write_text(chase_orig, encoding="utf-8")
+    (chase_dir / "sapphire_2026-11.csv").write_text(
+        "Date,Description,Amount,Opening,Closing\n2026-11-10,CAFE,-25.00,0.00,-25.00\n",
+        encoding="utf-8",
+    )
+    (chase_dir / "sapphire_2026-11.pdf").write_bytes(
+        _build_minimal_pdf(["Billing Period 2026-11-01 to 2026-11-30 New Balance $25.00"])
+    )
+    (vg_dir / "mystery_export.csv").write_text("ColA,ColB\n1,2\n", encoding="utf-8")
+    (fid_dir / "fid_hist_2026.csv").write_text(
+        "Account,Date,Description,Amount\nX9911,2026-10-05,DEPOSIT,500.00\nUNCONFIG-999,2026-10-06,OTHER,100.00\n",
+        encoding="utf-8",
+    )
+    (new_dir / "stmt.csv").write_text("Date,Description,Amount\n2026-10-01,FOO,-10.00\n", encoding="utf-8")
+
+    # 1. Full read-only scan surfaces unonboarded dir, unmatched CSV, unconfigured account ID, pending pair, ready CSV
+    log_before = read_operation_log(data_dir)
+    capsys.readouterr()
+    assert run_cli(["--verbose", "scan"]) == 0
+    scan_out = capsys.readouterr().out
+    assert "Source directory 'new_bank'" in scan_out
+    assert "Unmatched CSV [vanguard]: vanguard/2026/mystery_export.csv" in scan_out
+    assert "UNCONFIG-999" in scan_out
+    assert "chase_bank/2026/sapphire_2026-11.pdf" in scan_out
+    assert "chase_bank/2026/chase_checking_2026-10.csv" in scan_out
+    assert read_operation_log(data_dir) == log_before
+    assert LedgerStore(data_dir / "ledger" / "caspar.db").get_statements() == []
+
+    # Scoped scan restricts output to chase_bank
+    capsys.readouterr()
+    assert run_cli(["--verbose", "scan", "--source-dir", "chase_bank"]) == 0
+    scoped_out = capsys.readouterr().out
+    assert "chase_checking_2026-10.csv" in scoped_out
+    assert "new_bank" not in scoped_out
+
+    # 2. Scoped directory ingest commits chase_checking once, then second ingest is idempotent (0 ops_log growth)
+    assert run_cli(["ingest", "--source-dir", "chase_bank"]) == 0
+    assert len(LedgerStore(data_dir / "ledger" / "caspar.db").get_statements()) == 1
+    log_after_ingest = read_operation_log(data_dir)
+    assert len(log_after_ingest) == len(log_before) + 1
+
+    assert run_cli(["ingest", "--source-dir", "chase_bank"]) == 0
+    assert len(LedgerStore(data_dir / "ledger" / "caspar.db").get_statements()) == 1
+    assert read_operation_log(data_dir) == log_after_ingest
+
+    capsys.readouterr()
+    assert run_cli(["--verbose", "scan", "--source-dir", "chase_bank"]) == 0
+    after_scan = capsys.readouterr().out
+    assert "[5] Already Ingested" in after_scan
+    assert "chase_bank/2026/chase_checking_2026-10.csv" in after_scan
+
+    # 3. Bare root file triggers exit 1 in scan
+    bare_file = stmts_root / "bare_root.csv"
+    bare_file.write_text("Date,Amount\n2026-10-01,1.00\n", encoding="utf-8")
+    assert run_cli(["scan"]) == 1
+    bare_file.unlink()
+
+    # 4. Modified committed file -> exit 1 in both scan and validate; restored -> exit 0; deleted -> exit 1
+    chase_csv.write_text(chase_orig + "2026-10-06,TAMPERED,-1.00,1000.00,3999.00\n", encoding="utf-8")
+    assert run_cli(["scan"]) == 1
+    assert run_cli(["validate"]) == 1
+
+    chase_csv.write_text(chase_orig, encoding="utf-8")
+    assert run_cli(["scan"]) == 0
+    assert run_cli(["validate"]) == 0
+
+    chase_csv.unlink()
+    assert run_cli(["scan"]) == 1
+    assert run_cli(["validate"]) == 1
+
+
+def test_deterministic_ids_across_independent_rebuilds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Order-independent ingestion across separate workspaces produces identical deterministic IDs and links."""
+    monkeypatch.delenv("CASPAR_DATA_DIR", raising=False)
+    monkeypatch.delenv("CASPAR_STATEMENTS_DIR", raising=False)
+
+    def _build_workspace(name: str, order: list[str]) -> Path:
+        xdg_dir = tmp_path / f"xdg_{name}"
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+        ws_dir = tmp_path / name
+        assert run_cli(["init", str(ws_dir)]) == 0
+        write_yaml_atomic(
+            ws_dir / "config" / "household.yaml",
+            HouseholdConfig(
+                reporting_currency="USD",
+                members=[
+                    HouseholdMember(member_id="alex", name="Alex Rivera", role=MemberRole.ADULT),
+                    HouseholdMember(member_id="jordan", name="Jordan Kim", role=MemberRole.ADULT),
+                ],
+            ),
+        )
+        write_yaml_atomic(
+            ws_dir / "config" / "accounts.yaml",
+            AccountsConfig(
+                accounts=[
+                    Account(
+                        account_id="chase_checking",
+                        name="Chase Joint Checking",
+                        institution="Chase Bank",
+                        type=AccountType.CHECKING,
+                        currency="USD",
+                        ownership={"alex": Decimal("0.5"), "jordan": Decimal("0.5")},
+                        default_member_attribution="shared",
+                    ),
+                    Account(
+                        account_id="sapphire_card",
+                        name="Sapphire Reserve",
+                        institution="Chase Bank",
+                        type=AccountType.CREDIT_CARD,
+                        currency="USD",
+                        ownership={"alex": Decimal("1.0")},
+                        default_member_attribution="alex",
+                    ),
+                    Account(
+                        account_id="vanguard_taxable",
+                        name="Vanguard Brokerage",
+                        institution="Vanguard",
+                        type=AccountType.BROKERAGE,
+                        currency="USD",
+                        ownership={"alex": Decimal("0.6"), "jordan": Decimal("0.4")},
+                        default_member_attribution="shared",
+                    ),
+                ]
+            ),
+        )
+        write_yaml_atomic(
+            ws_dir / "config" / "csv_profiles" / "chase_checking.yaml",
+            CsvProfile(
+                profile_id="chase_checking",
+                account_id="chase_checking",
+                filename_patterns=["chase_checking_*.csv"],
+                date_column="Date",
+                date_format="%Y-%m-%d",
+                description_column="Description",
+                amount_column="Amount",
+                opening_balance_column="Opening",
+                closing_balance_column="Closing",
+            ),
+        )
+        write_yaml_atomic(
+            ws_dir / "config" / "csv_profiles" / "sapphire_card.yaml",
+            CsvProfile(
+                profile_id="sapphire_card",
+                account_id="sapphire_card",
+                filename_patterns=["sapphire_*.csv"],
+                date_column="Date",
+                date_format="%Y-%m-%d",
+                description_column="Description",
+                amount_column="Amount",
+                opening_balance_column="Opening",
+                closing_balance_column="Closing",
+            ),
+        )
+        write_yaml_atomic(
+            ws_dir / "config" / "csv_profiles" / "vanguard_holdings.yaml",
+            CsvProfile(
+                profile_id="vanguard_holdings",
+                account_id="vanguard_taxable",
+                kind=CsvProfileKind.HOLDINGS,
+                filename_patterns=["vanguard_holdings_*.csv"],
+                symbol_column="Symbol",
+                name_column="Name",
+                quantity_column="Shares",
+                market_value_column="MarketValue",
+                cash_row_patterns=["VMFXX"],
+            ),
+        )
+
+        chase_dir = ws_dir / "statements" / "chase_bank" / "2026"
+        vg_dir = ws_dir / "statements" / "vanguard" / "2026"
+        chase_dir.mkdir(parents=True, exist_ok=True)
+        vg_dir.mkdir(parents=True, exist_ok=True)
+
+        chk_sep = chase_dir / "chase_checking_2026-09.csv"
+        chk_sep.write_text(
+            "Date,Description,Amount,Opening,Closing\n"
+            "2026-09-01,PAYROLL,4000.00,10000.00,13990.00\n"
+            "2026-09-05,BLUE BOTTLE COFFEE,-5.00,10000.00,13990.00\n"
+            "2026-09-05,BLUE BOTTLE COFFEE,-5.00,10000.00,13990.00\n",
+            encoding="utf-8",
+        )
+        chk_oct = chase_dir / "chase_checking_2026-10.csv"
+        chk_oct.write_text(
+            "Date,Description,Amount,Opening,Closing\n"
+            "2026-10-01,PAYROLL,4000.00,13990.00,17390.00\n"
+            "2026-10-12,CHASE SAPPHIRE AUTOPAY,-400.00,13990.00,17390.00\n"
+            "2026-10-17,DIRECT TRANSFER,-200.00,13990.00,17390.00\n",
+            encoding="utf-8",
+        )
+        sap_sep = chase_dir / "sapphire_2026-09.csv"
+        sap_sep.write_text(
+            "Date,Description,Amount,Opening,Closing\n2026-09-18,GROCERIES,-400.00,0.00,-400.00\n",
+            encoding="utf-8",
+        )
+        sap_oct_csv = chase_dir / "sapphire_2026-10.csv"
+        sap_oct_csv.write_text(
+            "Date,Description,Amount,Opening,Closing\n2026-10-18,TRANSFER CREDIT,200.00,-400.00,-200.00\n",
+            encoding="utf-8",
+        )
+        sap_oct_pdf = chase_dir / "sapphire_2026-10.pdf"
+        sap_oct_pdf.write_bytes(
+            _build_minimal_pdf(["Sapphire 2026-09-19 to 2026-10-18 Opening $400.00 New Balance $200.00"])
+        )
+        vg_oct = vg_dir / "vanguard_holdings_2026-10.csv"
+        vg_oct.write_text(
+            "Symbol,Name,Shares,MarketValue\n"
+            "VTI,Vanguard Total Stock ETF,50,14000.00\n"
+            "VMFXX,Settlement Fund,1000,1000.00\n",
+            encoding="utf-8",
+        )
+
+        cmds: dict[str, list[str]] = {
+            "chk_sep": ["ingest", str(chk_sep)],
+            "sap_sep": ["ingest", str(sap_sep)],
+            "chk_oct": ["ingest", str(chk_oct)],
+            "sap_oct_pair": [
+                "ingest",
+                "--csv",
+                str(sap_oct_csv),
+                "--pdf",
+                str(sap_oct_pdf),
+                "--period",
+                "2026-09-19..2026-10-18",
+                "--opening",
+                "-400.00",
+                "--closing",
+                "-200.00",
+            ],
+            "vg_oct": ["ingest", str(vg_oct), "--as-of", "2026-10-31"],
+        }
+        for step in order:
+            assert run_cli(cmds[step]) == 0
+        return ws_dir
+
+    ws_a = _build_workspace("ws_a", ["chk_sep", "sap_sep", "chk_oct", "sap_oct_pair", "vg_oct"])
+    ws_b = _build_workspace("ws_b", ["vg_oct", "sap_oct_pair", "chk_oct", "sap_sep", "chk_sep"])
+
+    store_a = LedgerStore(ws_a / "ledger" / "caspar.db")
+    store_b = LedgerStore(ws_b / "ledger" / "caspar.db")
+
+    stmts_a = sorted((s.statement_id, s.account_id, s.source_file, s.period_end) for s in store_a.get_statements())
+    stmts_b = sorted((s.statement_id, s.account_id, s.source_file, s.period_end) for s in store_b.get_statements())
+    assert stmts_a == stmts_b
+
+    snaps_a = sorted(
+        (b.snapshot_id, b.account_id, b.statement_id, b.as_of_date, b.balance) for b in store_a.get_balances()
+    )
+    snaps_b = sorted(
+        (b.snapshot_id, b.account_id, b.statement_id, b.as_of_date, b.balance) for b in store_b.get_balances()
+    )
+    assert snaps_a == snaps_b
+
+    holds_a = sorted(
+        (h.holding_id, h.account_id, h.statement_id, h.symbol, h.market_value) for h in store_a.get_holdings()
+    )
+    holds_b = sorted(
+        (h.holding_id, h.account_id, h.statement_id, h.symbol, h.market_value) for h in store_b.get_holdings()
+    )
+    assert holds_a == holds_b
+
+    txns_a = sorted(
+        (t.txn_id, t.account_id, t.statement_id, t.dedup_fingerprint, t.transfer_pair_id, t.is_internal_transfer)
+        for t in store_a.get_transactions()
+    )
+    txns_b = sorted(
+        (t.txn_id, t.account_id, t.statement_id, t.dedup_fingerprint, t.transfer_pair_id, t.is_internal_transfer)
+        for t in store_b.get_transactions()
+    )
+    assert txns_a == txns_b
+
+    links_a = sorted((p.statement_id, p.txn_id, p.source.value) for p in store_a.get_statement_payment_links())
+    links_b = sorted((p.statement_id, p.txn_id, p.source.value) for p in store_b.get_statement_payment_links())
+    assert links_a == links_b
+    assert len(links_a) == 1
+
+    # Copying human overrides & life events produced against ws_a onto rebuilt ws_b passes validation seamlessly
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg_ws_a"))
+    coffee_txn = next(t for t in store_a.get_transactions() if "BLUE BOTTLE" in t.raw_description)
+    payroll_txn = next(t for t in store_a.get_transactions() if "PAYROLL" in t.raw_description)
+    assert run_cli(["override", "set", coffee_txn.txn_id, "--category", "dining", "--member", "alex"]) == 0
+    assert (
+        run_cli(
+            [
+                "life-event",
+                "add",
+                "--title",
+                "Bonus Gift",
+                "--date",
+                "2026-09-01",
+                "--type",
+                "windfall",
+                "--txn",
+                payroll_txn.txn_id,
+            ]
+        )
+        == 0
+    )
+
+    (ws_b / "config" / "overrides.yaml").write_text(
+        (ws_a / "config" / "overrides.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    (ws_b / "config" / "life_events.yaml").write_text(
+        (ws_a / "config" / "life_events.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg_ws_b"))
+    assert run_cli(["validate"]) == 0
+
+
+def test_durable_ops_log_and_applied_ai_archive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ops_log.jsonl records real mutations with SHA-256 provenance & ai_jobs/applied, ignoring dry-runs/reads/fails."""
+    xdg_dir = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+    monkeypatch.delenv("CASPAR_DATA_DIR", raising=False)
+    monkeypatch.delenv("CASPAR_STATEMENTS_DIR", raising=False)
+
+    data_dir = tmp_path / "ws"
+    assert run_cli(["init", str(data_dir)]) == 0
+    entries = read_operation_log(data_dir)
+    assert len(entries) == 1
+    assert entries[0].command == "init"
+
+    write_yaml_atomic(
+        data_dir / "config" / "household.yaml",
+        HouseholdConfig(
+            reporting_currency="USD",
+            members=[HouseholdMember(member_id="alex", name="Alex Rivera", role=MemberRole.ADULT)],
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "accounts.yaml",
+        AccountsConfig(
+            accounts=[
+                Account(
+                    account_id="chase_checking",
+                    name="Chase Checking",
+                    institution="Chase Bank",
+                    type=AccountType.CHECKING,
+                    currency="USD",
+                    ownership={"alex": Decimal("1.0")},
+                    default_member_attribution="alex",
+                ),
+                Account(
+                    account_id="sapphire_card",
+                    name="Sapphire Reserve",
+                    institution="Chase Bank",
+                    type=AccountType.CREDIT_CARD,
+                    currency="USD",
+                    ownership={"alex": Decimal("1.0")},
+                    default_member_attribution="alex",
+                ),
+            ]
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "chase_checking.yaml",
+        CsvProfile(
+            profile_id="chase_checking",
+            account_id="chase_checking",
+            filename_patterns=["chase_checking_*.csv"],
+            date_column="Date",
+            date_format="%Y-%m-%d",
+            description_column="Description",
+            amount_column="Amount",
+            opening_balance_column="Opening",
+            closing_balance_column="Closing",
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "sapphire_card.yaml",
+        CsvProfile(
+            profile_id="sapphire_card",
+            account_id="sapphire_card",
+            filename_patterns=["sapphire_*.csv"],
+            date_column="Date",
+            date_format="%Y-%m-%d",
+            description_column="Description",
+            amount_column="Amount",
+        ),
+    )
+
+    chase_dir = data_dir / "statements" / "chase_bank" / "2026"
+    amex_dir = data_dir / "statements" / "amex" / "2026"
+    chase_dir.mkdir(parents=True, exist_ok=True)
+    amex_dir.mkdir(parents=True, exist_ok=True)
+
+    chk_csv = chase_dir / "chase_checking_2026-10.csv"
+    chk_csv.write_text(
+        "Date,Description,Amount,Opening,Closing\n2026-10-05,GROCERY MARKET,-75.00,1000.00,925.00\n",
+        encoding="utf-8",
+    )
+    sap_csv = chase_dir / "sapphire_2026-10.csv"
+    sap_csv.write_text(
+        "Date,Description,Amount\n2026-10-12,DINER CAFE,-45.00\n",
+        encoding="utf-8",
+    )
+    sap_pdf = chase_dir / "sapphire_2026-10.pdf"
+    sap_pdf.write_bytes(_build_minimal_pdf(["Sapphire 2026-10-01 to 2026-10-31 Previous $0.00 New Balance $45.00"]))
+
+    amex_csv = amex_dir / "amex_oct.csv"
+    amex_csv.write_text("Date,Description,Amount\n2026-10-14,BOOKSTORE,-30.00\n", encoding="utf-8")
+    amex_pdf = amex_dir / "amex_oct.pdf"
+    amex_pdf.write_bytes(_build_minimal_pdf(["Amex 2026-10-01 to 2026-10-31 Previous $0.00 New Balance $30.00"]))
+
+    # Non-mutating reads/exports must NOT append to ops_log
+    assert run_cli(["validate"]) == 0
+    assert run_cli(["scan"]) == 0
+    onb_md = data_dir / "ai_jobs" / "outbox" / "onb_amex.md"
+    assert (
+        run_cli(
+            [
+                "onboard",
+                "start",
+                "--account-id",
+                "amex_card",
+                "--name",
+                "Amex",
+                "--institution",
+                "Amex",
+                "--type",
+                "credit_card",
+                "--ownership",
+                "alex=1.0",
+                "--csv",
+                str(amex_csv),
+                "--pdf",
+                str(amex_pdf),
+                "--output",
+                str(onb_md),
+            ]
+        )
+        == 0
+    )
+    onb_payload = json.loads(
+        [b.split("```", 1)[0].strip() for b in onb_md.read_text(encoding="utf-8").split("```json\n")[1:]][-1]
+    )
+    onb_job_id = str(onb_payload["job_id"])
+    onb_res = data_dir / "ai_jobs" / "inbox" / "onb_amex.json"
+    onb_res.write_text(
+        json.dumps(
+            {
+                "job_id": onb_job_id,
+                "job_type": "onboard_account",
+                "account_token": str(onb_payload["account"]["account_token"]),
+                "pdf_summary": {
+                    "period_start": "2026-10-01",
+                    "period_end": "2026-10-31",
+                    "currency": "USD",
+                    "opening_balance": "0.00",
+                    "closing_balance": "-30.00",
+                },
+                "csv_profiles": [
+                    {
+                        "csv_alias": "transactions_csv",
+                        "profile_id": "amex_csv",
+                        "kind": "transactions",
+                        "filename_patterns": ["amex_*.csv"],
+                        "date_column": "Date",
+                        "date_format": "%Y-%m-%d",
+                        "description_column": "Description",
+                        "amount_column": "Amount",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        run_cli(["onboard", "finish", str(onb_res), "--csv", str(amex_csv), "--pdf", str(amex_pdf), "--dry-run"]) == 0
+    )
+    assert run_cli(["ingest", str(chk_csv), "--dry-run"]) == 0
+    assert len(read_operation_log(data_dir)) == 1
+    assert list((data_dir / "ai_jobs" / "applied").glob("*.json")) == []
+
+    # 1. Real onboard finish logs entry + archives applied AI JSON
+    assert run_cli(["onboard", "finish", str(onb_res), "--csv", str(amex_csv), "--pdf", str(amex_pdf)]) == 0
+    entries = read_operation_log(data_dir)
+    assert len(entries) == 2
+    assert entries[-1].command == "onboard finish"
+    assert entries[-1].job_id == onb_job_id
+    assert entries[-1].applied_result_file == f"ai_jobs/applied/{onb_job_id}.json"
+    assert (data_dir / f"ai_jobs/applied/{onb_job_id}.json").is_file()
+
+    # 2. Real ingest logs statement_ids + exact SHA-256 inputs; zero-commit/failed ingest logs nothing
+    assert run_cli(["ingest", str(chk_csv)]) == 0
+    entries = read_operation_log(data_dir)
+    assert len(entries) == 3
+    ing_entry = entries[-1]
+    assert ing_entry.command == "ingest"
+    chk_stmt = next(
+        s for s in LedgerStore(data_dir / "ledger" / "caspar.db").get_statements() if s.account_id == "chase_checking"
+    )
+    assert ing_entry.statement_ids == [chk_stmt.statement_id]
+    chk_sha = hashlib.sha256(chk_csv.read_bytes()).hexdigest()
+    assert any(i.path == "chase_bank/2026/chase_checking_2026-10.csv" and i.sha256 == chk_sha for i in ing_entry.inputs)
+
+    assert run_cli(["ingest", "--source-dir", "chase_bank"]) == 0  # 0 new statements committed
+    assert run_cli(["ingest", str(chk_csv)]) == 1  # duplicate explicit file fails
+    assert len(read_operation_log(data_dir)) == 3
+
+    # 3. Export-ai extract + dry-run import-ai -> still 3; real import-ai -> 4 + applied JSON
+    ext_md = data_dir / "ai_jobs" / "outbox" / "ext_sap.md"
+    assert run_cli(["export-ai", "extract", "--csv", str(sap_csv), "--pdf", str(sap_pdf), "--output", str(ext_md)]) == 0
+    ext_payload = json.loads(
+        [b.split("```", 1)[0].strip() for b in ext_md.read_text(encoding="utf-8").split("```json\n")[1:]][-1]
+    )
+    ext_job_id = str(ext_payload["job_id"])
+    pair0 = ext_payload["pairs"][0]
+    ext_res = data_dir / "ai_jobs" / "inbox" / "ext_sap.json"
+    ext_res.write_text(
+        json.dumps(
+            {
+                "job_id": ext_job_id,
+                "job_type": "extract_statement",
+                "statements": [
+                    {
+                        "pair_id": str(pair0["pair_id"]),
+                        "account_token": str(pair0["account_token"]),
+                        "period_start": "2026-10-01",
+                        "period_end": "2026-10-31",
+                        "currency": "USD",
+                        "opening_balance": "0.00",
+                        "closing_balance": "-45.00",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["import-ai", str(ext_res), "--dry-run"]) == 0
+    assert len(read_operation_log(data_dir)) == 3
+    assert not (data_dir / "ai_jobs" / "applied" / f"{ext_job_id}.json").exists()
+
+    assert run_cli(["import-ai", str(ext_res)]) == 0
+    entries = read_operation_log(data_dir)
+    assert len(entries) == 4
+    imp_entry = entries[-1]
+    assert imp_entry.command == "import-ai"
+    assert imp_entry.job_id == ext_job_id
+    assert imp_entry.applied_result_file == f"ai_jobs/applied/{ext_job_id}.json"
+    assert (data_dir / f"ai_jobs/applied/{ext_job_id}.json").is_file()
+    assert len(imp_entry.statement_ids) == 1
+
+    # 4. Config mutation helpers append entries; read-only report / export-csv do not
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    gro_txn = next(t for t in store.get_transactions() if "GROCERY" in t.raw_description)
+    assert run_cli(["override", "set", gro_txn.txn_id, "--category", "groceries"]) == 0
+    assert run_cli(["rule", "add", "--type", "merchant_map", "--pattern", "DINER", "--category", "dining"]) == 0
+    assert (
+        run_cli(
+            [
+                "asset",
+                "set",
+                "home",
+                "--name",
+                "Primary Home",
+                "--category",
+                "real_estate",
+                "--value",
+                "500000",
+                "--date",
+                "2026-10-01",
+                "--ownership",
+                "alex=1.0",
+            ]
+        )
+        == 0
+    )
+    assert run_cli(["fx", "set", "--from", "EUR", "--to", "USD", "--date", "2026-10-01", "--rate", "1.08"]) == 0
+
+    entries = read_operation_log(data_dir)
+    assert [e.command for e in entries[4:]] == ["override set", "rule add", "asset set", "fx set"]
+
+    assert run_cli(["report", "--month", "2026-10", "--output", str(data_dir / "reports" / "oct.md")]) == 0
+    assert run_cli(["export-csv", str(tmp_path / "backup_csv")]) == 0
+    assert len(read_operation_log(data_dir)) == 8
+
+    # Every raw JSONL row validates against OperationLogEntry & passes caspar validate
+    raw_lines = [ln for ln in (data_dir / OPS_LOG_FILENAME).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(raw_lines) == 8
+    for raw_ln in raw_lines:
+        parsed_entry = OperationLogEntry.model_validate_json(raw_ln)
+        assert parsed_entry.op_id
+        assert parsed_entry.caspar_version
+    assert run_cli(["validate"]) == 0
+
+    # Corrupt line in ops_log.jsonl fails caspar validate cleanly
+    with (data_dir / OPS_LOG_FILENAME).open("a", encoding="utf-8") as fh:
+        fh.write("{corrupt-json\n")
+    assert run_cli(["validate"]) == 1
+
+
+def test_backtest_replay_and_drift_detection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """caspar backtest replays all provenance types in a read-only sandbox and flags rule/profile/file drift."""
+    data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
+
+    # Configure Chase card profile, Fidelity consolidated + PDF-only spouse IRA, and active rule
+    existing_accts = AccountsConfig.model_validate(
+        yaml.safe_load((data_dir / "config" / "accounts.yaml").read_text(encoding="utf-8"))
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "accounts.yaml",
+        AccountsConfig(
+            accounts=[
+                *existing_accts.accounts,
+                Account(
+                    account_id="fid_cash",
+                    name="Fidelity Cash",
+                    institution="Fidelity",
+                    type=AccountType.CHECKING,
+                    account_identifiers=["X9901"],
+                    currency="USD",
+                    ownership={"alex": Decimal("1.0")},
+                    default_member_attribution="alex",
+                ),
+                Account(
+                    account_id="fid_spouse_ira",
+                    name="Spouse Traditional IRA",
+                    institution="Fidelity",
+                    type=AccountType.RETIREMENT,
+                    account_identifiers=["222-3344"],
+                    currency="USD",
+                    ownership={"jordan": Decimal("1.0")},
+                    default_member_attribution="jordan",
+                ),
+            ]
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "sapphire_card.yaml",
+        CsvProfile(
+            profile_id="sapphire_card",
+            account_id="sapphire_card",
+            filename_patterns=["sapphire_*.csv"],
+            date_column="Date",
+            date_format="%Y-%m-%d",
+            description_column="Description",
+            amount_column="Amount",
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "fid_activity.yaml",
+        CsvProfile(
+            profile_id="fid_activity",
+            account_id="fid_cash",
+            filename_patterns=["Accounts_History_*.csv"],
+            date_column="Date",
+            date_format="%Y-%m-%d",
+            description_column="Description",
+            amount_column="Amount",
+        ),
+    )
+    assert (
+        run_cli(["rule", "add", "--type", "merchant_map", "--pattern", "WHOLE FOODS", "--category", "groceries"]) == 0
+    )
+    rule_id = yaml.safe_load((data_dir / "config" / "rules.yaml").read_text(encoding="utf-8"))["rules"][0]["rule_id"]
+
+    chase_dir = data_dir / "statements" / "chase_bank" / "2026"
+    fid_dir = data_dir / "statements" / "fidelity" / "2026"
+    chase_dir.mkdir(parents=True, exist_ok=True)
+    fid_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Standalone checking CSV (Oct: Whole Foods + Sapphire payment)
+    chk_oct = chase_dir / "chase_checking_2026-10.csv"
+    chk_oct_orig = (
+        "Date,Description,Amount,Opening,Closing\n"
+        "2026-10-05,WHOLE FOODS MARKET,-120.00,5000.00,4580.00\n"
+        "2026-10-20,CHASE SAPPHIRE AUTOPAY,-300.00,5000.00,4580.00\n"
+    )
+    chk_oct.write_text(chk_oct_orig, encoding="utf-8")
+    assert run_cli(["ingest", str(chk_oct)]) == 0
+
+    # 2. Paired CSV+PDF extract for sapphire_card (Oct: -$300, auto-linked to checking autopay)
+    sap_oct_csv = chase_dir / "sapphire_2026-10.csv"
+    sap_oct_csv.write_text(
+        "Date,Description,Amount\n2026-10-10,DINER MARKET,-300.00\n",
+        encoding="utf-8",
+    )
+    sap_oct_pdf = chase_dir / "sapphire_2026-10.pdf"
+    sap_oct_pdf.write_bytes(
+        _build_minimal_pdf(["Sapphire 2026-10-01 to 2026-10-31 Previous $0.00 New Balance $300.00"])
+    )
+    ext_sap = data_dir / "ai_jobs" / "outbox" / "bt_sap.md"
+    assert (
+        run_cli(
+            ["export-ai", "extract", "--csv", str(sap_oct_csv), "--pdf", str(sap_oct_pdf), "--output", str(ext_sap)]
+        )
+        == 0
+    )
+    sap_p = json.loads(
+        [b.split("```", 1)[0].strip() for b in ext_sap.read_text(encoding="utf-8").split("```json\n")[1:]][-1]
+    )
+    sap_res = data_dir / "ai_jobs" / "inbox" / "bt_sap.json"
+    sap_res.write_text(
+        json.dumps(
+            {
+                "job_id": sap_p["job_id"],
+                "job_type": "extract_statement",
+                "statements": [
+                    {
+                        "pair_id": sap_p["pairs"][0]["pair_id"],
+                        "account_token": sap_p["pairs"][0]["account_token"],
+                        "period_start": "2026-10-01",
+                        "period_end": "2026-10-31",
+                        "currency": "USD",
+                        "opening_balance": "0.00",
+                        "closing_balance": "-300.00",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["import-ai", str(sap_res)]) == 0
+
+    # 3. Checking statement with mismatch -> accepted manual -> reconciled via AI reconcile patch
+    chk_nov = chase_dir / "chase_checking_2026-11.csv"
+    chk_nov.write_text(
+        "Date,Description,Amount,Opening,Closing\n2026-11-05,COFFEE SHOP,-50.00,4580.00,4515.00\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["ingest", str(chk_nov), "--accept-mismatch"]) == 0
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    nov_stmt = next(
+        s
+        for s in store.get_statements()
+        if s.account_id == "chase_checking" and s.period_end.strftime("%Y-%m") == "2026-11"
+    )
+    rec_md = data_dir / "ai_jobs" / "outbox" / "bt_rec.md"
+    assert (
+        run_cli(
+            ["export-ai", "reconcile", "--statement", nov_stmt.statement_id, "--format", "md", "--output", str(rec_md)]
+        )
+        == 0
+    )
+    rec_p = json.loads(
+        [b.split("```", 1)[0].strip() for b in rec_md.read_text(encoding="utf-8").split("```json\n")[1:]][-1]
+    )
+    rec_res = data_dir / "ai_jobs" / "inbox" / "bt_rec.json"
+    rec_res.write_text(
+        json.dumps(
+            {
+                "job_id": rec_p["job_id"],
+                "job_type": "reconcile_statement",
+                "statement_token": rec_p["statement_token"],
+                "diagnosis_summary": "Add missing $15 fee",
+                "patches": [
+                    {
+                        "op": "add_transaction",
+                        "posted_date": "2026-11-30",
+                        "amount": "-15.00",
+                        "raw_description": "BANK FEE",
+                        "rationale": "Exact delta",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["import-ai", str(rec_res)]) == 0
+
+    # 4. Multi-month Fidelity CSV reused across Oct & Nov manual pairs + PDF-only Spouse IRA extract
+    fid_multi = fid_dir / "Accounts_History_Q4.csv"
+    fid_multi.write_text(
+        "Date,Description,Amount\n2026-10-15,PAYROLL,1000.00\n2026-11-15,UTILITY BILL,-100.00\n",
+        encoding="utf-8",
+    )
+    fid_oct_pdf = fid_dir / "2026-10.pdf"
+    fid_oct_pdf.write_bytes(_build_minimal_pdf(["Oct 1 2026 - Oct 31 2026 Beginning $10,000.00 Ending $11,000.00"]))
+    fid_nov_pdf = fid_dir / "2026-11.pdf"
+    fid_nov_pdf.write_bytes(_build_minimal_pdf(["Nov 1 2026 - Nov 30 2026 Beginning $11,000.00 Ending $10,900.00"]))
+    assert (
+        run_cli(
+            [
+                "ingest",
+                "--csv",
+                str(fid_multi),
+                "--pdf",
+                str(fid_oct_pdf),
+                "--period",
+                "2026-10-01..2026-10-31",
+                "--opening",
+                "10000.00",
+                "--closing",
+                "11000.00",
+            ]
+        )
+        == 0
+    )
+    assert (
+        run_cli(
+            [
+                "ingest",
+                "--csv",
+                str(fid_multi),
+                "--pdf",
+                str(fid_nov_pdf),
+                "--period",
+                "2026-11-01..2026-11-30",
+                "--opening",
+                "11000.00",
+                "--closing",
+                "10900.00",
+            ]
+        )
+        == 0
+    )
+
+    ira_pdf = fid_dir / "ira_2026-10.pdf"
+    ira_pdf.write_bytes(
+        _build_minimal_pdf(["Spouse IRA 222-3344 2026-10-01 to 2026-10-31 Beginning $20,000.00 Ending $20,500.00"])
+    )
+    ext_ira = data_dir / "ai_jobs" / "outbox" / "bt_ira.md"
+    assert (
+        run_cli(
+            ["export-ai", "extract", "--pdf", str(ira_pdf), "--account", "fid_spouse_ira", "--output", str(ext_ira)]
+        )
+        == 0
+    )
+    ira_p = json.loads(
+        [b.split("```", 1)[0].strip() for b in ext_ira.read_text(encoding="utf-8").split("```json\n")[1:]][-1]
+    )
+    ira_res = data_dir / "ai_jobs" / "inbox" / "bt_ira.json"
+    ira_res.write_text(
+        json.dumps(
+            {
+                "job_id": ira_p["job_id"],
+                "job_type": "extract_statement",
+                "statements": [
+                    {
+                        "pair_id": ira_p["pairs"][0]["pair_id"],
+                        "account_token": ira_p["pairs"][0]["account_token"],
+                        "period_start": "2026-10-01",
+                        "period_end": "2026-10-31",
+                        "currency": "USD",
+                        "opening_balance": "20000.00",
+                        "closing_balance": "20500.00",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["import-ai", str(ira_res)]) == 0
+
+    sap_stmt = next(s for s in store.get_statements() if s.account_id == "sapphire_card")
+    db_bytes = (data_dir / "ledger" / "caspar.db").read_bytes()
+    log_bytes = (data_dir / OPS_LOG_FILENAME).read_bytes()
+
+    # Read-only backtest passes across --all and every filter option without mutating DB or ops_log
+    capsys.readouterr()
+    assert run_cli(["backtest", "--all"]) == 0
+    bt_all_out = capsys.readouterr().out
+    assert "6/6 statement(s) matched identically" in bt_all_out
+    assert run_cli(["backtest", "--institution", "Chase Bank"]) == 0
+    assert run_cli(["backtest", "--source-dir", "fidelity"]) == 0
+    assert run_cli(["backtest", "--account", "fid_cash"]) == 0
+    assert run_cli(["backtest", "--period", "2026-10"]) == 0
+    assert run_cli(["backtest", "--statement", sap_stmt.statement_id]) == 0
+    assert (data_dir / "ledger" / "caspar.db").read_bytes() == db_bytes
+    assert (data_dir / OPS_LOG_FILENAME).read_bytes() == log_bytes
+
+    # Drift 1: rule toggle triggers [rule_drift] exit 1 while ledger stays untouched
+    assert run_cli(["rule", "toggle", rule_id, "--active", "false"]) == 0
+    capsys.readouterr()
+    assert run_cli(["backtest", "--all"]) == 1
+    assert "[rule_drift]" in capsys.readouterr().out
+    assert (data_dir / "ledger" / "caspar.db").read_bytes() == db_bytes
+    assert run_cli(["rule", "toggle", rule_id, "--active", "true"]) == 0
+
+    # Drift 2: profile change (negate_amount=True) triggers balance/txn/payment-link diffs -> exit 1
+    sap_prof_path = data_dir / "config" / "csv_profiles" / "sapphire_card.yaml"
+    sap_prof = CsvProfile.model_validate(yaml.safe_load(sap_prof_path.read_text(encoding="utf-8")))
+    write_yaml_atomic(sap_prof_path, sap_prof.model_copy(update={"negate_amount": True}))
+    assert run_cli(["backtest", "--account", "sapphire_card"]) == 1
+    assert (data_dir / "ledger" / "caspar.db").read_bytes() == db_bytes
+    write_yaml_atomic(sap_prof_path, sap_prof)
+    assert run_cli(["backtest", "--account", "sapphire_card"]) == 0
+
+    # Drift 3: source file mutation triggers integrity/replay diff -> exit 1 without DB mutation
+    chk_oct.write_text(chk_oct_orig.replace("-120.00", "-125.00"), encoding="utf-8")
+    assert run_cli(["backtest", "--account", "chase_checking"]) == 1
+    assert (data_dir / "ledger" / "caspar.db").read_bytes() == db_bytes

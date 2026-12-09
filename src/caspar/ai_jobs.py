@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import uuid
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -32,6 +31,7 @@ from caspar.models import (
     CsvProfileKind,
     ExtractStatementResult,
     HoldingSnapshot,
+    LoggedInputFile,
     MonthlyReviewResult,
     ParsedHolding,
     ParsedStatement,
@@ -46,8 +46,9 @@ from caspar.models import (
     WorkspaceConfig,
     utc_now,
 )
+from caspar.ops_log import save_applied_ai_result
 from caspar.parsers import (
-    discover_inbox_pairs,
+    discover_statement_files,
     match_csv_profile,
     match_dual_table_profiles,
     parse_csv_statement,
@@ -59,6 +60,9 @@ from caspar.reconcile import (
     build_life_event_txn_index,
     compute_file_sha256,
     find_transfer_pairs,
+    make_holding_id,
+    make_snapshot_id,
+    make_txn_id,
     match_rule_for_transaction,
     normalize_merchant,
     reconcile_credit_card_payments,
@@ -80,12 +84,15 @@ from caspar.redaction import (
     save_redaction_map,
     write_ai_bundle,
 )
+from caspar.workspace import resolve_statement_file
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from datetime import date
 
     from caspar.ingest import BuiltPairedStatement
+    from caspar.models import StatementRecord
+    from caspar.reconcile import ReconciliationResult
     from caspar.storage import LedgerStore
 
 DEFAULT_FEW_SHOT_LIMIT: Final[int] = 50
@@ -97,6 +104,20 @@ class ImportedJobSummary:
     job_type: AiJobType
     details: tuple[str, ...]
     proposed_rules_text: tuple[str, ...] = ()
+    statement_ids: tuple[str, ...] = ()
+    logged_inputs: tuple[LoggedInputFile, ...] = ()
+    applied_result_file: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReconcilePatchOutcome:
+    """Deterministic outcome of staging reconcile_statement patches."""
+
+    statement: StatementRecord
+    balances: tuple[BalanceSnapshot, ...]
+    holdings: tuple[HoldingSnapshot, ...]
+    transactions: tuple[TransactionRecord, ...]
+    reconciliation: ReconciliationResult
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,9 +147,9 @@ class _FewShotCandidate:
 class _ExpandedExtractTarget:
     account_id: str
     pair_kind: str
-    csv_path: Path | None = None
-    positions_csv_path: Path | None = None
-    activity_csv_path: Path | None = None
+    csv_rel: str | None = None
+    positions_csv_rel: str | None = None
+    activity_csv_rel: str | None = None
     csv_profile_id: str | None = None
     positions_profile_id: str | None = None
     activity_profile_id: str | None = None
@@ -245,6 +266,8 @@ def _expand_single_bound_with_accounts(
 
 def _expand_extract_pair_targets(
     pair: ExplicitExtractPair,
+    statements_dir: Path,
+    file_source_dir: str,
     config: WorkspaceConfig,
     acct_map: dict[str, Account],
 ) -> list[_ExpandedExtractTarget]:
@@ -253,6 +276,11 @@ def _expand_extract_pair_targets(
     for aid in pair.account_ids:
         if aid not in acct_map:
             raise CasparError(f"Unknown --account {aid!r} (not in config/accounts.yaml)")
+        if acct_map[aid].resolved_source_dir() != file_source_dir:
+            raise CasparError(
+                f"Account {aid!r} uses source_dir {acct_map[aid].resolved_source_dir()!r}, "
+                f"which does not match {pair.pdf_path.name!r} inside {file_source_dir!r}."
+            )
         if aid in seen_requested:
             raise CasparError(f"Duplicate --account {aid!r} supplied for {pair.pdf_path.name!r}")
         seen_requested.add(aid)
@@ -261,15 +289,28 @@ def _expand_extract_pair_targets(
 
     # Case 1: Brokerage Positions CSV (+ optional Activity CSV) + PDF
     if pair.positions_csv_path is not None:
-        pos_p = pair.positions_csv_path.expanduser().resolve()
+        pos_p, pos_rel, _ = resolve_statement_file(
+            pair.positions_csv_path,
+            statements_dir,
+            expected_source_dir=file_source_dir,
+        )
         pos_prof = match_csv_profile(
             pos_p,
             config.csv_profiles,
             pair.positions_profile_id,
             required_kind=CsvProfileKind.HOLDINGS,
             target_account=single_target,
+            file_source_dir=file_source_dir,
+            accounts=config.accounts.accounts,
         )
-        act_p = pair.activity_csv_path.expanduser().resolve() if pair.activity_csv_path is not None else None
+        act_p: Path | None = None
+        act_rel: str | None = None
+        if pair.activity_csv_path is not None:
+            act_p, act_rel, _ = resolve_statement_file(
+                pair.activity_csv_path,
+                statements_dir,
+                expected_source_dir=file_source_dir,
+            )
         act_prof = (
             match_csv_profile(
                 act_p,
@@ -277,6 +318,8 @@ def _expand_extract_pair_targets(
                 pair.activity_profile_id,
                 required_kind=CsvProfileKind.TRANSACTIONS,
                 target_account=single_target,
+                file_source_dir=file_source_dir,
+                accounts=config.accounts.accounts,
             )
             if act_p is not None
             else None
@@ -284,6 +327,11 @@ def _expand_extract_pair_targets(
         if pos_prof.account_id is not None:
             if pos_prof.account_id not in acct_map:
                 raise CasparError(f"Holdings profile {pos_prof.profile_id!r} must reference a configured account_id")
+            if acct_map[pos_prof.account_id].resolved_source_dir() != file_source_dir:
+                raise CasparError(
+                    f"Account {pos_prof.account_id!r} uses source_dir "
+                    f"{acct_map[pos_prof.account_id].resolved_source_dir()!r}, which does not match {pos_rel!r}."
+                )
             if act_prof is not None and act_prof.account_id is not None and act_prof.account_id != pos_prof.account_id:
                 raise CasparError(
                     f"Activity CSV profile {act_prof.profile_id!r} is bound to {act_prof.account_id!r}, "
@@ -294,8 +342,8 @@ def _expand_extract_pair_targets(
                 _ExpandedExtractTarget(
                     account_id=pos_prof.account_id,
                     pair_kind=pair_kind,
-                    positions_csv_path=pos_p,
-                    activity_csv_path=act_p,
+                    positions_csv_rel=pos_rel,
+                    activity_csv_rel=act_rel,
                     positions_profile_id=pos_prof.profile_id,
                     activity_profile_id=act_prof.profile_id if act_prof is not None else None,
                 ),
@@ -311,6 +359,11 @@ def _expand_extract_pair_targets(
 
         entries: list[_ExpandedExtractTarget] = []
         for aid in target_ids:
+            if acct_map[aid].resolved_source_dir() != file_source_dir:
+                raise CasparError(
+                    f"Account {aid!r} uses source_dir {acct_map[aid].resolved_source_dir()!r}, "
+                    f"which does not match {pos_rel!r}."
+                )
             try:
                 parsed_slice = parse_csv_statement(pos_p, pos_prof, acct_map[aid])
                 has_rows = bool(parsed_slice.holdings)
@@ -325,8 +378,8 @@ def _expand_extract_pair_targets(
                     _ExpandedExtractTarget(
                         account_id=aid,
                         pair_kind=pair_kind,
-                        positions_csv_path=pos_p,
-                        activity_csv_path=act_p if use_act else None,
+                        positions_csv_rel=pos_rel,
+                        activity_csv_rel=act_rel if use_act else None,
                         positions_profile_id=pos_prof.profile_id,
                         activity_profile_id=act_prof.profile_id if (use_act and act_prof is not None) else None,
                     )
@@ -337,7 +390,11 @@ def _expand_extract_pair_targets(
 
     # Case 2: Transactions CSV (or single Holdings / dual-table CSV) + PDF
     if pair.csv_path is not None:
-        resolved_csv = pair.csv_path.expanduser().resolve()
+        resolved_csv, csv_rel, _ = resolve_statement_file(
+            pair.csv_path,
+            statements_dir,
+            expected_source_dir=file_source_dir,
+        )
         if pair.csv_profile_id is None:
             dual_match = match_dual_table_profiles(
                 resolved_csv,
@@ -345,6 +402,8 @@ def _expand_extract_pair_targets(
                 positions_profile_id=pair.positions_profile_id,
                 activity_profile_id=pair.activity_profile_id,
                 target_account=single_target,
+                file_source_dir=file_source_dir,
+                accounts=config.accounts.accounts,
             )
             if dual_match is not None:
                 dual_pos, dual_act = dual_match
@@ -353,12 +412,18 @@ def _expand_extract_pair_targets(
                         raise CasparError(
                             f"Holdings profile {dual_pos.profile_id!r} must reference a configured account_id"
                         )
+                    if acct_map[dual_pos.account_id].resolved_source_dir() != file_source_dir:
+                        raise CasparError(
+                            f"Account {dual_pos.account_id!r} uses source_dir "
+                            f"{acct_map[dual_pos.account_id].resolved_source_dir()!r}, "
+                            f"which does not match {csv_rel!r}."
+                        )
                     return _expand_single_bound_with_accounts(
                         _ExpandedExtractTarget(
                             account_id=dual_pos.account_id,
                             pair_kind="brokerage_dual_table_csv",
-                            positions_csv_path=resolved_csv,
-                            activity_csv_path=resolved_csv,
+                            positions_csv_rel=csv_rel,
+                            activity_csv_rel=csv_rel,
                             positions_profile_id=dual_pos.profile_id,
                             activity_profile_id=dual_act.profile_id,
                         ),
@@ -373,6 +438,11 @@ def _expand_extract_pair_targets(
                     dual_target_ids = sorted({s.account_id for s in parsed_dual})
                 dual_entries: list[_ExpandedExtractTarget] = []
                 for aid in dual_target_ids:
+                    if acct_map[aid].resolved_source_dir() != file_source_dir:
+                        raise CasparError(
+                            f"Account {aid!r} uses source_dir {acct_map[aid].resolved_source_dir()!r}, "
+                            f"which does not match {csv_rel!r}."
+                        )
                     try:
                         parsed_slice = parse_csv_statement(resolved_csv, dual_pos, acct_map[aid])
                         has_rows = bool(parsed_slice.holdings)
@@ -383,8 +453,8 @@ def _expand_extract_pair_targets(
                             _ExpandedExtractTarget(
                                 account_id=aid,
                                 pair_kind="brokerage_dual_table_csv",
-                                positions_csv_path=resolved_csv,
-                                activity_csv_path=resolved_csv,
+                                positions_csv_rel=csv_rel,
+                                activity_csv_rel=csv_rel,
                                 positions_profile_id=dual_pos.profile_id,
                                 activity_profile_id=dual_act.profile_id,
                             )
@@ -398,16 +468,23 @@ def _expand_extract_pair_targets(
             config.csv_profiles,
             pair.csv_profile_id,
             target_account=single_target,
+            file_source_dir=file_source_dir,
+            accounts=config.accounts.accounts,
         )
         if c_prof.account_id is not None:
             if c_prof.account_id not in acct_map:
                 raise CasparError(f"CSV profile {c_prof.profile_id!r} must reference a configured account_id")
+            if acct_map[c_prof.account_id].resolved_source_dir() != file_source_dir:
+                raise CasparError(
+                    f"Account {c_prof.account_id!r} uses source_dir "
+                    f"{acct_map[c_prof.account_id].resolved_source_dir()!r}, which does not match {csv_rel!r}."
+                )
             pair_kind = "brokerage_positions" if c_prof.kind == CsvProfileKind.HOLDINGS else "transactions"
             return _expand_single_bound_with_accounts(
                 _ExpandedExtractTarget(
                     account_id=c_prof.account_id,
                     pair_kind=pair_kind,
-                    csv_path=resolved_csv,
+                    csv_rel=csv_rel,
                     csv_profile_id=c_prof.profile_id,
                 ),
                 pair.account_ids,
@@ -424,6 +501,10 @@ def _expand_extract_pair_targets(
         entries = []
         for aid in target_ids:
             acct = acct_map[aid]
+            if acct.resolved_source_dir() != file_source_dir:
+                raise CasparError(
+                    f"Account {aid!r} uses source_dir {acct.resolved_source_dir()!r}, which does not match {csv_rel!r}."
+                )
             if c_prof.kind == CsvProfileKind.HOLDINGS:
                 try:
                     parsed_slice = parse_csv_statement(resolved_csv, c_prof, acct)
@@ -435,7 +516,7 @@ def _expand_extract_pair_targets(
                         _ExpandedExtractTarget(
                             account_id=aid,
                             pair_kind="brokerage_positions",
-                            csv_path=resolved_csv,
+                            csv_rel=csv_rel,
                             csv_profile_id=c_prof.profile_id,
                         )
                     )
@@ -449,7 +530,7 @@ def _expand_extract_pair_targets(
                         _ExpandedExtractTarget(
                             account_id=aid,
                             pair_kind="transactions",
-                            csv_path=resolved_csv,
+                            csv_rel=csv_rel,
                             csv_profile_id=c_prof.profile_id,
                         )
                     )
@@ -468,22 +549,55 @@ def _expand_extract_pair_targets(
 
 def export_extract_job(
     data_dir: Path,
+    statements_dir: Path,
     config: WorkspaceConfig,
+    store: LedgerStore,
     *,
+    source_dir: str | None = None,
     explicit_pairs: Sequence[ExplicitExtractPair] | None = None,
     bundle_format: Literal["zip", "md"] = "md",
     summary_pages: int = 2,
     output_path: Path | None = None,
 ) -> ExportedJobInfo:
     """Export a paired CSV + PDF (or consolidated multi-account PDF) summary extraction AI job."""
+    stmt_root = statements_dir.expanduser().resolve()
     pairs_to_export: list[ExplicitExtractPair] = []
     if explicit_pairs:
         pairs_to_export.extend(explicit_pairs)
     else:
-        inbox_dir = data_dir / "inbox"
-        if inbox_dir.exists():
-            discovered, _, _ = discover_inbox_pairs(inbox_dir)
-            for item in discovered:
+        if source_dir is not None:
+            scan_root = (stmt_root / source_dir).resolve()
+            if not scan_root.is_relative_to(stmt_root) or scan_root.parent != stmt_root or source_dir.startswith("."):
+                raise CasparError(
+                    f"Invalid --source-dir {source_dir!r}: must be a top-level subdirectory inside {stmt_root}"
+                )
+            if not scan_root.is_dir():
+                raise CasparError(f"Source directory does not exist: {scan_root}")
+        else:
+            scan_root = stmt_root
+
+        if scan_root.is_dir():
+            disc = discover_statement_files(scan_root, stmt_root)
+            if disc.misplaced_root_files:
+                names = ", ".join(p.name for p in disc.misplaced_root_files)
+                raise CasparError(
+                    f"Misplaced statement file(s) at root of statements_dir ({stmt_root}): {names}. "
+                    "Move them into <statements_dir>/<source_dir>/<YYYY>/ before exporting extract jobs."
+                )
+            accts_by_dir: dict[str, list[Account]] = {}
+            for acct in config.accounts.accounts:
+                accts_by_dir.setdefault(acct.resolved_source_dir(), []).append(acct)
+
+            for item in disc.pairs:
+                if item.source_dir not in accts_by_dir:
+                    continue
+                item_pdf_sha = compute_file_sha256(item.pdf_path.read_bytes())
+                already_committed = any(
+                    store.has_statement_sha256(item_pdf_sha, account_id=a.account_id, period_end=None)
+                    for a in accts_by_dir[item.source_dir]
+                )
+                if already_committed:
+                    continue
                 pairs_to_export.append(
                     ExplicitExtractPair(
                         pdf_path=item.pdf_path,
@@ -495,8 +609,9 @@ def export_extract_job(
 
     if not pairs_to_export:
         raise CasparError(
-            "No CSV + PDF pairs found in inbox/ (or supplied via --csv/--positions-csv/--account + --pdf). "
-            "Place matching stems in inbox/ (e.g. chase_2026-11.csv + chase_2026-11.pdf) or pass explicit pair flags."
+            "No unprocessed CSV + PDF pairs found in statements_dir (or supplied via --csv/--positions-csv/--account "
+            "+ --pdf). Place matching stems in <statements_dir>/<source_dir>/<YYYY>/ "
+            "(e.g. chase_2026-11.csv + chase_2026-11.pdf) or pass explicit pair flags."
         )
 
     job_id = new_job_id("extract")
@@ -508,11 +623,11 @@ def export_extract_job(
     pair_counter = 0
 
     for pair in pairs_to_export:
-        pdf_p = pair.pdf_path.expanduser().resolve()
+        pdf_p, pdf_rel, file_source_dir = resolve_statement_file(pair.pdf_path, stmt_root)
         pdf_extract = extract_digital_pdf_text(pdf_p, summary_pages=summary_pages)
         pdf_sha = compute_file_sha256(pdf_p.read_bytes())
         redacted_pdf_text = redactor.redact_text(pdf_extract.summary_text)
-        expanded = _expand_extract_pair_targets(pair, config, acct_map)
+        expanded = _expand_extract_pair_targets(pair, stmt_root, file_source_dir, config, acct_map)
 
         for target in expanded:
             pair_counter += 1
@@ -525,12 +640,10 @@ def export_extract_job(
                 pair_id,
                 PairedInputRecord(
                     account_id=target.account_id,
-                    pdf_path=str(pdf_p),
-                    csv_path=str(target.csv_path) if target.csv_path is not None else None,
-                    positions_csv_path=(
-                        str(target.positions_csv_path) if target.positions_csv_path is not None else None
-                    ),
-                    activity_csv_path=str(target.activity_csv_path) if target.activity_csv_path is not None else None,
+                    pdf_path=pdf_rel,
+                    csv_path=target.csv_rel,
+                    positions_csv_path=target.positions_csv_rel,
+                    activity_csv_path=target.activity_csv_rel,
                     csv_profile_id=target.csv_profile_id,
                     positions_profile_id=target.positions_profile_id,
                     activity_profile_id=target.activity_profile_id,
@@ -716,6 +829,7 @@ def export_categorize_job(
 
 def export_reconcile_job(
     data_dir: Path,
+    statements_dir: Path,
     config: WorkspaceConfig,
     store: LedgerStore,
     *,
@@ -732,7 +846,7 @@ def export_reconcile_job(
     stmt_holdings = store.get_holdings_for_statement(statement_id)
     parsed = ParsedStatement(
         account_id=stmt.account_id,
-        source_file=Path(stmt.source_file).name,
+        source_file=stmt.source_file,
         source_format=stmt.source_format,
         file_sha256=stmt.file_sha256,
         period_start=stmt.period_start,
@@ -807,11 +921,12 @@ def export_reconcile_job(
 
     # If the statement is backed by a digital PDF (either companion PDF or source PDF), include redacted text excerpt
     pdf_excerpt_redacted: str | None = None
+    stmt_root = statements_dir.expanduser().resolve()
     pdf_candidates: list[Path] = [
-        data_dir / comp.path for comp in stmt.companion_files if comp.path.lower().endswith(".pdf")
+        stmt_root / comp.path for comp in stmt.companion_files if comp.path.lower().endswith(".pdf")
     ]
     if stmt.source_file.lower().endswith(".pdf"):
-        pdf_candidates.append(data_dir / stmt.source_file)
+        pdf_candidates.append(stmt_root / stmt.source_file)
     for pdf_candidate in pdf_candidates:
         if pdf_candidate.exists():
             try:
@@ -1002,6 +1117,7 @@ def export_review_job(
 def import_ai_job(
     result_path: Path,
     data_dir: Path,
+    statements_dir: Path,
     config: WorkspaceConfig,
     store: LedgerStore,
     *,
@@ -1042,17 +1158,26 @@ def import_ai_job(
                 raw_obj,
                 rmap,
                 data_dir,
+                statements_dir,
                 config,
                 store,
                 accept_mismatch=accept_mismatch,
                 dry_run=dry_run,
             )
         case AiJobType.CATEGORIZE_BATCH:
-            return _import_categorize(raw_obj, rmap, config, store, dry_run=dry_run)
+            return _import_categorize(raw_obj, rmap, data_dir, config, store, dry_run=dry_run)
         case AiJobType.RECONCILE_STATEMENT:
-            return _import_reconcile(raw_obj, rmap, config, store, accept_mismatch=accept_mismatch, dry_run=dry_run)
+            return _import_reconcile(
+                raw_obj,
+                rmap,
+                data_dir,
+                config,
+                store,
+                accept_mismatch=accept_mismatch,
+                dry_run=dry_run,
+            )
         case AiJobType.MONTHLY_REVIEW:
-            return _import_review(raw_obj, rmap, config, store, dry_run=dry_run)
+            return _import_review(raw_obj, rmap, data_dir, config, store, dry_run=dry_run)
         case _ as unreachable:
             assert_never(unreachable)
 
@@ -1061,6 +1186,7 @@ def _import_extract(
     raw_obj: dict[str, object],
     rmap: RedactionMap,
     data_dir: Path,
+    statements_dir: Path,
     config: WorkspaceConfig,
     store: LedgerStore,
     *,
@@ -1086,6 +1212,7 @@ def _import_extract(
         if account_id not in acct_map:
             raise CasparError(f"Account {account_id!r} not found in config/accounts.yaml")
         account = acct_map[account_id]
+        expected_sdir = account.resolved_source_dir()
 
         if item.pair_id not in rmap.paired_inputs:
             raise CasparError(f"Unrecognized pair_id {item.pair_id!r} in extract result")
@@ -1097,9 +1224,11 @@ def _import_extract(
             raise CasparError(
                 f"Account token mismatch for {item.pair_id}: expected {pair_meta.account_id!r}, got {account_id!r}"
             )
-        pdf_path = Path(pair_meta.pdf_path)
-        if not pdf_path.exists():
-            raise CasparError(f"Paired PDF no longer exists at {pdf_path}")
+        pdf_path, _, _ = resolve_statement_file(
+            Path(pair_meta.pdf_path),
+            statements_dir,
+            expected_source_dir=expected_sdir,
+        )
         expected_pdf_sha = rmap.file_hashes.get(f"{item.pair_id}:pdf")
         actual_pdf_sha = compute_file_sha256(pdf_path.read_bytes())
         if expected_pdf_sha is not None and actual_pdf_sha != expected_pdf_sha:
@@ -1134,9 +1263,33 @@ def _import_extract(
             total_debits=item.total_debits,
         )
 
-        csv_p = Path(pair_meta.csv_path) if pair_meta.csv_path is not None else None
-        pos_p = Path(pair_meta.positions_csv_path) if pair_meta.positions_csv_path is not None else None
-        act_p = Path(pair_meta.activity_csv_path) if pair_meta.activity_csv_path is not None else None
+        csv_p = (
+            resolve_statement_file(
+                Path(pair_meta.csv_path),
+                statements_dir,
+                expected_source_dir=expected_sdir,
+            )[0]
+            if pair_meta.csv_path is not None
+            else None
+        )
+        pos_p = (
+            resolve_statement_file(
+                Path(pair_meta.positions_csv_path),
+                statements_dir,
+                expected_source_dir=expected_sdir,
+            )[0]
+            if pair_meta.positions_csv_path is not None
+            else None
+        )
+        act_p = (
+            resolve_statement_file(
+                Path(pair_meta.activity_csv_path),
+                statements_dir,
+                expected_source_dir=expected_sdir,
+            )[0]
+            if pair_meta.activity_csv_path is not None
+            else None
+        )
 
         csv_prof = prof_map.get(pair_meta.csv_profile_id) if pair_meta.csv_profile_id else None
         pos_prof = prof_map.get(pair_meta.positions_profile_id) if pair_meta.positions_profile_id else None
@@ -1155,6 +1308,7 @@ def _import_extract(
 
         staged.append(
             build_paired_statement(
+                statements_dir=statements_dir,
                 account=account,
                 pdf_path=pdf_path,
                 summary=summary_anchor,
@@ -1180,25 +1334,15 @@ def _import_extract(
             seen_acct_shas=seen_acct_shas,
         )
 
-    # Track the final staged index referencing each resolved path so shared CSVs/PDFs archive only once after all commit
-    last_use_idx: dict[Path, int] = {}
-    for idx, bundle in enumerate(staged):
-        last_use_idx[bundle.primary_path.resolve()] = idx
-        for cp in bundle.companion_paths:
-            last_use_idx[cp.resolve()] = idx
-
     details: list[str] = []
+    statement_ids: list[str] = []
+    logged_map: dict[tuple[str, str, str], LoggedInputFile] = {}
     for idx, bundle in enumerate(staged):
         is_last = idx == len(staged) - 1
-        src_to_move = bundle.primary_path if last_use_idx.get(bundle.primary_path.resolve()) == idx else None
-        comps_to_move = tuple(cp for cp in bundle.companion_paths if last_use_idx.get(cp.resolve()) == idx)
         summary = commit_parsed_statement(
             bundle.statement,
-            src_to_move,
-            data_dir,
             config,
             store,
-            companion_paths=comps_to_move,
             excluded_boundary_txns=bundle.excluded_boundary_txns,
             extra_warnings=bundle.warnings,
             accept_mismatch=accept_mismatch,
@@ -1206,6 +1350,9 @@ def _import_extract(
             ai_job_id_to_commit=result.job_id if is_last else None,
             ai_job_type=AiJobType.EXTRACT_STATEMENT.value if is_last else None,
         )
+        statement_ids.append(summary.statement_id)
+        for inp in summary.logged_inputs:
+            logged_map[(inp.role, inp.path, inp.sha256)] = inp
         details.append(
             f"Committed {summary.account_id} ({summary.source_file}, {summary.statement_id}, "
             f"{summary.reconciliation_status.value}): "
@@ -1214,16 +1361,26 @@ def _import_extract(
         for warn in summary.warnings:
             details.append(f"  Warning: {warn}")
 
+    applied_rel: str | None = None
+    if not dry_run:
+        applied_rel, applied_sha = save_applied_ai_result(data_dir, result.job_id, raw_obj)
+        ai_item = LoggedInputFile(role="ai_result", path=applied_rel, sha256=applied_sha)
+        logged_map[(ai_item.role, ai_item.path, ai_item.sha256)] = ai_item
+
     return ImportedJobSummary(
         job_id=result.job_id,
         job_type=AiJobType.EXTRACT_STATEMENT,
         details=tuple(details),
+        statement_ids=tuple(statement_ids),
+        logged_inputs=tuple(logged_map.values()),
+        applied_result_file=applied_rel,
     )
 
 
 def _import_categorize(
     raw_obj: dict[str, object],
     rmap: RedactionMap,
+    data_dir: Path,
     config: WorkspaceConfig,
     store: LedgerStore,
     *,
@@ -1269,12 +1426,16 @@ def _import_categorize(
             f"--category {prop.category_id} --member {member_flag}  # {prop.rationale}"
         )
 
+    applied_rel: str | None = None
+    logged_inputs: tuple[LoggedInputFile, ...] = ()
     if not dry_run:
         now = utc_now()
         with store.transaction() as conn:
             for txn_id, cat_id, mems, conf in updates:
                 store.update_transaction_ai(conn, txn_id, cat_id, mems, conf, result.job_id)
             store.record_committed_ai_job(conn, result.job_id, AiJobType.CATEGORIZE_BATCH.value, now)
+        applied_rel, applied_sha = save_applied_ai_result(data_dir, result.job_id, raw_obj)
+        logged_inputs = (LoggedInputFile(role="ai_result", path=applied_rel, sha256=applied_sha),)
 
     low_conf_count = sum(1 for _, _, _, conf in updates if conf < LOW_CONFIDENCE_THRESHOLD)
     details = (
@@ -1286,36 +1447,27 @@ def _import_categorize(
         job_type=AiJobType.CATEGORIZE_BATCH,
         details=details,
         proposed_rules_text=tuple(proposed_lines),
+        logged_inputs=logged_inputs,
+        applied_result_file=applied_rel,
     )
 
 
-def _import_reconcile(
-    raw_obj: dict[str, object],
+def apply_reconcile_patches(
+    stmt: StatementRecord,
+    base_txns: Sequence[TransactionRecord],
+    base_holdings: Sequence[HoldingSnapshot],
+    result: ReconcileStatementResult,
     rmap: RedactionMap,
+    account: Account,
     config: WorkspaceConfig,
-    store: LedgerStore,
     *,
     accept_mismatch: bool,
-    dry_run: bool,
-) -> ImportedJobSummary:
-    try:
-        result = ReconcileStatementResult.model_validate(raw_obj)
-    except PydanticValidationError as exc:
-        raise CasparError(f"Invalid reconcile_statement JSON:\n{exc}") from exc
-    assert_type(result, ReconcileStatementResult)
-
-    if result.statement_token not in rmap.statements:
-        raise CasparError(f"Unrecognized statement_token {result.statement_token!r}")
-    statement_id = rmap.statements[result.statement_token]
-    stmt = store.get_statement(statement_id)
-    if stmt is None:
-        raise CasparError(f"Statement {statement_id!r} not found in ledger/caspar.db")
-
-    account_map = {a.account_id: a for a in config.accounts.accounts}
-    account = account_map[stmt.account_id]
-
-    staged_txns = list(store.get_transactions_for_statement(statement_id))
-    staged_holdings = list(store.get_holdings_for_statement(statement_id))
+) -> ReconcilePatchOutcome:
+    """Deterministically apply reconcile_statement patches and re-verify arithmetic reconciliation."""
+    staged_txns = list(base_txns)
+    is_new_txn = [False] * len(staged_txns)
+    staged_holdings = list(base_holdings)
+    is_new_hold = [False] * len(staged_holdings)
     opening_bal = stmt.opening_balance
     closing_bal = stmt.closing_balance
 
@@ -1329,24 +1481,28 @@ def _import_reconcile(
                 merchant = normalize_merchant(
                     detokenize_markdown(patch.normalized_merchant, rmap) if patch.normalized_merchant else desc
                 )
+                placeholder = f"pending-reconcile-{len(staged_txns) + 1}"
                 staged_txns.append(
                     TransactionRecord(
-                        txn_id=f"txn-{uuid.uuid4().hex[:10]}",
+                        txn_id=placeholder,
                         account_id=stmt.account_id,
-                        statement_id=statement_id,
+                        statement_id=stmt.statement_id,
                         posted_date=patch.posted_date,
-                        dedup_fingerprint=f"reconcile-{uuid.uuid4().hex[:16]}",
+                        dedup_fingerprint=placeholder,
                         amount=patch.amount,
                         currency=cur,
                         raw_description=desc,
                         normalized_merchant=merchant,
                     )
                 )
+                is_new_txn.append(True)
             case ReconcilePatchOp.REMOVE_TRANSACTION:
                 if patch.item_token is None or patch.item_token not in rmap.reconcile_items:
                     raise CasparError(f"Unknown item_token for remove_transaction: {patch.item_token!r}")
                 target_id = rmap.reconcile_items[patch.item_token]
-                staged_txns = [t for t in staged_txns if t.txn_id != target_id]
+                kept_t = [(t, n) for t, n in zip(staged_txns, is_new_txn, strict=True) if t.txn_id != target_id]
+                staged_txns = [t for t, _ in kept_t]
+                is_new_txn = [n for _, n in kept_t]
             case ReconcilePatchOp.UPDATE_TRANSACTION:
                 if patch.item_token is None or patch.item_token not in rmap.reconcile_items:
                     raise CasparError(f"Unknown item_token for update_transaction: {patch.item_token!r}")
@@ -1383,9 +1539,9 @@ def _import_reconcile(
                 u_price, p_src = resolve_holding_unit_price(ph)
                 staged_holdings.append(
                     HoldingSnapshot(
-                        holding_id=f"hold-{uuid.uuid4().hex[:10]}",
+                        holding_id=f"pending-hold-{len(staged_holdings) + 1}",
                         account_id=stmt.account_id,
-                        statement_id=statement_id,
+                        statement_id=stmt.statement_id,
                         as_of_date=stmt.period_end,
                         symbol=ph.symbol,
                         name=ph.name,
@@ -1397,11 +1553,16 @@ def _import_reconcile(
                         currency=ph.currency,
                     )
                 )
+                is_new_hold.append(True)
             case ReconcilePatchOp.REMOVE_HOLDING:
                 if patch.item_token is None or patch.item_token not in rmap.reconcile_items:
                     raise CasparError(f"Unknown item_token for remove_holding: {patch.item_token!r}")
                 target_id = rmap.reconcile_items[patch.item_token]
-                staged_holdings = [h for h in staged_holdings if h.holding_id != target_id]
+                kept_h = [
+                    (h, n) for h, n in zip(staged_holdings, is_new_hold, strict=True) if h.holding_id != target_id
+                ]
+                staged_holdings = [h for h, _ in kept_h]
+                is_new_hold = [n for _, n in kept_h]
             case ReconcilePatchOp.UPDATE_HOLDING:
                 if patch.item_token is None or patch.item_token not in rmap.reconcile_items:
                     raise CasparError(f"Unknown item_token for update_holding: {patch.item_token!r}")
@@ -1439,10 +1600,9 @@ def _import_reconcile(
             case _ as unreachable:
                 assert_never(unreachable)
 
-    # Mandatory deterministic re-verification on staged copy
     staged_parsed = ParsedStatement(
         account_id=stmt.account_id,
-        source_file=Path(stmt.source_file).name,
+        source_file=stmt.source_file,
         source_format=stmt.source_format,
         file_sha256=stmt.file_sha256,
         period_start=stmt.period_start,
@@ -1484,20 +1644,30 @@ def _import_reconcile(
         if not accept_mismatch:
             diag = "\n".join(f"  - {d}" for d in recon.diagnostics)
             raise CasparError(
-                f"Patched statement {statement_id!r} still fails reconciliation "
+                f"Patched statement {stmt.statement_id!r} still fails reconciliation "
                 f"(remaining delta={recon.delta} {stmt.currency}):\n{diag}"
             )
         final_status = ReconciliationStatus.MANUAL
 
-    # Recompute deterministic fingerprints & rule matches on staged txns while keeping existing txn_ids
+    # Assign deterministic IDs for newly added items while preserving existing IDs on existing rows
     fps = build_dedup_fingerprints(stmt.account_id, staged_parsed.transactions)
+    used_txn_ids = {t.txn_id for t, is_new in zip(staged_txns, is_new_txn, strict=True) if not is_new}
     final_txns: list[TransactionRecord] = []
-    for txn, fp in zip(staged_txns, fps, strict=True):
-        r_id, r_cat, r_mem = match_rule_for_transaction(txn, account, config.rules.rules)
+    for txn, is_new, fp in zip(staged_txns, is_new_txn, fps, strict=True):
+        if not is_new:
+            txn_id = txn.txn_id
+        else:
+            txn_id = make_txn_id(stmt.account_id, fp)
+            salt_occ = 1
+            while txn_id in used_txn_ids:
+                salt_occ += 1
+                txn_id = make_txn_id(stmt.account_id, f"{fp}|patch:{salt_occ}")
+            used_txn_ids.add(txn_id)
+        txn_with_ids = txn.model_copy(update={"txn_id": txn_id, "dedup_fingerprint": fp})
+        r_id, r_cat, r_mem = match_rule_for_transaction(txn_with_ids, account, config.rules.rules)
         final_txns.append(
-            txn.model_copy(
+            txn_with_ids.model_copy(
                 update={
-                    "dedup_fingerprint": fp,
                     "rule_id": r_id,
                     "auto_category_id": r_cat,
                     "auto_member_ids": r_mem,
@@ -1505,6 +1675,24 @@ def _import_reconcile(
                 }
             )
         )
+
+    used_hold_ids = {h.holding_id for h, is_new in zip(staged_holdings, is_new_hold, strict=True) if not is_new}
+    sym_counts: dict[str, int] = {}
+    final_holdings: list[HoldingSnapshot] = []
+    for hold, is_new in zip(staged_holdings, is_new_hold, strict=True):
+        sym_up = hold.symbol.upper()
+        occ = sym_counts.get(sym_up, 0) + 1
+        if not is_new:
+            sym_counts[sym_up] = occ
+            final_holdings.append(hold)
+            continue
+        hold_id = make_holding_id(stmt.account_id, stmt.statement_id, stmt.period_end, sym_up, occ)
+        while hold_id in used_hold_ids:
+            occ += 1
+            hold_id = make_holding_id(stmt.account_id, stmt.statement_id, stmt.period_end, sym_up, occ)
+        sym_counts[sym_up] = occ
+        used_hold_ids.add(hold_id)
+        final_holdings.append(hold.model_copy(update={"holding_id": hold_id}))
 
     final_stmt = stmt.model_copy(
         update={
@@ -1519,9 +1707,14 @@ def _import_reconcile(
     if closing_bal is not None:
         final_balances.append(
             BalanceSnapshot(
-                snapshot_id=f"bal-{uuid.uuid4().hex[:10]}",
+                snapshot_id=make_snapshot_id(
+                    stmt.account_id,
+                    stmt.statement_id,
+                    stmt.period_end,
+                    BalanceSource.STATEMENT,
+                ),
                 account_id=stmt.account_id,
-                statement_id=statement_id,
+                statement_id=stmt.statement_id,
                 as_of_date=stmt.period_end,
                 balance=closing_bal,
                 currency=stmt.currency,
@@ -1529,10 +1722,58 @@ def _import_reconcile(
             )
         )
 
+    return ReconcilePatchOutcome(
+        statement=final_stmt,
+        balances=tuple(final_balances),
+        holdings=tuple(final_holdings),
+        transactions=tuple(final_txns),
+        reconciliation=recon,
+    )
+
+
+def _import_reconcile(
+    raw_obj: dict[str, object],
+    rmap: RedactionMap,
+    data_dir: Path,
+    config: WorkspaceConfig,
+    store: LedgerStore,
+    *,
+    accept_mismatch: bool,
+    dry_run: bool,
+) -> ImportedJobSummary:
+    try:
+        result = ReconcileStatementResult.model_validate(raw_obj)
+    except PydanticValidationError as exc:
+        raise CasparError(f"Invalid reconcile_statement JSON:\n{exc}") from exc
+    assert_type(result, ReconcileStatementResult)
+
+    if result.statement_token not in rmap.statements:
+        raise CasparError(f"Unrecognized statement_token {result.statement_token!r}")
+    statement_id = rmap.statements[result.statement_token]
+    stmt = store.get_statement(statement_id)
+    if stmt is None:
+        raise CasparError(f"Statement {statement_id!r} not found in ledger/caspar.db")
+
+    account_map = {a.account_id: a for a in config.accounts.accounts}
+    account = account_map[stmt.account_id]
+
+    outcome = apply_reconcile_patches(
+        stmt,
+        store.get_transactions_for_statement(statement_id),
+        store.get_holdings_for_statement(statement_id),
+        result,
+        rmap,
+        account,
+        config,
+        accept_mismatch=accept_mismatch,
+    )
+
+    applied_rel: str | None = None
+    logged_inputs: tuple[LoggedInputFile, ...] = ()
     if not dry_run:
         now = utc_now()
         other_txns = [t for t in store.get_transactions() if t.statement_id != statement_id]
-        combined_txns = [*other_txns, *final_txns]
+        combined_txns = [*other_txns, *outcome.transactions]
         pairs = find_transfer_pairs(combined_txns, config)
         pair_lookup: dict[str, str] = {}
         for txn_a, txn_b in pairs:
@@ -1545,9 +1786,17 @@ def _import_reconcile(
             for t in combined_txns
         ]
         other_stmts = [s for s in store.get_statements() if s.statement_id != statement_id]
-        cc_links, cc_transfer_txns = reconcile_credit_card_payments([*other_stmts, final_stmt], txns_post, config, now)
+        cc_links, cc_transfer_txns = reconcile_credit_card_payments(
+            [*other_stmts, outcome.statement], txns_post, config, now
+        )
         with store.transaction() as conn:
-            store.replace_statement_bundle(conn, final_stmt, final_balances, staged_holdings, final_txns)
+            store.replace_statement_bundle(
+                conn,
+                outcome.statement,
+                outcome.balances,
+                outcome.holdings,
+                outcome.transactions,
+            )
             for txn_a, txn_b in pairs:
                 store.update_transaction_transfer(conn, txn_a, txn_b)
                 store.update_transaction_transfer(conn, txn_b, txn_a)
@@ -1555,20 +1804,27 @@ def _import_reconcile(
                 store.mark_transaction_internal_transfer(conn, tid)
             store.replace_statement_payment_links(conn, cc_links)
             store.record_committed_ai_job(conn, result.job_id, AiJobType.RECONCILE_STATEMENT.value, now)
+        applied_rel, applied_sha = save_applied_ai_result(data_dir, result.job_id, raw_obj)
+        logged_inputs = (LoggedInputFile(role="ai_result", path=applied_rel, sha256=applied_sha),)
 
     return ImportedJobSummary(
         job_id=result.job_id,
         job_type=AiJobType.RECONCILE_STATEMENT,
         details=(
-            f"Reconciled statement {statement_id}: status={final_status.value}, delta={recon.delta}.",
+            f"Reconciled statement {statement_id}: status={outcome.statement.reconciliation_status.value}, "
+            f"delta={outcome.reconciliation.delta}.",
             f"Applied {len(result.patches)} patch(es): {detokenize_markdown(result.diagnosis_summary, rmap)}",
         ),
+        statement_ids=(statement_id,),
+        logged_inputs=logged_inputs,
+        applied_result_file=applied_rel,
     )
 
 
 def _import_review(
     raw_obj: dict[str, object],
     rmap: RedactionMap,
+    data_dir: Path,
     config: WorkspaceConfig,
     store: LedgerStore,
     *,
@@ -1610,13 +1866,19 @@ def _import_review(
         imported_at=now,
     )
 
+    applied_rel: str | None = None
+    logged_inputs: tuple[LoggedInputFile, ...] = ()
     if not dry_run:
         with store.transaction() as conn:
             store.upsert_monthly_review(conn, stored)
             store.record_committed_ai_job(conn, result.job_id, AiJobType.MONTHLY_REVIEW.value, now)
+        applied_rel, applied_sha = save_applied_ai_result(data_dir, result.job_id, raw_obj)
+        logged_inputs = (LoggedInputFile(role="ai_result", path=applied_rel, sha256=applied_sha),)
 
     return ImportedJobSummary(
         job_id=result.job_id,
         job_type=AiJobType.MONTHLY_REVIEW,
         details=(f"Imported monthly review digest for {result.month} ({len(clean_anomalies)} anomaly flag(s)).",),
+        logged_inputs=logged_inputs,
+        applied_result_file=applied_rel,
     )

@@ -21,6 +21,7 @@ from caspar.ai_jobs import (
     import_ai_job,
 )
 from caspar.analytics import compute_credit_card_payments
+from caspar.backtest import format_backtest_report, run_backtest
 from caspar.ingest import ingest_paired_manual, ingest_path
 from caspar.models import (
     USD,
@@ -35,6 +36,7 @@ from caspar.models import (
     LifeEvent,
     LifeEventsConfig,
     LifeEventType,
+    LoggedInputFile,
     ManualStatementPaymentLink,
     MemoryRule,
     OverridesConfig,
@@ -52,14 +54,17 @@ from caspar.models import (
     utc_now,
 )
 from caspar.onboard import apply_onboard_job, export_onboard_job
+from caspar.ops_log import append_operation_log
 from caspar.parsers import inspect_csv_file
-from caspar.reconcile import reconcile_credit_card_payments
+from caspar.reconcile import compute_file_sha256, reconcile_credit_card_payments
 from caspar.report import generate_report
+from caspar.scan import format_scan_report, scan_statements
 from caspar.storage import LedgerStore
 from caspar.workspace import (
     init_workspace,
     load_workspace_config,
     resolve_data_dir,
+    resolve_statements_dir,
     validate_workspace,
     write_yaml_atomic,
 )
@@ -133,6 +138,11 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Local-first household personal finance CLI (YAML config + SQLite ledger + offline AI jobs).",
     )
     parser.add_argument("--data-dir", default=None, help="Path to Caspar household data directory")
+    parser.add_argument(
+        "--statements-dir",
+        default=None,
+        help="Path to statements root directory (overrides CASPAR_STATEMENTS_DIR and config)",
+    )
     parser.add_argument("--quiet", action="store_true", help="Suppress informational output")
     parser.add_argument("--verbose", action="store_true", help="Print verbose diagnostic output")
 
@@ -141,6 +151,12 @@ def _build_parser() -> argparse.ArgumentParser:
     # init
     p_init = sub.add_parser("init", help="Initialize a new Caspar data workspace")
     p_init.add_argument("target_dir", help="Target directory to initialize")
+    p_init.add_argument(
+        "--statements-dir",
+        dest="init_statements_dir",
+        default=None,
+        help="Custom statements root directory (defaults to <target_dir>/statements)",
+    )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing starter files")
     p_init.add_argument(
         "--set-default",
@@ -149,7 +165,27 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # validate
-    sub.add_parser("validate", help="Validate all YAML configs and SQLite ledger integrity")
+    sub.add_parser("validate", help="Validate all YAML configs, statements_dir, ops_log.jsonl, and ledger integrity")
+
+    # scan
+    p_scan = sub.add_parser("scan", help="Read-only triage of statements_dir and committed source file integrity")
+    p_scan.add_argument(
+        "--source-dir",
+        default=None,
+        help="Optional top-level <source_dir> slug under statements_dir to scope the scan",
+    )
+
+    # backtest
+    p_bt = sub.add_parser(
+        "backtest",
+        help="Read-only replay of committed statements against current code, config, and source files",
+    )
+    p_bt.add_argument("--all", action="store_true", dest="bt_all", help="Replay all committed statements")
+    p_bt.add_argument("--institution", default=None, help="Filter by account institution display name")
+    p_bt.add_argument("--source-dir", default=None, help="Filter by statement <source_dir> slug")
+    p_bt.add_argument("--account", dest="account_id", default=None, help="Filter by account_id")
+    p_bt.add_argument("--period", default=None, help="Filter by period YYYY-MM")
+    p_bt.add_argument("--statement", dest="statement_id", default=None, help="Filter by statement_id")
 
     # inspect-csv
     p_insp = sub.add_parser("inspect-csv", help="Read-only inspection of a CSV file's framing, headers, and sections")
@@ -170,6 +206,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_onb_start.add_argument("--account-id", default=None, help="New account slug (creates entry in accounts.yaml)")
     p_onb_start.add_argument("--name", default=None, help="New account display name")
     p_onb_start.add_argument("--institution", default=None, help="New account institution name")
+    p_onb_start.add_argument(
+        "--source-dir",
+        default=None,
+        help="New account subdirectory slug inside statements_dir (defaults to sample file's directory)",
+    )
     p_onb_start.add_argument(
         "--type",
         dest="account_type",
@@ -248,7 +289,17 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # ingest
     p_ing = sub.add_parser("ingest", help="Deterministically ingest CSV or zero-AI paired CSV+PDF statements")
-    p_ing.add_argument("path", nargs="?", default=None, help="Optional file or folder (defaults to inbox/)")
+    p_ing.add_argument(
+        "path",
+        nargs="?",
+        default=None,
+        help="Optional file or folder inside statements_dir (defaults to entire statements_dir)",
+    )
+    p_ing.add_argument(
+        "--source-dir",
+        default=None,
+        help="Optional top-level <source_dir> slug under statements_dir to scope directory ingest",
+    )
     p_ing.add_argument("--profile", default=None, help="Explicit CSV profile ID")
     p_ing.add_argument(
         "--account",
@@ -297,6 +348,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "job_type",
         choices=["extract", "categorize", "reconcile", "review"],
         help="Type of offline AI job to export",
+    )
+    p_exp.add_argument(
+        "--source-dir",
+        default=None,
+        help="Optional top-level <source_dir> slug under statements_dir to scope extract auto-discovery",
     )
     p_exp.add_argument("--month", default=None, help="Target YYYY-MM month")
     p_exp.add_argument(
@@ -485,11 +541,20 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _config_input(data_dir: Path, rel_path: str) -> LoggedInputFile:
+    return LoggedInputFile(
+        role="config",
+        path=rel_path,
+        sha256=compute_file_sha256((data_dir / rel_path).read_bytes()),
+    )
+
+
 def run_cli(argv: Sequence[str] | None = None) -> int:
     """Execute Caspar CLI and return specification exit code (0, 1, or 2)."""
+    raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
     parser = _build_parser()
     try:
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        args = parser.parse_args(raw_argv)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 2
         return code
@@ -503,12 +568,30 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     try:
         cmd: str = str(args.command)
         if cmd == "init":
+            init_target = Path(str(args.target_dir)).expanduser().resolve()
+            init_stmt_raw: str | None = (
+                str(args.init_statements_dir)
+                if args.init_statements_dir is not None
+                else (str(args.statements_dir) if args.statements_dir is not None else None)
+            )
             created, skipped, wrote_cfg = init_workspace(
-                Path(str(args.target_dir)),
+                init_target,
+                statements_dir=init_stmt_raw,
                 force=bool(args.force),
                 set_default=bool(args.set_default),
             )
-            _info(f"Initialized Caspar workspace at {Path(str(args.target_dir)).expanduser().resolve()}")
+            append_operation_log(
+                init_target,
+                command="init",
+                argv=raw_argv,
+                inputs=(
+                    [_config_input(init_target, "config/household.yaml")]
+                    if (init_target / "config" / "household.yaml").is_file()
+                    else ()
+                ),
+                summary=f"Initialized Caspar workspace at {init_target}",
+            )
+            _info(f"Initialized Caspar workspace at {init_target}")
             _info(f"  Created: {len(created)} file(s), Skipped: {len(skipped)} file(s)")
             if wrote_cfg:
                 _info("  Updated user config pointer (~/.config/caspar.yaml)")
@@ -523,7 +606,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         store = LedgerStore(data_dir / "ledger" / "caspar.db")
 
         if cmd == "validate":
-            issues = validate_workspace(data_dir)
+            issues = validate_workspace(data_dir, cli_statements_dir=args.statements_dir)
             if issues:
                 for issue in issues:
                     print(f"ERROR: {issue}", file=sys.stderr)
@@ -537,6 +620,42 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             return 0
 
         config = load_workspace_config(data_dir)
+        statements_dir = resolve_statements_dir(data_dir, config, args.statements_dir)
+
+        if cmd == "scan":
+            scan_rep = scan_statements(
+                data_dir,
+                statements_dir,
+                config,
+                store,
+                source_dir=args.source_dir,
+            )
+            _info(format_scan_report(scan_rep, verbose=bool(args.verbose)))
+            return 1 if scan_rep.has_errors else 0
+
+        if cmd == "backtest":
+            has_bt_filter = bool(args.bt_all) or any(
+                v is not None
+                for v in (args.institution, args.source_dir, args.account_id, args.period, args.statement_id)
+            )
+            if not has_bt_filter:
+                raise CasparUsageError(
+                    "backtest requires --all or at least one filter "
+                    "(--institution, --source-dir, --account, --period, --statement)."
+                )
+            bt_rep = run_backtest(
+                data_dir,
+                statements_dir,
+                config,
+                store,
+                institution=args.institution,
+                source_dir=args.source_dir,
+                account_id=args.account_id,
+                period=args.period,
+                statement_id=args.statement_id,
+            )
+            _info(format_backtest_report(bt_rep))
+            return 0 if (bt_rep.failed_count == 0 and not bt_rep.cross_statement_diffs) else 1
 
         if cmd == "onboard":
             onb_cmd = str(args.onboard_cmd)
@@ -559,12 +678,19 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 existing_acct_id: str | None = str(args.account) if args.account is not None else None
                 new_acct_flags_used = any(
                     v is not None
-                    for v in (args.account_id, args.name, args.institution, args.account_type, args.ownership)
+                    for v in (
+                        args.account_id,
+                        args.name,
+                        args.institution,
+                        args.source_dir,
+                        args.account_type,
+                        args.ownership,
+                    )
                 )
                 if existing_acct_id is not None and new_acct_flags_used:
                     raise CasparUsageError(
                         "Cannot combine --account with new-account flags "
-                        "(--account-id, --name, --institution, --type, --ownership)."
+                        "(--account-id, --name, --institution, --source-dir, --type, --ownership)."
                     )
                 if existing_acct_id is None:
                     missing = [
@@ -589,6 +715,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                             account_id=str(args.account_id),
                             name=str(args.name),
                             institution=str(args.institution),
+                            source_dir=str(args.source_dir) if args.source_dir is not None else None,
                             type=AccountType(str(args.account_type)),
                             currency=str(args.currency).upper(),
                             ownership=_parse_ownership_arg(str(args.ownership)),
@@ -602,6 +729,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 out_p = Path(str(args.output)) if args.output is not None else None
                 info = export_onboard_job(
                     data_dir,
+                    statements_dir,
                     config,
                     pdf_path=pdf_p,
                     existing_account_id=existing_acct_id,
@@ -625,6 +753,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 fin = apply_onboard_job(
                     Path(str(args.result_path)),
                     data_dir,
+                    statements_dir,
                     config,
                     pdf_path=pdf_p,
                     csv_path=csv_p,
@@ -633,6 +762,16 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     dry_run=bool(args.dry_run),
                     force=bool(args.force),
                 )
+                if not args.dry_run:
+                    append_operation_log(
+                        data_dir,
+                        command="onboard finish",
+                        argv=raw_argv,
+                        inputs=fin.logged_inputs,
+                        job_id=fin.job_id,
+                        applied_result_file=fin.applied_result_file,
+                        summary=f"Onboarded {fin.account_id}: {fin.reconciliation_summary}",
+                    )
                 prefix = "[DRY RUN] " if args.dry_run else ""
                 _info(f"{prefix}Onboarding verified ({fin.job_id}) for account {fin.account_id}:")
                 _info(f"  Proof: {fin.reconciliation_summary}")
@@ -651,6 +790,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
         if cmd == "ingest":
             if args.pdf_path is not None:
+                if args.source_dir is not None:
+                    raise CasparUsageError("Cannot combine --pdf manual paired ingest with --source-dir.")
                 if args.csv_path is not None and args.positions_csv_path is not None:
                     raise CasparUsageError("Pass either --csv OR --positions-csv alongside --pdf (not both).")
                 if args.csv_path is None and args.positions_csv_path is None and args.account_id is None:
@@ -691,7 +832,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 item = ingest_paired_manual(
                     pdf_path=Path(str(args.pdf_path)),
                     summary=anchor,
-                    data_dir=data_dir,
+                    statements_dir=statements_dir,
                     config=config,
                     store=store,
                     account_id=args.account_id,
@@ -708,6 +849,15 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     accept_mismatch=bool(args.accept_mismatch),
                     dry_run=bool(args.dry_run),
                 )
+                if not args.dry_run:
+                    append_operation_log(
+                        data_dir,
+                        command="ingest",
+                        argv=raw_argv,
+                        inputs=item.logged_inputs,
+                        statement_ids=[item.statement_id],
+                        summary=f"Ingested paired statement {item.statement_id} ({item.account_id})",
+                    )
                 _info(
                     f"Ingested paired statement {item.account_id} ({item.source_file}) -> {item.statement_id} "
                     f"[{item.reconciliation_status.value}, delta={item.reconciliation_delta}]: "
@@ -719,19 +869,39 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     _info(f"  Warning: {warn}")
                 return 0
 
+            if args.path is not None and args.source_dir is not None:
+                raise CasparUsageError("Pass either positional <path> or --source-dir, not both.")
             target = Path(str(args.path)) if args.path is not None else None
             standalone_as_of = _parse_date_arg(str(args.as_of_date), "--as-of") if args.as_of_date is not None else None
             summary = ingest_path(
                 target,
-                data_dir,
+                statements_dir,
                 config,
                 store,
+                source_dir=args.source_dir,
                 explicit_profile_id=args.profile,
                 explicit_account_id=args.account_id,
                 as_of_date=standalone_as_of,
                 accept_mismatch=bool(args.accept_mismatch),
                 dry_run=bool(args.dry_run),
             )
+            if not args.dry_run and summary.committed:
+                deduped_inputs: list[LoggedInputFile] = []
+                seen_inputs: set[tuple[str, str, str]] = set()
+                for committed_item in summary.committed:
+                    for inp in committed_item.logged_inputs:
+                        key = (inp.role, inp.path, inp.sha256)
+                        if key not in seen_inputs:
+                            seen_inputs.add(key)
+                            deduped_inputs.append(inp)
+                append_operation_log(
+                    data_dir,
+                    command="ingest",
+                    argv=raw_argv,
+                    inputs=deduped_inputs,
+                    statement_ids=[c.statement_id for c in summary.committed],
+                    summary=f"Ingested {len(summary.committed)} statement(s)",
+                )
             for item in summary.committed:
                 _info(
                     f"Ingested {item.account_id} ({item.source_file}) -> {item.statement_id} "
@@ -756,8 +926,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 )
             for pdf in summary.pending_pdfs:
                 _info(
-                    f"Unpaired PDF detected: {pdf.name} — supply a matching CSV in inbox/ "
-                    "or pass explicit --pdf + --account/--csv flags to `caspar export-ai extract`."
+                    f"Unpaired PDF detected: {pdf.name} — supply a matching CSV in the same folder under "
+                    f"{statements_dir} or pass explicit --pdf + --account/--csv flags to `caspar export-ai extract`."
                 )
             if not summary.committed and not summary.pending_pairs and not summary.pending_pdfs:
                 _info("No statements found to ingest.")
@@ -808,7 +978,10 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     ]
                 info = export_extract_job(
                     data_dir,
+                    statements_dir,
                     config,
+                    store,
+                    source_dir=args.source_dir,
                     explicit_pairs=explicit_pairs,
                     bundle_format=fmt,
                     summary_pages=int(args.summary_pages),
@@ -823,6 +996,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     raise CasparUsageError("export-ai reconcile requires --statement <statement_id>")
                 info = export_reconcile_job(
                     data_dir,
+                    statements_dir,
                     config,
                     store,
                     statement_id=str(args.statement_id),
@@ -848,11 +1022,23 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             imp_summary = import_ai_job(
                 Path(str(args.result_path)),
                 data_dir,
+                statements_dir,
                 config,
                 store,
                 accept_mismatch=bool(args.accept_mismatch),
                 dry_run=bool(args.dry_run),
             )
+            if not args.dry_run:
+                append_operation_log(
+                    data_dir,
+                    command="import-ai",
+                    argv=raw_argv,
+                    inputs=imp_summary.logged_inputs,
+                    statement_ids=imp_summary.statement_ids,
+                    job_id=imp_summary.job_id,
+                    applied_result_file=imp_summary.applied_result_file,
+                    summary=f"Imported {imp_summary.job_type.value} ({imp_summary.job_id})",
+                )
             _info(f"Imported AI job {imp_summary.job_id} ({imp_summary.job_type.value}):")
             for line in imp_summary.details:
                 _info(f"  {line}")
@@ -913,10 +1099,17 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             if txn_id not in txns_by_id:
                 raise CasparError(f"Transaction {txn_id!r} not found in ledger/caspar.db")
             write_yaml_atomic(data_dir / "config" / "overrides.yaml", updated_cfg)
-            issues = validate_workspace(data_dir)
+            issues = validate_workspace(data_dir, cli_statements_dir=args.statements_dir)
             if issues:
                 write_yaml_atomic(data_dir / "config" / "overrides.yaml", config.overrides)
                 raise CasparError("Override validation failed:\n" + "\n".join(issues))
+            append_operation_log(
+                data_dir,
+                command="override set",
+                argv=raw_argv,
+                inputs=[_config_input(data_dir, "config/overrides.yaml")],
+                summary=f"Set override for {txn_id}",
+            )
             _info(f"Saved override for {txn_id} in config/overrides.yaml")
             return 0
 
@@ -965,7 +1158,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     statement_payment_links=[existing_links[k] for k in sorted(existing_links.keys())],
                 )
                 write_yaml_atomic(data_dir / "config" / "overrides.yaml", updated_ov_cfg)
-                issues = validate_workspace(data_dir)
+                issues = validate_workspace(data_dir, cli_statements_dir=args.statements_dir)
                 if issues:
                     write_yaml_atomic(data_dir / "config" / "overrides.yaml", config.overrides)
                     raise CasparError("Payment link validation failed:\n" + "\n".join(issues))
@@ -982,6 +1175,15 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     for tid in cc_transfer_txns:
                         store.mark_transaction_internal_transfer(conn, tid)
                     store.replace_statement_payment_links(conn, cc_links)
+
+                append_operation_log(
+                    data_dir,
+                    command="payment-link set",
+                    argv=raw_argv,
+                    inputs=[_config_input(data_dir, "config/overrides.yaml")],
+                    statement_ids=[stmt_id],
+                    summary=f"Linked {len(txn_id_list)} payment txn(s) to {stmt_id}",
+                )
 
                 rows = compute_credit_card_payments(
                     None,
@@ -1028,6 +1230,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                     for tid in cc_transfer_txns:
                         store.mark_transaction_internal_transfer(conn, tid)
                     store.replace_statement_payment_links(conn, cc_links)
+                append_operation_log(
+                    data_dir,
+                    command="payment-link remove",
+                    argv=raw_argv,
+                    inputs=[_config_input(data_dir, "config/overrides.yaml")],
+                    statement_ids=[stmt_id],
+                    summary=f"Removed manual payment link for {stmt_id}",
+                )
                 _info(f"Removed manual payment link for {stmt_id} and refreshed automatic matching.")
                 return 0
 
@@ -1056,10 +1266,17 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 )
                 updated_rules = RulesConfig(rules=[*config.rules.rules, new_rule])
                 write_yaml_atomic(data_dir / "config" / "rules.yaml", updated_rules)
-                issues = validate_workspace(data_dir)
+                issues = validate_workspace(data_dir, cli_statements_dir=args.statements_dir)
                 if issues:
                     write_yaml_atomic(data_dir / "config" / "rules.yaml", config.rules)
                     raise CasparError("Rule validation failed:\n" + "\n".join(issues))
+                append_operation_log(
+                    data_dir,
+                    command="rule add",
+                    argv=raw_argv,
+                    inputs=[_config_input(data_dir, "config/rules.yaml")],
+                    summary=f"Added rule {rule_id}",
+                )
                 _info(f"Added rule {rule_id} to config/rules.yaml")
                 return 0
             if r_cmd == "toggle":
@@ -1076,6 +1293,13 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 if not found:
                     raise CasparError(f"Unknown rule_id: {target_id!r}")
                 write_yaml_atomic(data_dir / "config" / "rules.yaml", RulesConfig(rules=new_list))
+                append_operation_log(
+                    data_dir,
+                    command="rule toggle",
+                    argv=raw_argv,
+                    inputs=[_config_input(data_dir, "config/rules.yaml")],
+                    summary=f"Set rule {target_id} active={active_val}",
+                )
                 _info(f"Set rule {target_id} active={active_val}")
                 return 0
 
@@ -1141,10 +1365,17 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 new_al = AssetsLiabilitiesConfig(assets=list(al.assets), liabilities=liabs_list)
 
             write_yaml_atomic(data_dir / "config" / "assets_liabilities.yaml", new_al)
-            issues = validate_workspace(data_dir)
+            issues = validate_workspace(data_dir, cli_statements_dir=args.statements_dir)
             if issues:
                 write_yaml_atomic(data_dir / "config" / "assets_liabilities.yaml", al)
                 raise CasparError("Virtual account validation failed:\n" + "\n".join(issues))
+            append_operation_log(
+                data_dir,
+                command=f"{cmd} set",
+                argv=raw_argv,
+                inputs=[_config_input(data_dir, "config/assets_liabilities.yaml")],
+                summary=f"Updated virtual {cmd} entry {entry_id} ({val_date}: {val_dec})",
+            )
             _info(f"Updated virtual {cmd} entry {entry_id} ({val_date}: {val_dec})")
             return 0
 
@@ -1162,10 +1393,17 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             )
             updated_le = LifeEventsConfig(life_events=[*config.life_events.life_events, new_ev])
             write_yaml_atomic(data_dir / "config" / "life_events.yaml", updated_le)
-            issues = validate_workspace(data_dir)
+            issues = validate_workspace(data_dir, cli_statements_dir=args.statements_dir)
             if issues:
                 write_yaml_atomic(data_dir / "config" / "life_events.yaml", config.life_events)
                 raise CasparError("Life event validation failed:\n" + "\n".join(issues))
+            append_operation_log(
+                data_dir,
+                command="life-event add",
+                argv=raw_argv,
+                inputs=[_config_input(data_dir, "config/life_events.yaml")],
+                summary=f"Added life event {ev_id}",
+            )
             _info(f"Added life event {ev_id} to config/life_events.yaml")
             return 0
 
@@ -1189,6 +1427,13 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             remaining.append(new_fx)
             remaining.sort(key=lambda r: (r.from_currency, r.to_currency, r.rate_date))
             write_yaml_atomic(data_dir / "config" / "fx_rates.yaml", FxRatesConfig(fx_rates=remaining))
+            append_operation_log(
+                data_dir,
+                command="fx set",
+                argv=raw_argv,
+                inputs=[_config_input(data_dir, "config/fx_rates.yaml")],
+                summary=f"Set FX {new_fx.from_currency}->{new_fx.to_currency} = {new_fx.rate}",
+            )
             _info(
                 f"Set FX rate: 1 {new_fx.from_currency} -> {new_fx.to_currency} = {new_fx.rate} "
                 f"(as of {new_fx.rate_date})"

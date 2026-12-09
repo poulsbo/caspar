@@ -86,6 +86,12 @@ def _validate_slug(value: object) -> str:
     return cleaned
 
 
+def slugify_source_dir(name: str) -> str:
+    """Derive a normalized lowercase source_dir slug from an institution display name."""
+    cleaned = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+    return cleaned or "institution"
+
+
 type ExactDecimal = Annotated[Decimal, BeforeValidator(_parse_exact_decimal)]
 type ValidCurrency = Annotated[str, BeforeValidator(_validate_currency)]
 type SlugId = Annotated[str, BeforeValidator(_validate_slug)]
@@ -257,6 +263,7 @@ class UserPointerConfig(StrictModel):
     """Schema for ~/.config/caspar.yaml."""
 
     data_dir: str = Field(min_length=1)
+    statements_dir: str | None = None
 
 
 # --- Human-Owned Workspace YAML Models ---
@@ -277,6 +284,7 @@ class HouseholdMember(StrictModel):
 
 class HouseholdConfig(StrictModel):
     reporting_currency: Literal["USD"] = "USD"
+    statements_dir: str = Field(default="statements", min_length=1)
     members: list[HouseholdMember] = Field(min_length=1)
 
 
@@ -284,6 +292,7 @@ class Account(StrictModel):
     account_id: SlugId
     name: str = Field(min_length=1)
     institution: str = Field(min_length=1)
+    source_dir: SlugId | None = None
     type: AccountType
     subtype: str | None = None
     account_identifiers: list[str] = Field(default_factory=list)
@@ -291,6 +300,10 @@ class Account(StrictModel):
     ownership: dict[SlugId, ExactDecimal]
     default_member_attribution: str = "shared"
     active: bool = True
+
+    def resolved_source_dir(self) -> str:
+        """Return configured source_dir slug or derive it from institution."""
+        return self.source_dir if self.source_dir is not None else slugify_source_dir(self.institution)
 
     @field_validator("account_id")
     @classmethod
@@ -509,6 +522,7 @@ def _check_optional_regex(pattern: str | None, field_name: str) -> None:
 class CsvProfile(StrictModel):
     profile_id: SlugId
     kind: CsvProfileKind = CsvProfileKind.TRANSACTIONS
+    source_dir: SlugId | None = None
     account_id: SlugId | None = None
     account_column: str | None = None
     filename_patterns: list[str] = Field(min_length=1)
@@ -746,6 +760,7 @@ class OnboardCsvProfileProposal(StrictModel):
     csv_alias: str = Field(min_length=1)
     profile_id: SlugId
     kind: CsvProfileKind = CsvProfileKind.TRANSACTIONS
+    source_dir: SlugId | None = None
     account_column: str | None = None
     filename_patterns: list[str] = Field(min_length=1)
     delimiter: str = ","
@@ -914,3 +929,27 @@ class WorkspaceConfig(StrictModel):
     life_events: LifeEventsConfig
     fx_rates: FxRatesConfig
     csv_profiles: list[CsvProfile] = Field(default_factory=list)
+
+
+class LoggedInputFile(StrictModel):
+    """Input statement or AI result file metadata captured in ops_log.jsonl."""
+
+    role: str = Field(min_length=1)
+    path: str = Field(min_length=1)
+    sha256: str = Field(min_length=64, max_length=64)
+
+
+class OperationLogEntry(StrictModel):
+    """Append-only durable operation log entry stored in ops_log.jsonl."""
+
+    op_id: str = Field(min_length=1)
+    timestamp: datetime
+    caspar_version: str = Field(min_length=1)
+    git_commit: str | None = None
+    command: str = Field(min_length=1)
+    argv: list[str]
+    inputs: list[LoggedInputFile] = Field(default_factory=list)
+    statement_ids: list[str] = Field(default_factory=list)
+    job_id: str | None = None
+    applied_result_file: str | None = None
+    summary: str = Field(min_length=1)
