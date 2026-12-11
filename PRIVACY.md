@@ -12,10 +12,10 @@ Caspar is a local-first household personal finance CLI that keeps raw statements
 
 **Privacy & Execution Model:**
 
-1. **Keep the live household workspace strictly local.** Run all deterministic CLI commands (`validate`, `scan`, `onboard start`/`finish`, `ingest`, `export-ai`, `import-ai`, `backtest`, `report`, and config helpers) locally—never pointing a cloud `agy` session at `<data-dir>` or `<statements_dir>`.
+1. **Keep the live household workspace strictly local.** Run all deterministic CLI commands (`doctor`, `scan`, `onboard start`/`finish`, `ingest`, `export-ai`, `import-ai`, `backtest`, `report`, and config helpers) locally—never pointing a cloud `agy` session at `<data-dir>`, `<statements_dir>`, or `$XDG_STATE_HOME/caspar/`.
 2. **Enforce Caspar's redacted-outbox boundary.** Only `1-Redacted` bundles written to `ai_jobs/outbox/` (after mandatory two-pass tokenization and PDF upright/allowlist filtering) cross to cloud AI, and every returned JSON payload is validated locally against its JSON schema, verbatim PDF text-layer grounding, and exact `Decimal` arithmetic before any write.
 3. **Solve redacted outbox bundles using `agy` with `Enable Telemetry = OFF` (Tier B).** Caspar requires **no** external LLM API keys or Google Cloud Billing setup. Using `agy` with telemetry disabled eliminates model training and routine human review while consciously accepting Tier B's consumer-account compromise (provider-level Google Account linkage, non-ZDR ~30-day operational/abuse retention and chat history sync, and the need to guard against client settings drift).
-4. **Minimize residual exposure operationally and reserve code-dev `agy` for synthetic fixtures.** Register all account identifiers, prefer the zero-AI manual paired fast path when summary figures are already known, handle sensitive payees locally via rules/overrides before exporting categorization batches, audit `outbox/` before sending, and enforce Antigravity `Deny` rules separating code development on `poulsbo/caspar` from live household directories.
+4. **Minimize residual exposure operationally and reserve code-dev `agy` for synthetic fixtures.** Register all account identifiers, prefer the zero-AI manual paired fast path when summary figures are already known, handle sensitive payees locally via rules/overrides before exporting categorization batches, audit `outbox/` before sending, and enforce Antigravity `Deny` rules separating code development on `poulsbo/caspar` from live household directories and local telemetry logs.
 
 ---
 
@@ -29,7 +29,7 @@ When an `agy` session (Antigravity App, CLI, or IDE extension) runs against a cl
 
 - Operator prompts, active rules (`AGENTS.md`), and loaded skills (`SKILL.md`).
 - **Every byte read by file tools** (`view_file`, search/grep results, directory listings).
-- **Every byte printed to `stdout`/`stderr`** by shell commands (`caspar scan`, `caspar validate`, `caspar ingest --dry-run`, `caspar backtest`, `caspar report`).
+- **Every byte printed to `stdout`/`stderr`** by shell commands (`caspar doctor`, `caspar scan`, `caspar ingest --dry-run`, `caspar backtest`, `caspar report`).
 - Tool arguments (including file paths containing OS usernames or institution/account filenames like `Chase8492_202610.csv`).
 
 **Key consequence:** In a cloud-backed agent session that can read the live workspace or execute live CLI commands, per-job `outbox/` redaction provides zero protection. Reading one raw CSV, one `config/accounts.yaml`, one `ai_jobs/.redaction_maps/*.json`, or one unredacted `caspar scan` output sends raw PII directly over the wire.
@@ -37,7 +37,7 @@ When an `agy` session (Antigravity App, CLI, or IDE extension) runs against a cl
 ### 2.2 Cloud & Local Trust Tiers
 
 | Trust Tier | Product / Auth Configuration | Model Training? | Human Reviewers? | Server-Side Retention | Provider-Level Account Linkage | Caspar Policy Stance |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| :--- | :--- | :---: | :---: | :--- | :--- | :--- |
 | **Tier A — Consumer (Telemetry / Training ON)** | Personal `@gmail.com` in `agy` with `Enable Telemetry = ON`, or Consumer Gemini App / Free Gemini API with training ON. *(Includes consumer AI Pro/Ultra plans unless telemetry is turned OFF.)* | **Yes** (prompts, tool outputs, read files may train models / R&D) | **Yes** (subset reviewed; reviewed logs retained up to 3 years even if chat deleted) | Retained for training/history | Yes (Google Account) | **Synthetic repo code & tests ONLY.** Never real household data (not even `1-Redacted`). |
 | **Tier B — Consumer (`agy` with Telemetry OFF)** *(Adopted Cloud Tier)* | Personal `@gmail.com` in `agy` with `Enable Telemetry = OFF` (App Settings → Account and CLI `/config`), or consumer chat with training disabled. | **No** | **No** (except narrow abuse/security/legal cases) | **Not Zero Data Retention (ZDR):** operational/abuse logs retained up to ~30 days + chat history sync; subject to legal disclosure; settings can drift across clients or re-auth. | Yes (Google Account) | **Adopted cloud tier for `1-Redacted` outbox bundles.** Requires zero API keys or Cloud Billing; operator explicitly accepts Tier B's non-ZDR & account-linkage compromise. Never Category 2 or `1-Clear`. |
 | **Tier C — Commercial / Cloud ToS** *(Optional Upgrade)* | Paid Gemini API (Google AI Studio with Cloud Billing), Vertex AI, or `agy` connected to a Google Cloud Project (`AGY_ADC_AUTH` / Gemini Enterprise). | **No** (contractual Cloud / Paid API Terms; `agy` telemetry off) | **No** (except narrow legal/abuse handling) | Short-lived operational / implicit-caching retention unless Vertex AI ZDR is explicitly configured. | Cloud project / billing account | **Optional higher-isolation alternative** for `1-Redacted` outbox bundles if contractual separation from a consumer Google Account is desired; never required by Caspar. Still NEVER Category 2. |
@@ -79,11 +79,11 @@ Personal finance workflows involve four structurally distinct PII risk categorie
 ### 3.2 Exposure Vectors
 
 1. **Direct agent file reads (`view_file`, `rg`, `ls`)** into a cloud `agy` session.
-2. **CLI `stdout`/`stderr`** captured by a cloud `agy` session (`scan`, `validate`, `ingest --dry-run`, `backtest`, `report` all emit real member/account names, filenames, merchants, and balances).
-3. **Filenames & OS paths** (`Chase8492_202610.csv`, `/home/<user>/finances/...`) embedded in `argv`, `ops_log.jsonl`, or error diagnostics.
+2. **CLI `stdout`/`stderr`** captured by a cloud `agy` session (`doctor`, `scan`, `ingest --dry-run`, `backtest`, `report` all emit real member/account names, filenames, merchants, and balances).
+3. **Filenames & OS paths** (`Chase8492_202610.csv`, `/home/<user>/finances/...`) embedded in `argv`, `ops_log.jsonl`, relative `source_file` fields in `$XDG_STATE_HOME/caspar/telemetry.jsonl`, or error diagnostics.
 4. **AI job export payloads (`ai_jobs/outbox/`)** if an unconfigured account suffix, address, employer, or third-party payee appears in free text or CSV headers.
 5. **Local redaction maps (`ai_jobs/.redaction_maps/`)**—the highest-concentration PII artifact on disk, mapping every opaque token back to real names, account identifiers, emails, phones, numerals, and file paths.
-6. **Git commits / cloud sync / unencrypted backups** inadvertently tracking `<data-dir>` or `<statements_dir>`.
+6. **Git commits / cloud sync / unencrypted backups** inadvertently tracking `<data-dir>`, `<statements_dir>`, or `$XDG_STATE_HOME/caspar/`.
 
 ---
 
@@ -133,6 +133,7 @@ Every data store and I/O surface in Caspar (aligned with [`SPEC.md`](SPEC.md) an
 | **`ai_jobs/outbox/<job_id>.md\|.zip`** | **Cat 1-Redacted** | Residual Cat 3/4 (unconfigured employers/payees/addresses) | Mandatory two-pass redaction + PDF upright/allowlist filter; zero raw PDFs. | **The ONLY artifact permitted to cross to `agy` (Telemetry OFF)**—and only after a quick local pre-send check. |
 | **`ai_jobs/inbox/` & `ai_jobs/applied/`** | **Cat 1-Redacted** | Residual echo of outbox text | Tokenized JSON only. | Safe as `1-Redacted`; verify no raw PII echoed during local `--dry-run` review. |
 | **`ops_log.jsonl`** | **Cat 1-Clear** | **Cat 2 / Cat 3** (raw filenames & CLI `argv` flags like `--notes`, `--name`, `--title`) | Local append-only provenance log. | Never read by cloud `agy`; avoid placing sensitive identifiers in mutating CLI `argv` where unnecessary. |
+| **`$XDG_STATE_HOME/caspar/telemetry.jsonl`** *(rotated local forensic log)* | **Cat 1-Clear** (`account_id`, `source_dir`, `profile_id`, relative `source_file`, signed `recon_delta`) | Cat 2 (only if institution filename contains a card/account suffix) | Strictly excludes Cat 2 secrets (`account_identifiers`, raw PDF/CSV text, redaction maps, OS home paths) and Cat 3/4 free text (`raw_description`, member names, `--notes`, balances); `0600` permissions; 5 MiB × 5 rotation outside `<data-dir>`. | **Strictly local (Local Trust Zone).** Block with `agy` `Deny` rules; never paste raw telemetry lines into cloud `agy`. |
 | **`reports/*.md`** & **CLI `stdout`/`stderr`** | **Cat 1-Clear** | Cat 3 / Cat 4 (flagged transactions, institution/member names, full net worth) | Local terminal and local Markdown files only. | **Strictly local.** Never run live-workspace CLI commands inside a cloud `agy` session. |
 
 ---
@@ -147,9 +148,10 @@ Caspar enforces a hard separation between the **Local Trust Zone** (all househol
 │                                                                         │
 │  <statements_dir>/   <data-dir>/config/   <data-dir>/ledger/caspar.db   │
 │  ai_jobs/.redaction_maps/   ops_log.jsonl   reports/*.md                │
+│  $XDG_STATE_HOME/caspar/telemetry.jsonl (rotated 0600 forensic log)     │
 │                                                                         │
 │  Operator runs Caspar CLI locally in terminal:                          │
-│    validate · scan · onboard start/finish · ingest · export-ai ·        │
+│    doctor · scan · onboard start/finish · ingest · export-ai ·          │
 │    import-ai · backtest · report · rule · override · payment-link       │
 └───────────────────────────┬──────────────────────────▲──────────────────┘
                             │                          │
@@ -173,7 +175,7 @@ Caspar enforces a hard separation between the **Local Trust Zone** (all househol
 
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ SEPARATE CODE-DEV ZONE (Cloud agy permitted — Synthetic Fixtures ONLY)  │
-│  poulsbo/caspar/ repo  (agy Deny rules block <data-dir> & <statements>) │
+│  poulsbo/caspar/ repo  (agy Deny rules block live dirs & telemetry log) │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -181,7 +183,7 @@ Caspar enforces a hard separation between the **Local Trust Zone** (all househol
 
 | Workflow | Frequency | Exposure Beyond Local Machine | Execution Environment |
 | :--- | :--- | :--- | :--- |
-| Deterministic CLI (`validate`, `scan`, `ingest`, `backtest`, `report`, `rule`, `override`, `payment-link`, `export-csv`) | Every run | **None** | Local terminal |
+| Deterministic CLI (`doctor`, `scan`, `ingest`, `backtest`, `report`, `rule`, `override`, `payment-link`, `export-csv`) | Every run | **None** | Local terminal |
 | Manual paired CSV + PDF fast path (`caspar ingest --csv ... --pdf ... --period ... --opening ... --closing ...`) | Whenever balances are known | **None** | Local terminal (zero AI) |
 | `onboard_account` (new account / CSV profile) | Rare (new account) | `1-Redacted` CSV sample + PDF summary | Local `onboard start` → **`agy` (Telemetry OFF)** on `outbox/` → Local `onboard finish` |
 | `extract_statement` (CSV + PDF / consolidated PDF) | Monthly | `1-Redacted` PDF summary text | Local `export-ai extract` → **`agy` (Telemetry OFF)** on `outbox/` → Local `import-ai` |
@@ -206,19 +208,22 @@ This section defines the **privacy controls and setup rules**. Step-by-step CLI 
 1. **Physical Directory Separation:**
    - Code repository: e.g., `~/src/caspar` (or `~/poulsbo/caspar`) — synthetic fixtures only.
    - Live household data: e.g., `~/finance/caspar-data` and `~/finance/caspar-statements` — completely outside the code repository.
+   - External forensic telemetry log: `$XDG_STATE_HOME/caspar/telemetry.jsonl` (default `~/.local/state/caspar/telemetry.jsonl`) — outside both the code repository and `<data-dir>`.
 2. **Switch `Enable Telemetry = OFF` Across All `agy` Surfaces:**
    - Antigravity App: `Settings > Account > Enable Telemetry` → **OFF**.
    - Antigravity CLI: `/config` → `Enable Telemetry` → **off**.
    - Re-verify after app upgrades, new machine setups, or Google Account re-authentication (guards against Tier B settings drift).
 3. **Configure Antigravity `Deny` Permission Rules (`Deny > Ask > Allow`):**
-   - **Code-dev isolation (strictest — recommended baseline):** Deny recursive access to the entire live household tree and user pointer config:
+   - **Code-dev isolation (strictest — recommended baseline):** Deny recursive access to the entire live household tree, user pointer config, and local telemetry log directory:
      - `read_file(/abs/path/to/caspar-data)`
      - `read_file(/abs/path/to/caspar-statements)`
      - `read_file(/abs/path/to/.config/caspar.yaml)`
+     - `read_file(/abs/path/to/.local/state/caspar)` *(or your custom `$XDG_STATE_HOME/caspar` / `--log-file` directory)*
      When solving an AI job in `agy`, copy or paste **only** the single `1-Redacted` `ai_jobs/outbox/<job_id>.md` bundle into an isolated scratch/exchange location (or directly into a fresh `agy` chat with Telemetry OFF) and save the resulting JSON back to `ai_jobs/inbox/<job_id>.json` locally.
    - **Scoped-outbox alternative (for direct `outbox/` → `inbox/` handoff inside `agy`):** If you want `agy` (Telemetry OFF) to read `ai_jobs/outbox/` and write `ai_jobs/inbox/` directly without manual copy-paste, keep explicit `Deny` rules on every sensitive path:
      - `read_file(/abs/path/to/caspar-statements)`
      - `read_file(/abs/path/to/.config/caspar.yaml)`
+     - `read_file(/abs/path/to/.local/state/caspar)`
      - `read_file(/abs/path/to/caspar-data/config)`
      - `read_file(/abs/path/to/caspar-data/ledger)`
      - `read_file(/abs/path/to/caspar-data/reports)`
@@ -233,9 +238,9 @@ This section defines the **privacy controls and setup rules**. Step-by-step CLI 
 ### 6.2 Core PII-Minimization Rules
 
 - **Verify `Enable Telemetry = OFF` before solving household bundles** in `agy`.
-- **Inspect `ai_jobs/outbox/<job_id>.md` locally before every cloud handoff** (bundles are compact—typically 1–3 pages). Confirm zero Category 2 data survived and watch for unexpected `NUM_XX`, `EMAIL_XX`, or `PHONE_XX` hits indicating an unregistered account identifier.
+- **Inspect `ai_jobs/outbox/<job_id>.md` locally before every cloud handoff** (bundles are compact—typically 1–3 pages). Confirm zero Category 2 data survived and watch for exit `3` (`REDACTION_PASS2_HIT`) or unexpected `NUM_XX`, `EMAIL_XX`, or `PHONE_XX` hits indicating an unregistered account identifier.
 - **Shrink cloud exposure structurally:** register all account/card identifiers in `config/accounts.yaml`, use the zero-AI manual paired `caspar ingest` path when statement totals are already in hand, categorize sensitive/third-party payees locally via `override set` or `rule add` prior to `export-ai categorize`, and graduate recurring `proposed_rules[]` into `config/rules.yaml`.
-- **Never debug with raw files in cloud `agy`:** if `--dry-run` rejects a proposal, share only redacted diagnostics or a redacted `export-ai reconcile` bundle—never raw CSV rows, raw PDF text, or unredacted CLI traces.
+- **Never debug with raw files or local telemetry logs in cloud `agy`:** if `--dry-run` rejects a proposal, inspect `$XDG_STATE_HOME/caspar/telemetry.jsonl` locally and share only redacted diagnostics or a redacted `export-ai reconcile` bundle—never raw CSV rows, raw PDF text, raw `telemetry.jsonl` entries, or unredacted CLI traces.
 
 See [`.agents/skills/caspar-ops/SKILL.md`](.agents/skills/caspar-ops/SKILL.md) for how these rules integrate into each operational workflow step.
 

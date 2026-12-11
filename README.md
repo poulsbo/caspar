@@ -11,7 +11,7 @@ Lightweight, local-first household personal finance CLI combining human-edited *
 ```mermaid
 flowchart LR
     U["~/.config/caspar.yaml"] --> W["Workspace & Config (config/*.yaml)"]
-    S["statements_dir/<source_dir>/<YYYY>/ (in-place CSV & PDF)"] --> T["caspar scan / validate"]
+    S["statements_dir/<source_dir>/<YYYY>/ (in-place CSV & PDF)"] --> T["caspar doctor / scan"]
     W --> T
     T -->|"New institution or account"| OB["caspar onboard start -> ai_jobs/outbox/ -> ai_jobs/inbox/ -> onboard finish"]
     T -->|"Deterministic CSV or manual pair"| ING["caspar ingest"]
@@ -31,7 +31,7 @@ flowchart LR
 
 ## Privacy & AI Workflow
 
-- **Local-First Household Workspace:** All CLI commands, raw statements, `config/*.yaml` files, `ledger/caspar.db`, `ai_jobs/.redaction_maps/`, and `reports/*.md` stay strictly on the local machine.
+- **Local-First Household Workspace:** All CLI commands, raw statements, `config/*.yaml` files, `ledger/caspar.db`, `ai_jobs/.redaction_maps/`, `reports/*.md`, and the external forensic telemetry log (`$XDG_STATE_HOME/caspar/telemetry.jsonl`) stay strictly on the local machine.
 - **Redacted-Outbox Boundary with `agy` (`Enable Telemetry = OFF`):** Optional AI batch jobs (`onboard start`, `export-ai`) emit PII-redacted `ai_jobs/outbox/` bundles using mandatory two-pass tokenization and local PDF allowlist filtering (zero raw PDFs). Solve `outbox/` bundles using `agy` with `Enable Telemetry = OFF`—requiring **no** external LLM API keys or Google Cloud Billing—and place the tokenized JSON response in `ai_jobs/inbox/`. Every imported result is verified locally against its JSON schema, verbatim PDF text-layer grounding, and exact `Decimal` arithmetic before any write.
 - **Policy & Runbook:** See [`PRIVACY.md`](PRIVACY.md) for the PII threat model, accepted `agy` telemetry-off trade-offs, and Antigravity `Deny` rules, and [`.agents/skills/caspar-ops/SKILL.md`](.agents/skills/caspar-ops/SKILL.md) for the step-by-step PII-minimizing operational workflow.
 
@@ -40,7 +40,8 @@ flowchart LR
 ## Workspace Directory Layout
 
 ```text
-~/.config/caspar.yaml                  # User pointer: data_dir + optional statements_dir
+~/.config/caspar.yaml                       # User pointer: data_dir + optional statements_dir
+~/.local/state/caspar/telemetry.jsonl       # External rotated forensic telemetry log (0600, all runs)
 
 <data-dir>/
 ├── config/
@@ -91,8 +92,8 @@ uv run caspar init ~/caspar-data --statements-dir ~/caspar-statements
 #   ~/caspar-statements/fidelity/2026/Accounts_History_Q4.csv
 #   ~/caspar-statements/fidelity_visa/2026/Fidelity_Visa_2026-11.pdf
 
-# Triage newly placed files and verify workspace integrity
-uv run caspar validate
+# Check workspace health/integrity/telemetry forensics and triage newly placed files
+uv run caspar doctor
 uv run caspar scan
 
 # Preview deterministic CSV or zero-AI manual pair ingestion (--dry-run is never logged to ops_log.jsonl)

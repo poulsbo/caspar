@@ -12,7 +12,7 @@ Targeted improvements on top of Caspar's existing deterministic `SPEC.md` §5.1 
 1. **Optional `config/privacy.yaml` Blocklist (`SPEC.md` §3.2 & §5.1):**
    - Schema: `addresses[]`, `employers[]`, `contacts[]`, `sensitive_terms[]`, `extra_identifiers[]`.
    - Folded deterministically into Pass 1 tokenization (`ADDR_XX`, `EMPLOYER_XX`, `PERSON_XX`, `SENSITIVE_XX`, `ID_XX`) in [`src/caspar/redaction.py`](src/caspar/redaction.py) (longest-first, case-insensitive, flexible separator matching for 6+ char identifiers).
-   - Validated by `caspar validate`; strictly excluded from all exported bundles; never echoed in `outbox/`.
+   - Validated by `caspar doctor`; strictly excluded from all exported bundles; never echoed in `outbox/`.
    - Directly reduces Category 3/4 exposure inside `ai_jobs/outbox/` under Tier B (`agy` with `Enable Telemetry = OFF`).
 2. **Tightened Pass 2 Regexes (`src/caspar/redaction.py`):**
    - Contextual 4-digit account/card suffixes (e.g., `ending in 8492`, `card #8492`, `acct 8492`) without corrupting monetary amounts or calendar years.
@@ -40,8 +40,6 @@ These improvements pay off independently of the privacy model:
    - Extend [`verify_verbatim_grounding`](src/caspar/pdf_text.py) to the zero-AI manual paired `caspar ingest --csv ... --pdf ... --period ... --opening ... --closing ...` path (not only `import-ai`).
 4. **Local PDF Inspection Helper (`caspar inspect-pdf <pdf>`):**
    - Expose the exact locally extracted upright, allowlist-filtered text layer and SHA-256 checked by [`extract_digital_pdf_text`](src/caspar/pdf_text.py) for local troubleshooting.
-5. **Machine-Readable `--json` CLI Output:**
-   - Tracked in [`TODO_TELEMETRY.md`](TODO_TELEMETRY.md) (also improves local automation ergonomics).
 
 ---
 
