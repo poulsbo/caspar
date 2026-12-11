@@ -1,6 +1,7 @@
 # Local Agent & Model Assessment Plan (`TODO_LOCAL_AGENT_TEST.md`)
 
-> **Goal:** Establish a rigorous, low-risk test plan for evaluating a local agent + local LLM configuration on the Dell machine running Caspar household finances end-to-end. If the local stack meets quality and safety bars, household PII can stay strictly local, simplifying the overall PII/redaction posture.
+> **Goal:** Establish a rigorous, low-risk test plan for evaluating a local LLM (and optional local agent) on the Dell machine for Caspar household finances.  
+> **Privacy Policy Alignment:** Per [`PRIVACY.md`](PRIVACY.md), local model evaluation is **Stage 2 (non-blocking)** and does **not** gate initial statement onboarding or monthly reporting. Focus evaluation first on **Tier 1 (`categorize_batch`, then `extract_statement`)** over Caspar's existing redacted `outbox/` → `inbox/` JSON contract; adopt locally if the deterministic bar is met, or ignore cleanly if not.
 
 ---
 
@@ -116,10 +117,10 @@ Evaluate tasks by operational frequency and risk rather than a single aggregate 
 - [ ] **Select candidate models & baseline:** Choose 2–3 local model/quantization candidates plus whether to run a frontier cloud model on the zero-PII synthetic benchmark as a ceiling reference.
 - [ ] **Decide on eval harness packaging:** Decide whether to add a reusable zero-PII synthetic benchmark runner (Proposal 2) to the repo (e.g., `evals/`) or start with a lightweight standalone script outside `src/`.
 - [ ] **Set go/no-go thresholds:** Define minimum pass bars for Tier 1, Tier 2, Tier 3, and maximum acceptable wall-clock time for a monthly run on the Dell.
-- [ ] **Choose post-assessment PII & operating mode:**
-  - **Option A — Full Local, Unchanged Contract (Lowest Friction):** Run all Caspar operations locally on the Dell while keeping `SPEC.md` §5.1 mandatory redaction intact as defense-in-depth (zero spec or code changes).
-  - **Option B — Hybrid Tier Split:** Run recurring monthly Tier 1 & Tier 2 workflows 100% locally on the Dell; fall back to redacted offline bundles or manual authoring only for rare Tier 3 account onboarding or hard reconciliations.
-  - **Option C — Revisit Local-Only Unredacted Flow (`SPEC.md`):** Consider spec changes *only* if Proposal 4 ablation shows redaction tokens materially hurt local model performance despite constrained decoding.
+- [ ] **Make the Stage 2 adopt-or-ignore decision (per [`PRIVACY.md`](PRIVACY.md) §5.4 & §7):**
+  - **Adopt Local Tier 1 (Recommended if bar is met):** Route recurring `categorize_batch` (highest Category 3/4 privacy leverage) and optionally `extract_statement` to the local Dell model over the unchanged `outbox/` → `inbox/` JSON contract, while keeping Tier 2 (`reconcile_statement`, `monthly_review`) and Tier 3 (`onboard_account`) on Tier C Paid Gemini API.
+  - **Adopt Full Local (Only if Tier 2/3 & agentic control also pass):** Run all tiers locally on the Dell while keeping `SPEC.md` §5.1 mandatory redaction intact as defense-in-depth.
+  - **Ignore Local Models:** If the Dell stack fails Tier 1 bars or adds operational friction, leave all jobs on Tier C Paid Gemini API with hardened `1-Redacted` outbox bundles + aggressive `rules.yaml` promotion.
 - [ ] **Decide on prompt/diagnostic refinements:** Determine whether local-model failure modes uncovered during testing warrant non-breaking prompt/diagnostic improvements in `src/caspar/ai_jobs.py` or `src/caspar/onboard.py` (following `AGENTS.md` spec-first workflow if any behavioral contract changes).
 
 ---

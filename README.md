@@ -2,7 +2,7 @@
 
 Lightweight, local-first household personal finance CLI combining human-edited **YAML** config/overrides, an ACID **SQLite 3** ledger, durable in-place statement storage, offline PII-redacted AI batch jobs, backtest replay, and single-file **Markdown** reporting.
 
-> **Behavioral Source of Truth:** [`SPEC.md`](SPEC.md) · **Engineering & Verification Rules:** [`AGENTS.md`](AGENTS.md) · **Behavioral Test Suite:** [`TESTING.md`](TESTING.md)
+> **Behavioral Source of Truth:** [`SPEC.md`](SPEC.md) · **Privacy & PII Policy:** [`PRIVACY.md`](PRIVACY.md) · **Engineering & Verification Rules:** [`AGENTS.md`](AGENTS.md) · **Behavioral Test Suite:** [`TESTING.md`](TESTING.md)
 
 ---
 

@@ -1,7 +1,7 @@
 # TODO: Operational Instrumentation & Telemetry for Caspar
 
 > **Status:** Non-normative design exploration and planning backlog.  
-> **Workflow Reminder:** Per [`AGENTS.md`](AGENTS.md), no behavioral change is active until the chosen option(s), contracts, and thresholds are specified in [`SPEC.md`](SPEC.md) first and then propagated to `src/`, `tests/`, and [`.agents/skills/caspar-ops/SKILL.md`](.agents/skills/caspar-ops/SKILL.md).
+> **Workflow & Privacy Reminder:** Per [`AGENTS.md`](AGENTS.md), no behavioral change is active until specified in [`SPEC.md`](SPEC.md) first and propagated to `src/`, `tests/`, and [`.agents/skills/caspar-ops/SKILL.md`](.agents/skills/caspar-ops/SKILL.md). Any persisted telemetry or shareable diagnostics MUST conform to the PII risk taxonomy and boundaries in [`PRIVACY.md`](PRIVACY.md) (strictly zero Categories 1–4).
 
 ---
 

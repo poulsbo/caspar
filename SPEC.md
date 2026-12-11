@@ -3,7 +3,7 @@
 > **Document Status:** Authoritative Behavioral Specification  
 > **Role:** Single source of truth for Caspar's externally observable behavior, interfaces, data contracts, mathematical rules, and behavioral acceptance criteria. All behavioral changes start here first.  
 > **Audience:** Human operator and AI coding agents implementing or maintaining Caspar.  
-> **Normative Rule:** This document specifies *what* Caspar must do, not *how* internal code is structured. Internal module layout, class hierarchies, function/method names, internal SQL table DDL, and third-party library choices are intentionally unspecified unless explicitly required as an external interface. See [`AGENTS.md`](AGENTS.md) for coding philosophy, workflow rules, and static verification gates.
+> **Normative Rule:** This document specifies *what* Caspar must do, not *how* internal code is structured. Internal module layout, class hierarchies, function/method names, internal SQL table DDL, and third-party library choices are intentionally unspecified unless explicitly required as an external interface. See [`AGENTS.md`](AGENTS.md) for coding philosophy, workflow rules, and static verification gates, and [`PRIVACY.md`](PRIVACY.md) for the PII threat model, risk taxonomy, and operational privacy policy.
 
 The key words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and **MAY** are used normatively.
 

@@ -1,12 +1,12 @@
 # Caspar — Engineering & Agent Workflow Guide
 
-> **Role:** How Caspar is built and maintained. **Behavioral Source of Truth:** [`SPEC.md`](SPEC.md).
+> **Role:** How Caspar is built and maintained. **Behavioral Source of Truth:** [`SPEC.md`](SPEC.md). **Privacy & PII Policy:** [`PRIVACY.md`](PRIVACY.md).
 
 ## 1. Spec-First Workflow
 
 1. **Edit `SPEC.md` first:** Make every behavioral change, CLI option, data-contract tweak, or mathematical rule change in [`SPEC.md`](SPEC.md) first, then propagate it faithfully to `src/` and `tests/`.
 2. **Keep `SPEC.md` strictly behavioral:** Never put internal module layouts, class hierarchies, function/method names, SQL DDL, or third-party library choices in `SPEC.md`.
-3. **Keep companion docs synced:** Update [`README.md`](README.md) only when public CLI commands or the top-level workflow change, and [`TESTING.md`](TESTING.md) briefly when behavioral tests change.
+3. **Keep companion docs synced and orthogonal:** Update [`PRIVACY.md`](PRIVACY.md) when PII threat models, risk classifications, or operational privacy guardrails change; update [`README.md`](README.md) only when public CLI commands or the top-level workflow change; and update [`TESTING.md`](TESTING.md) briefly when behavioral tests change. Never run cloud coding agents against live household data (use synthetic repo fixtures only, per [`PRIVACY.md`](PRIVACY.md)).
 
 ## 2. Coding Standards
 
