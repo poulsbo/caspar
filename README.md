@@ -2,7 +2,7 @@
 
 Lightweight, local-first household personal finance CLI combining human-edited **YAML** config/overrides, an ACID **SQLite 3** ledger, durable in-place statement storage, offline PII-redacted AI batch jobs, backtest replay, and single-file **Markdown** reporting.
 
-> **Behavioral Source of Truth:** [`SPEC.md`](SPEC.md) · **Privacy & PII Policy:** [`PRIVACY.md`](PRIVACY.md) · **Engineering & Verification Rules:** [`AGENTS.md`](AGENTS.md) · **Behavioral Test Suite:** [`TESTING.md`](TESTING.md)
+> **Behavioral Source of Truth:** [`SPEC.md`](SPEC.md) · **Privacy & PII Policy:** [`PRIVACY.md`](PRIVACY.md) · **Operations Runbook:** [`.agents/skills/caspar-ops/SKILL.md`](.agents/skills/caspar-ops/SKILL.md) · **Engineering & Verification Rules:** [`AGENTS.md`](AGENTS.md) · **Behavioral Test Suite:** [`TESTING.md`](TESTING.md)
 
 ---
 
@@ -26,6 +26,14 @@ flowchart LR
     S --> BT
     DB --> REP["caspar report / export-csv"]
 ```
+
+---
+
+## Privacy & AI Workflow
+
+- **Local-First Household Workspace:** All CLI commands, raw statements, `config/*.yaml` files, `ledger/caspar.db`, `ai_jobs/.redaction_maps/`, and `reports/*.md` stay strictly on the local machine.
+- **Redacted-Outbox Boundary with `agy` (`Enable Telemetry = OFF`):** Optional AI batch jobs (`onboard start`, `export-ai`) emit PII-redacted `ai_jobs/outbox/` bundles using mandatory two-pass tokenization and local PDF allowlist filtering (zero raw PDFs). Solve `outbox/` bundles using `agy` with `Enable Telemetry = OFF`—requiring **no** external LLM API keys or Google Cloud Billing—and place the tokenized JSON response in `ai_jobs/inbox/`. Every imported result is verified locally against its JSON schema, verbatim PDF text-layer grounding, and exact `Decimal` arithmetic before any write.
+- **Policy & Runbook:** See [`PRIVACY.md`](PRIVACY.md) for the PII threat model, accepted `agy` telemetry-off trade-offs, and Antigravity `Deny` rules, and [`.agents/skills/caspar-ops/SKILL.md`](.agents/skills/caspar-ops/SKILL.md) for the step-by-step PII-minimizing operational workflow.
 
 ---
 
@@ -68,6 +76,8 @@ flowchart LR
 
 ## Quick Start
 
+Run all Caspar CLI commands in your local terminal; pass only redacted `ai_jobs/outbox/` files to `agy` (`Enable Telemetry = OFF`):
+
 ```bash
 # Install dependencies (Python 3.12+ via uv)
 uv sync
@@ -85,11 +95,11 @@ uv run caspar init ~/caspar-data --statements-dir ~/caspar-statements
 uv run caspar validate
 uv run caspar scan
 
-# Preview deterministic CSV or manual pair ingestion (--dry-run is never logged to ops_log.jsonl)
+# Preview deterministic CSV or zero-AI manual pair ingestion (--dry-run is never logged to ops_log.jsonl)
 uv run caspar ingest --dry-run
 uv run caspar ingest
 
-# Onboard an unconfigured institution or account (2-step AI proposal -> YAML config)
+# Onboard an unconfigured institution or account (export locally -> solve outbox/ in agy w/ Telemetry OFF -> finish locally)
 uv run caspar onboard start --csv <path> --pdf <path> --institution "Amex" --account-id amex_gold --name "Amex Gold" --type credit_card --ownership alex=1.0
 uv run caspar onboard finish ai_jobs/inbox/<job_id>.json --csv <path> --pdf <path> --dry-run
 uv run caspar onboard finish ai_jobs/inbox/<job_id>.json --csv <path> --pdf <path>

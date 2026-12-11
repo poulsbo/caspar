@@ -1,6 +1,6 @@
 # Local Agent & Model Performance Baseline (`TODO_LOCAL_AGENT_PERF.md`)
 
-> **Companion to:** [`TODO_LOCAL_AGENT_TEST.md`](TODO_LOCAL_AGENT_TEST.md)
+> **Companion to:** [`TODO_LOCAL_AGENT_TEST.md`](TODO_LOCAL_AGENT_TEST.md) · [`PRIVACY.md`](PRIVACY.md)
 > **Goal:** Document the initial smoke-test protocol, hardware baseline, latency/throughput measurements, configuration findings, and architectural conclusions for running local LLMs (`Ollama`) and local agent harnesses (`ZeroClaw`, `OpenCode`) on the Dell OptiPlex 7050.
 
 ---
@@ -77,26 +77,26 @@ Do not call any tools. Reply with only this exact JSON: {"status":"ok","model":"
 
 ## 5. Architecture Trade-Offs & Conclusions
 
-| Dimension | 1. Full Local Agent (`ZeroClaw`/`OpenCode`) | 2. `agy` + Raw Ollama PII Worker | 3. Redaction + `agy` (Cloud Only) |
+| Dimension | 1. Full Local Agent (`ZeroClaw`/`OpenCode`) | 2. Hybrid: Local CLI + `agy` (`Telemetry OFF`) + Raw Ollama Worker | 3. Local CLI + Redacted Outbox + `agy` (`Telemetry OFF`) |
 | :--- | :---: | :---: | :---: |
-| **PII Exposure Risk** | Lowest (zero cloud) | Low (with strict worker boundary) | Moderate (depends on redaction quality) |
-| **Speed on Dell 7050** | Poor (30–60+ min per `caspar-ops` run) | Acceptable for unattended batch (5–15 min) | Fast (seconds–1 min) |
+| **PII Exposure Risk** | Lowest (zero cloud) | Low (`1-Redacted` Tier 2/3 in `agy`; Tier 1 & audit on-device) | Low–Moderate (`1-Redacted` `outbox/` in Tier B `agy`; depends on redaction + local pre-send check) |
+| **Speed on Dell 7050** | Poor (30–60+ min per `caspar-ops` run) | Acceptable for unattended Tier 1 batch (5–15 min) | Fast (seconds–1 min) |
 | **Tier 1 Accuracy (`extract`/`categorize`)** | Untested / likely mixed | Testable via Proposal 2 oracle | High |
-| **Tier 2–3 Accuracy (`reconcile`/`onboard`)** | Weak | High (handled by `agy`) | High |
-| **Engineering Effort** | Medium (harness tuning) | Medium (thin worker + PII boundary) | Low–Medium (redaction rules) |
+| **Tier 2–3 Accuracy (`reconcile`/`onboard`)** | Weak | High (handled by `agy` on `outbox/`) | High |
+| **Engineering Effort** | Medium (harness tuning) | Medium (thin raw-Ollama worker) | Low (uses existing `SPEC.md` §5.1 boundary) |
 
 ### Conclusions
 - **Full local *agents* (`ZeroClaw` / `OpenCode`) are not practical for interactive `caspar-ops` on this CPU-only Dell 7050.** A 6–12 turn workflow with real PDF/CSV context on `qwen3.5:4b` or `9b` would take 30–60+ minutes per run, while smaller/faster models (`granite4:tiny-h`) are unlikely to meet reliability bars for multi-step CLI orchestration and trap handling.
-- **Calling a local agent *from* `agy` adds overhead without value:** `agy` is already the orchestrator. Paying ZeroClaw/OpenCode's 1.5–4 minute system-prompt tax per turn makes no sense when a thin script can call **raw Ollama `/api/chat`** directly with `think: false` and `format: <schema.json>`.
-- **Raw local Ollama is still viable for targeted PII-sensitive sub-tasks** where there is no interactive agent loop and Caspar's deterministic `--dry-run` oracle can grade output automatically.
+- **Per [`PRIVACY.md`](PRIVACY.md), deterministic CLI commands run in the local terminal and only redacted `ai_jobs/outbox/` bundles enter `agy` (`Enable Telemetry = OFF`).** Paying ZeroClaw/OpenCode's 1.5–4 minute system-prompt tax per turn adds zero value when a thin script can call **raw Ollama `/api/chat`** directly with `think: false` and `format: <schema.json>`.
+- **Raw local Ollama remains viable for targeted non-agentic sub-tasks** where there is no interactive tool loop and Caspar's deterministic `--dry-run` oracle (or a simple audit prompt) can grade output automatically.
 
 ---
 
 ## 6. Recommendations
 
-1. **Use `agy` + foundation models + Caspar's mandatory redaction (`SPEC.md` §5.1) as the primary engine** for `caspar-ops` orchestration and all Tier 2/3 tasks (`reconcile_statement`, `onboard_account`, `monthly_review`).
-2. **Add a local Ollama PII-leak audit gate before cloud upload:** Run a lightweight local script calling raw Ollama (`qwen3.5:4b` or `granite4:tiny-h`, `think: false`) on redacted `ai_jobs/outbox/<job_id>.md` bundles to flag residual PII (names, addresses, check payees, employer names, memo lines, account fragments) that deterministic regex redaction missed. This directly reduces redaction risk without relying on a small local model for accounting math or schema authoring.
-3. **Run `TODO_LOCAL_AGENT_TEST.md` Proposal 2 (Synthetic Benchmark) against raw Ollama `/api/chat` before committing to local Tier 1 jobs:**
-   - Test `granite4:tiny-h`, `qwen3.5:4b`, and `qwen3.5:9b` with `think: false` and JSON-schema constrained decoding (`format: schema.json`) on synthetic `extract_statement` and `categorize_batch` jobs.
-   - If `qwen3.5:4b` or `9b` hits `>= 95%` `pass@2` within acceptable batch runtime, adopt **Option B (Hybrid Tier Split)** using a thin local worker that returns only pass/fail + redacted diagnostics to `agy`. Otherwise, stay on Option 3 + the local PII-leak audit gate.
+1. **Use local CLI execution + Caspar's mandatory redaction (`SPEC.md` §5.1) + `agy` (`Enable Telemetry = OFF`) at the redacted `outbox/` boundary (Architecture 3, per [`PRIVACY.md`](PRIVACY.md)) as the primary workflow** for all AI jobs—requiring no external API keys or Cloud Billing.
+2. **Add a local Ollama PII-leak audit gate before cloud handoff:** Run a lightweight local script calling raw Ollama (`qwen3.5:4b` or `granite4:tiny-h`, `think: false`) on redacted `ai_jobs/outbox/<job_id>.md` bundles to flag residual PII (names, addresses, check payees, employer names, memo lines, account fragments) that deterministic regex redaction missed before passing the bundle to `agy`. This reduces Tier B redaction risk without relying on a small local model for accounting math or schema authoring.
+3. **Run [`TODO_LOCAL_AGENT_TEST.md`](TODO_LOCAL_AGENT_TEST.md) Proposal 2 (Synthetic Benchmark) against raw Ollama `/api/chat` before committing to local Tier 1 jobs:**
+   - Test `granite4:tiny-h`, `qwen3.5:4b`, and `qwen3.5:9b` with `think: false` and JSON-schema constrained decoding (`format: schema.json`) on synthetic `extract_statement` and `categorize_batch` jobs (plus the PII-leak audit prompt).
+   - If `qwen3.5:4b` or `9b` hits `>= 95%` `pass@2` within acceptable batch runtime, adopt **Architecture 2 (Hybrid Local Tier 1 Worker)** over the unchanged `outbox/` → `inbox/` JSON contract. Otherwise, stay on **Architecture 3 (`agy` with `Enable Telemetry = OFF` on `outbox/`) + the local PII-leak audit gate**.
 4. **Hardware upgrade path (if 100% local execution becomes a hard requirement):** The current bottleneck is strictly CPU-only inference on the i5-7500T. Investigate adding a modest compatible GPU to the Dell 7050 (subject to chassis form factor, PCIe slot availability, and PSU wattage) or moving Ollama to a GPU-equipped host, which would improve `qwen3.5:9b` throughput by ~10–20× and reopen local agent viability.
