@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Final
 import pdfplumber
 
 from caspar.models import CasparError
+from caspar.reconcile import compute_file_sha256
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -95,6 +96,8 @@ class PdfTextExtraction:
     summary_text: str
     grounding_numbers: tuple[str, ...]
     grounding_dates: tuple[str, ...]
+    summary_lines_kept: int = 0
+    summary_lines_total: int = 0
 
 
 def _normalize_decimal_key(value: Decimal) -> str:
@@ -204,17 +207,19 @@ def _is_financial_summary_segment(segment: str) -> bool:
     return bool(_SUMMARY_MONEY_RE.search(segment) or _has_calendar_date(segment) or _SUMMARY_KEYWORD_RE.search(segment))
 
 
-def _filter_summary_text(page_text: str) -> str:
+def _filter_summary_text(page_text: str) -> tuple[str, int, int]:
     """Filter a PDF page's layout text through the financial-summary allowlist before redaction."""
     kept_lines: list[str] = []
+    total_lines = 0
     for raw_line in page_text.splitlines():
         if not raw_line.strip():
             continue
+        total_lines += 1
         segments = [seg.strip() for seg in _COLUMN_SPLIT_RE.split(raw_line) if seg.strip()]
         kept_segments = [seg for seg in segments if _is_financial_summary_segment(seg)]
         if kept_segments:
             kept_lines.append("    ".join(kept_segments))
-    return "\n".join(kept_lines)
+    return "\n".join(kept_lines), len(kept_lines), total_lines
 
 
 def extract_digital_pdf_text(
@@ -272,8 +277,12 @@ def extract_digital_pdf_text(
     formatted_pages = [f"--- PAGE {idx} ---\n{txt.rstrip()}" for idx, txt in enumerate(page_texts, start=1)]
     used = min(summary_pages, len(formatted_pages))
     summary_chunks: list[str] = []
+    lines_kept_total = 0
+    lines_total = 0
     for idx, txt in enumerate(page_texts[:used], start=1):
-        filtered = _filter_summary_text(txt)
+        filtered, kept_n, total_n = _filter_summary_text(txt)
+        lines_kept_total += kept_n
+        lines_total += total_n
         if filtered:
             summary_chunks.append(f"--- PAGE {idx} ---\n{filtered}")
     summary_text = "\n\n".join(summary_chunks)
@@ -285,7 +294,41 @@ def extract_digital_pdf_text(
         summary_text=summary_text,
         grounding_numbers=_extract_grounding_numbers(full_text),
         grounding_dates=_extract_grounding_dates(full_text),
+        summary_lines_kept=lines_kept_total,
+        summary_lines_total=lines_total,
     )
+
+
+def inspect_pdf_file(pdf_path: Path, *, summary_pages: int = 2) -> str:
+    """Read-only local inspection of a digital PDF's allowlist-filtered summary text and grounding index."""
+    extract = extract_digital_pdf_text(pdf_path, summary_pages=summary_pages)
+    sha256 = compute_file_sha256(pdf_path.read_bytes())
+    kept = extract.summary_lines_kept
+    total = extract.summary_lines_total
+    ratio_pct = (kept / total * 100.0) if total > 0 else 0.0
+    is_sparse = kept < 3 or (total > 0 and (kept / total) < 0.05)
+
+    out: list[str] = [
+        f"PDF Inspection: {pdf_path.name}",
+        f"  SHA-256: {sha256}",
+        f"  Pages: {extract.page_count} (summary pages inspected: {extract.summary_pages_used})",
+        f"  Allowlist line retention (pdf_lines_kept / pdf_lines_total): {kept} / {total} ({ratio_pct:.1f}%)",
+    ]
+    if is_sparse:
+        out.append(
+            "  Warning [PDF_SPARSE_SUMMARY_YIELD]: allowlist retained fewer than 3 lines or < 5% of lines; "
+            "try increasing --summary-pages if balances appear on later pages."
+        )
+
+    out.append("\n--- Upright Allowlist-Filtered Summary Text ---")
+    out.append(extract.summary_text if extract.summary_text else "(none)")
+
+    out.append(f"\n--- Indexed Grounding Dates ({len(extract.grounding_dates)}) ---")
+    out.append(", ".join(extract.grounding_dates) if extract.grounding_dates else "(none)")
+
+    out.append(f"\n--- Indexed Grounding Numbers ({len(extract.grounding_numbers)}) ---")
+    out.append(", ".join(extract.grounding_numbers) if extract.grounding_numbers else "(none)")
+    return "\n".join(out)
 
 
 def verify_verbatim_grounding(

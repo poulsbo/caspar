@@ -25,6 +25,7 @@ from caspar.models import (
     HouseholdMember,
     MemberRole,
     OperationLogEntry,
+    PrivacyConfig,
 )
 from caspar.ops_log import OPS_LOG_FILENAME, read_operation_log
 from caspar.storage import LedgerStore
@@ -453,9 +454,13 @@ def test_offline_ai_pii_redaction_few_shot_and_override_non_clobber(
         == 0
     )
 
-    # Export categorize job as zip
+    # Export categorize job as zip (Pass 2 fires on email, phone, and 8-digit numeral -> exit 3 + warning)
+    capsys.readouterr()
     cat_zip = data_dir / "ai_jobs" / "outbox" / "cat1.zip"
-    assert run_cli(["export-ai", "categorize", "--format", "zip", "--output", str(cat_zip)]) == 0
+    assert run_cli(["export-ai", "categorize", "--format", "zip", "--output", str(cat_zip)]) == 3
+    cat1_cap = capsys.readouterr()
+    assert "Redaction audit (local-only):" in cat1_cap.out
+    assert "REDACTION_PASS2_HIT" in cat1_cap.err
 
     with zipfile.ZipFile(cat_zip, "r") as zf:
         names = zf.namelist()
@@ -493,7 +498,7 @@ def test_offline_ai_pii_redaction_few_shot_and_override_non_clobber(
 
     # Second export must generate a distinct single-use job_id & redaction map
     cat_zip_2 = data_dir / "ai_jobs" / "outbox" / "cat2.zip"
-    assert run_cli(["export-ai", "categorize", "--format", "zip", "--output", str(cat_zip_2)]) == 0
+    assert run_cli(["export-ai", "categorize", "--format", "zip", "--output", str(cat_zip_2)]) == 3
     with zipfile.ZipFile(cat_zip_2, "r") as zf2:
         payload2 = json.loads(zf2.read("payload.json").decode("utf-8"))
     assert payload2["job_id"] != payload["job_id"]
@@ -815,19 +820,20 @@ def _build_minimal_pdf(
     *,
     encrypted: bool = False,
     rotated_lines: list[str] | None = None,
+    extra_pages: list[list[str]] | None = None,
 ) -> bytes:
     """Build a tiny valid PDF-1.4 document readable by pdfplumber without extra dependencies."""
 
     def _pdf_escape(text: str) -> str:
         return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
-    stream_ops: list[str] = []
-    if lines:
-        for idx, line in enumerate(lines):
+    def _encode_page_stream(page_lines: list[str], page_rotated: list[str] | None = None) -> bytes:
+        ops: list[str] = []
+        for idx, line in enumerate(page_lines):
             y_pos = 740 - idx * 15
             if "\t" in line:
                 left, right = line.split("\t", 1)
-                stream_ops.extend(
+                ops.extend(
                     [
                         "BT",
                         "/F1 11 Tf",
@@ -839,7 +845,7 @@ def _build_minimal_pdf(
                     ]
                 )
             else:
-                stream_ops.extend(
+                ops.extend(
                     [
                         "BT",
                         "/F1 11 Tf",
@@ -848,28 +854,49 @@ def _build_minimal_pdf(
                         "ET",
                     ]
                 )
-    if rotated_lines:
-        for idx, rline in enumerate(rotated_lines):
-            x_pos = 540 - idx * 14
-            stream_ops.extend(["BT", "/F1 10 Tf", f"0 1 -1 0 {x_pos} 120 Tm", f"({_pdf_escape(rline)}) Tj", "ET"])
-    stream_bytes = ("\n".join(stream_ops) + "\n").encode("latin-1") if stream_ops else b""
+        if page_rotated:
+            for idx, rline in enumerate(page_rotated):
+                x_pos = 540 - idx * 14
+                ops.extend(["BT", "/F1 10 Tf", f"0 1 -1 0 {x_pos} 120 Tm", f"({_pdf_escape(rline)}) Tj", "ET"])
+        return ("\n".join(ops) + "\n").encode("latin-1") if ops else b""
 
-    objects: list[bytes] = [
-        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
-        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
-        (
-            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
-            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
-        ),
-        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-        (
-            f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+    page_streams: list[bytes] = [_encode_page_stream(lines, rotated_lines)]
+    for p_lines in extra_pages or []:
+        page_streams.append(_encode_page_stream(p_lines))
+
+    # Object 1: Catalog, Object 2: Pages, Object 3: Font, then (Page, Contents) pairs
+    page_obj_nums: list[int] = []
+    page_objects: list[bytes] = []
+    next_id = 4
+    for stream_bytes in page_streams:
+        page_id = next_id
+        contents_id = next_id + 1
+        next_id += 2
+        page_obj_nums.append(page_id)
+        page_objects.append(
+            (
+                f"{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                f"/Resources << /Font << /F1 3 0 R >> >> /Contents {contents_id} 0 R >>\nendobj\n"
+            ).encode("ascii")
+        )
+        page_objects.append(
+            f"{contents_id} 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
             + stream_bytes
             + b"endstream\nendobj\n"
-        ),
+        )
+
+    kids_str = " ".join(f"{pid} 0 R" for pid in page_obj_nums)
+    objects: list[bytes] = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        f"2 0 obj\n<< /Type /Pages /Kids [{kids_str}] /Count {len(page_obj_nums)} >>\nendobj\n".encode("ascii"),
+        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        *page_objects,
     ]
+    encrypt_entry = ""
     if encrypted:
-        objects.append(b"6 0 obj\n<< /Filter /Standard /V 1 /R 2 /P -4 >>\nendobj\n")
+        enc_id = next_id
+        objects.append(f"{enc_id} 0 obj\n<< /Filter /Standard /V 1 /R 2 /P -4 >>\nendobj\n".encode("ascii"))
+        encrypt_entry = f" /Encrypt {enc_id} 0 R"
 
     out = bytearray(b"%PDF-1.4\n")
     offsets: list[int] = [0]
@@ -883,7 +910,6 @@ def _build_minimal_pdf(
     for off in offsets[1:]:
         out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
 
-    encrypt_entry = " /Encrypt 6 0 R" if encrypted else ""
     out.extend(
         f"trailer\n<< /Size {len(offsets)} /Root 1 0 R{encrypt_entry} >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
             "ascii"
@@ -2069,7 +2095,7 @@ def test_multi_section_csv_non_ticker_holdings_prior_date_grounding_and_pdf_reda
                 str(onb_bundle),
             ]
         )
-        == 0
+        == 3
     )
     onb_md = onb_bundle.read_text(encoding="utf-8")
     # Zero leaks of full middle name, upright/rotated addresses, unconfigured advisor, or configured identifiers
@@ -4084,3 +4110,342 @@ def test_backtest_replay_and_drift_detection(
     chk_oct.write_text(chk_oct_orig.replace("-120.00", "-125.00"), encoding="utf-8")
     assert run_cli(["backtest", "--account", "chase_checking"]) == 1
     assert (data_dir / "ledger" / "caspar.db").read_bytes() == db_bytes
+
+
+def test_privacy_blocklist_tightened_pass2_redaction_and_audit_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify optional config/privacy.yaml, tightened Pass 2 regexes, false-positive safety, and exit-3 audit."""
+    data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
+
+    # 1. Workspace is valid when optional config/privacy.yaml is absent
+    privacy_path = data_dir / "config" / "privacy.yaml"
+    assert not privacy_path.exists()
+    assert run_cli(["validate"]) == 0
+
+    # 2. Malformed config/privacy.yaml (unknown key or blank entry) fails validation loudly
+    privacy_path.write_text("address:\n  - 123 Oak St\n", encoding="utf-8")
+    assert run_cli(["validate"]) == 1
+    privacy_path.write_text("addresses:\n  - '   '\n", encoding="utf-8")
+    assert run_cli(["validate"]) == 1
+
+    # 3. Valid config/privacy.yaml passes validation and folds into Pass 1 across all AI jobs
+    write_yaml_atomic(
+        privacy_path,
+        PrivacyConfig(
+            addresses=["123 Harbor Lane, Poulsbo, WA 98370", "123 Harbor Lane"],
+            employers=["Olympus BioLabs Inc."],
+            contacts=["Maria Garcia"],
+            sensitive_terms=["Cascade Psychiatry", "Smith Family Law"],
+            extra_identifiers=["EMP-884422"],
+        ),
+    )
+    assert run_cli(["validate"]) == 0
+
+    # Ingest a checking statement whose rows are 100% covered by Pass 1 (household + accounts + privacy.yaml)
+    chase_dir = data_dir / "statements" / "chase_bank" / "2026"
+    chase_dir.mkdir(parents=True, exist_ok=True)
+    clean_csv = chase_dir / "chase_checking_2026-10.csv"
+    clean_csv.write_text(
+        "Date,Description,Amount,Opening,Closing,Running\n"
+        "2026-10-01,DIRECT DEP OLYMPUS BIOLABS INC. ID EMP884422,4000.00,5000.00,8200.00,9000.00\n"
+        "2026-10-05,ZELLE MARIA L. GARCIA 123 HARBOR LANE,-500.00,5000.00,8200.00,8500.00\n"
+        "2026-10-10,CASCADE PSYCHIATRY OFFICE,-150.00,5000.00,8200.00,8350.00\n"
+        "2026-10-12,TRADER JOE'S #123,-100.00,5000.00,8200.00,8250.00\n"
+        "2026-10-15,5TH AVE COFFEE & MAIN ST BAKERY,-50.00,5000.00,8200.00,8200.00\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["ingest"]) == 0
+
+    # Export categorize batch: every sensitive item is caught by Pass 1 -> Pass 2 = 0 hits -> clean exit 0!
+    capsys.readouterr()
+    cat_clean = tmp_path / "cat_pass1_clean.md"
+    assert run_cli(["export-ai", "categorize", "--format", "md", "--output", str(cat_clean)]) == 0
+    clean_cap = capsys.readouterr()
+    assert "Redaction audit (local-only): Pass 1 =" in clean_cap.out
+    assert "Pass 2 = 0 hit(s) (NUM=0, EMAIL=0, PHONE=0, ADDR=0)" in clean_cap.out
+    assert "REDACTION_PASS2_HIT" not in clean_cap.err
+
+    clean_md = cat_clean.read_text(encoding="utf-8")
+    for secret in (
+        "Olympus BioLabs",
+        "EMP884422",
+        "EMP-884422",
+        "Maria",
+        "Garcia",
+        "123 Harbor Lane",
+        "Poulsbo",
+        "98370",
+        "Cascade Psychiatry",
+        "Smith Family Law",
+    ):
+        assert secret.lower() not in clean_md.lower()
+    for token in ("EMPLOYER_01", "ID_01", "PERSON_01", "ADDR_01", "SENSITIVE_01"):
+        assert token in clean_md
+    # Normal merchants preserved intact
+    assert "TRADER JOE'S #123" in clean_md
+    assert "5TH AVE COFFEE & MAIN ST BAKERY" in clean_md
+
+    # Also test onboard start with Pass 1 privacy.yaml entries (CSV banner + PDF) -> exit 0, zero raw leaks
+    onb_dir = data_dir / "statements" / "pacific_cu" / "2026"
+    onb_dir.mkdir(parents=True, exist_ok=True)
+    onb_csv = onb_dir / "oct_export.csv"
+    onb_csv.write_text(
+        "Address: 123 Harbor Lane, Poulsbo, WA 98370\n"
+        "Employer: Olympus BioLabs Inc. (EMP-884422)\n"
+        "Date,Description,Amount\n"
+        "2026-10-05,SAFEWAY #1542,-100.00\n",
+        encoding="utf-8",
+    )
+    onb_pdf = onb_dir / "oct_stmt.pdf"
+    onb_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Pacific CU Account 2026 Summary",
+                "Statement Period: 2026-10-01 to 2026-10-31",
+                "Opening Balance $1,000.00",
+                "Closing Balance $900.00",
+            ]
+        )
+    )
+    capsys.readouterr()
+    onb_clean_md = tmp_path / "onb_pass1_clean.md"
+    assert (
+        run_cli(
+            [
+                "onboard",
+                "start",
+                "--account-id",
+                "pacific_checking",
+                "--name",
+                "Pacific Checking",
+                "--institution",
+                "Pacific CU",
+                "--type",
+                "checking",
+                "--currency",
+                "USD",
+                "--ownership",
+                "alex=1.0",
+                "--default-member",
+                "alex",
+                "--csv",
+                str(onb_csv),
+                "--pdf",
+                str(onb_pdf),
+                "--output",
+                str(onb_clean_md),
+            ]
+        )
+        == 0
+    )
+    onb_clean_cap = capsys.readouterr()
+    assert "Pass 2 = 0 hit(s)" in onb_clean_cap.out
+    assert "REDACTION_PASS2_HIT" not in onb_clean_cap.err
+    onb_text = onb_clean_md.read_text(encoding="utf-8")
+    assert "123 Harbor Lane" not in onb_text
+    assert "Olympus BioLabs" not in onb_text
+    assert "EMP-884422" not in onb_text
+    assert "2026" in onb_text  # Calendar year preserved
+    assert "SAFEWAY #1542" in onb_text
+
+    # 4. Tightened Pass 2 regexes (contextual 4-digit suffixes, EIN, SSN, street addresses, PO Box, STATE ZIP)
+    #    PLUS false-positive regression checks (merchants, calendar years, monetary amounts, lowercase prepositions)
+    pass2_csv = chase_dir / "chase_checking_2026-11.csv"
+    pass2_csv.write_text(
+        "Date,Description,Amount,Opening,Closing,Running\n"
+        "2026-11-01,PAYMENT CARD #7319 ENDING IN 8492 ACCT 6204 ACCOUNT ENDING 5190,-100.00,8200.00,7700.00,8100.00\n"
+        "2026-11-02,TAX FILING EIN 91-1234567 SSN 123-45-6789,-100.00,8200.00,7700.00,8000.00\n"
+        "2026-11-03,CHECK TO 456 PINE AVE APT 3B PO BOX 789 TACOMA WA 98402 NY 10001-2345,"
+        "-100.00,8200.00,7700.00,7900.00\n"
+        "2026-11-04,CHECK NO 10042 ACCOUNT 2026 CREDIT CARD 2025 PERIOD ENDING 2026-10-31,"
+        "-100.00,8200.00,7700.00,7800.00\n"
+        "2026-11-05,24 HOUR FITNESS ACCT 1234.56 item in 12345 or 98370 $1234.56,-100.00,8200.00,7700.00,7700.00\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["ingest", str(pass2_csv)]) == 0
+
+    capsys.readouterr()
+    cat_pass2 = tmp_path / "cat_pass2.md"
+    assert run_cli(["export-ai", "categorize", "--month", "2026-11", "--format", "md", "--output", str(cat_pass2)]) == 3
+    pass2_cap = capsys.readouterr()
+    assert "Redaction audit (local-only):" in pass2_cap.out
+    assert "Warning [REDACTION_PASS2_HIT]:" in pass2_cap.err
+    assert "config/privacy.yaml" in pass2_cap.err
+    assert "account_identifiers" in pass2_cap.err
+
+    p2_text = cat_pass2.read_text(encoding="utf-8")
+    # Zero leakage of contextual 4-digit suffixes, EIN, SSN, street address, PO Box, and STATE ZIP
+    for leaked in (
+        "7319",
+        "8492",
+        "6204",
+        "5190",
+        "91-1234567",
+        "123-45-6789",
+        "456 PINE AVE",
+        "PO BOX 789",
+        "WA 98402",
+        "NY 10001-2345",
+    ):
+        assert leaked not in p2_text
+    # Pass 2 ADDR tokens start at ADDR_03 (continuing past Pass 1's 2 configured addresses) with zero collision!
+    assert "ADDR_03" in p2_text
+    assert "NUM_01" in p2_text
+
+    # False-positive regressions: merchants, calendar years, dates, monetary figures, and lowercase prepositions survive
+    assert "CHECK NO 10042" in p2_text
+    assert "ACCOUNT 2026" in p2_text
+    assert "CREDIT CARD 2025" in p2_text
+    assert "PERIOD ENDING 2026-10-31" in p2_text
+    assert "24 HOUR FITNESS" in p2_text
+    assert "1234.56" in p2_text
+    assert "$1234.56" in p2_text
+    assert "item in 12345 or 98370" in p2_text
+
+    # 5. Review export redacts privacy.yaml entries (including life event titles) and round-trips detokenization
+    assert (
+        run_cli(
+            [
+                "life-event",
+                "add",
+                "--id",
+                "ev_relocation",
+                "--title",
+                "Relocation from 123 Harbor Lane for Olympus BioLabs Inc.",
+                "--date",
+                "2026-10-15",
+                "--type",
+                "other",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    rev_md = tmp_path / "rev_oct.md"
+    assert run_cli(["export-ai", "review", "--month", "2026-10", "--format", "md", "--output", str(rev_md)]) == 0
+    rev_text = rev_md.read_text(encoding="utf-8")
+    assert "123 Harbor Lane" not in rev_text
+    assert "Olympus BioLabs" not in rev_text
+    assert "ADDR_01" in rev_text
+    assert "EMPLOYER_01" in rev_text
+
+    rev_payload = json.loads([b.split("```", 1)[0].strip() for b in rev_text.split("```json\n")[1:]][-1])
+    rev_res = tmp_path / "rev_oct_res.json"
+    rev_res.write_text(
+        json.dumps(
+            {
+                "job_id": rev_payload["job_id"],
+                "job_type": "monthly_review",
+                "month": "2026-10",
+                "digest_markdown": "- Payroll received from EMPLOYER_01 while living at ADDR_01.",
+                "anomalies": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert run_cli(["import-ai", str(rev_res)]) == 0
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    stored_rev = store.get_monthly_review("2026-10")
+    assert stored_rev is not None
+    assert "Olympus BioLabs Inc." in stored_rev.digest_markdown
+    assert "123 Harbor Lane" in stored_rev.digest_markdown
+
+
+def test_inspect_pdf_local_helper_without_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify `caspar inspect-pdf` works read-only without workspace config and reports SHA-256/allowlist/grounding."""
+    # Ensure NO workspace is configured (verify validate exits 2)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "no-xdg"))
+    monkeypatch.delenv("CASPAR_DATA_DIR", raising=False)
+    monkeypatch.delenv("CASPAR_STATEMENTS_DIR", raising=False)
+    assert run_cli(["validate"]) == 2
+
+    pdf_path = tmp_path / "sample_statement.pdf"
+    pdf_bytes = _build_minimal_pdf(
+        [
+            "Acme Personal Investor Statement",
+            "Alex M. Rivera",
+            "1234 Maple Lane",
+            "Seattle, WA 98101",
+            "Dear Valued Customer,",
+            "Your Financial Advisor: Bob Vance",
+            "999 Oak Boulevard\tValue on 09/30/2026 $10,000.00",
+            "Dividends and interest $250.00",
+            "Value on 10/31/2026 $10,250.00",
+        ],
+        rotated_lines=["742 EVERGREEN TERRACE", "SPRINGFIELD NY 99887"],
+        extra_pages=[
+            [
+                "Page 2 Activity Summary",
+                "Total Deposits $500.00",
+                "As of 10/31/2026",
+            ]
+        ],
+    )
+    pdf_path.write_bytes(pdf_bytes)
+    expected_sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+    # 1. Default --summary-pages 2 inspects both pages with zero workspace files created
+    capsys.readouterr()
+    assert run_cli(["inspect-pdf", str(pdf_path)]) == 0
+    out_2 = capsys.readouterr().out
+    assert expected_sha in out_2
+    assert "Pages: 2 (summary pages inspected: 2)" in out_2
+    assert "Allowlist line retention (pdf_lines_kept / pdf_lines_total):" in out_2
+    # Financial summary lines survive; upright mailing/advisor/salutation & rotated margin lines are stripped
+    summary_section = out_2.split("--- Indexed Grounding Dates", 1)[0]
+    assert "Value on 09/30/2026 $10,000.00" in summary_section
+    assert "Value on 10/31/2026 $10,250.00" in summary_section
+    assert "Total Deposits $500.00" in summary_section
+    for stripped in ("Maple Lane", "98101", "Dear Valued Customer", "Bob Vance", "Oak Boulevard", "EVERGREEN"):
+        assert stripped not in summary_section
+    # Grounding dates and numbers are displayed
+    assert "2026-09-30" in out_2
+    assert "2026-10-31" in out_2
+    assert "10250.00" in out_2
+    assert not (tmp_path / "no-xdg").exists()
+
+    # 2. --summary-pages 1 restricts summary output to page 1 while still indexing full grounding dates/numbers
+    capsys.readouterr()
+    assert run_cli(["inspect-pdf", str(pdf_path), "--summary-pages", "1"]) == 0
+    out_1 = capsys.readouterr().out
+    assert "Pages: 2 (summary pages inspected: 1)" in out_1
+    assert "Total Deposits $500.00" not in out_1
+    assert "500.00" in out_1  # Still in full-document grounding numbers
+
+    # 3. Sparse-yield PDF surfaces PDF_SPARSE_SUMMARY_YIELD warning
+    sparse_pdf = tmp_path / "sparse.pdf"
+    sparse_pdf.write_bytes(
+        _build_minimal_pdf(
+            [
+                "Welcome to Your Quarterly Newsletter",
+                "Prepared exclusively for household readers",
+                "Tips for seasonal budgeting and planning",
+                "Closing Balance $100.00",
+            ]
+        )
+    )
+    capsys.readouterr()
+    assert run_cli(["inspect-pdf", str(sparse_pdf)]) == 0
+    assert "PDF_SPARSE_SUMMARY_YIELD" in capsys.readouterr().out
+
+    # 4. Invalid --summary-pages exits 2; encrypted and scanned PDFs fail cleanly with guidance
+    assert run_cli(["inspect-pdf", str(pdf_path), "--summary-pages", "0"]) == 2
+
+    enc_pdf = tmp_path / "locked.pdf"
+    enc_pdf.write_bytes(_build_minimal_pdf(["Balance $100.00"], encrypted=True))
+    capsys.readouterr()
+    assert run_cli(["inspect-pdf", str(enc_pdf)]) == 1
+    assert "qpdf" in capsys.readouterr().err
+
+    scan_pdf = tmp_path / "scanned.pdf"
+    scan_pdf.write_bytes(_build_minimal_pdf([]))
+    capsys.readouterr()
+    assert run_cli(["inspect-pdf", str(scan_pdf)]) == 1
+    assert "ocrmypdf" in capsys.readouterr().err

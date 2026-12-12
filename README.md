@@ -53,6 +53,7 @@ flowchart LR
 │   ├── overrides.yaml                 # Authoritative human txn overrides & manual CC links
 │   ├── life_events.yaml               # One-off life events excluded from operating cash flow
 │   ├── fx_rates.yaml                  # Cached non-USD to USD exchange rates
+│   ├── privacy.yaml                   # Optional personal PII blocklist (Pass 1 redaction)
 │   └── csv_profiles/
 │       └── <profile_id>.yaml          # Declarative CSV parsing & optional source_dir scope
 ├── statements/                        # Default statements_dir (configurable independently)
@@ -95,6 +96,10 @@ uv run caspar init ~/caspar-data --statements-dir ~/caspar-statements
 # Check workspace health/integrity/telemetry forensics and triage newly placed files
 uv run caspar doctor
 uv run caspar scan
+
+# Inspect a CSV or digital PDF locally (read-only, zero workspace config required)
+uv run caspar inspect-csv <path.csv>
+uv run caspar inspect-pdf <path.pdf>
 
 # Preview deterministic CSV or zero-AI manual pair ingestion (--dry-run is never logged to ops_log.jsonl)
 uv run caspar ingest --dry-run

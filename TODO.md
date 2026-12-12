@@ -1,7 +1,7 @@
 # Caspar — Future Ideas Backlog (`TODO`)
 
 > **Scope:** A small, vetted list of legitimate, useful future enhancements that are **out of scope for immediate implementation** in [`SPEC.md`](SPEC.md) and `src/`, but worth keeping for future milestones.  
-> **Related Docs:** Immediate privacy-hardening items live in [`TODO_PII.md`](TODO_PII.md); optional on-device Ollama experiments (pre-send PII-leak audit gate and Tier 1 batch worker) live in [`LOCAL_AGENT.md`](LOCAL_AGENT.md). Per [`AGENTS.md`](AGENTS.md), any item promoted from this list starts in [`SPEC.md`](SPEC.md) first.
+> **Related Docs:** Caspar's privacy policy lives in [`PRIVACY.md`](PRIVACY.md); optional on-device Ollama experiments (pre-send PII-leak audit gate and Tier 1 batch worker) live in [`LOCAL_AGENT.md`](LOCAL_AGENT.md). Per [`AGENTS.md`](AGENTS.md), any item promoted from this list starts in [`SPEC.md`](SPEC.md) first.
 
 ---
 

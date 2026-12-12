@@ -702,6 +702,7 @@ def export_extract_job(
         job_type=AiJobType.EXTRACT_STATEMENT,
         output_path=written,
         item_count=len(pairs_payload),
+        redaction_stats=redactor.audit_stats(),
     )
 
 
@@ -824,6 +825,7 @@ def export_categorize_job(
         job_type=AiJobType.CATEGORIZE_BATCH,
         output_path=written,
         item_count=len(unmatched),
+        redaction_stats=redactor.audit_stats(),
     )
 
 
@@ -909,7 +911,7 @@ def export_reconcile_job(
         holdings_payload.append(
             {
                 "item_token": hold_tok,
-                "symbol": hold.symbol,
+                "symbol": redactor.redact_text(hold.symbol),
                 "name": redactor.redact_text(hold.name),
                 "asset_class": hold.asset_class.value,
                 "quantity": format(hold.quantity.normalize(), "f"),
@@ -981,6 +983,7 @@ def export_reconcile_job(
         job_type=AiJobType.RECONCILE_STATEMENT,
         output_path=written,
         item_count=len(stmt_txns) + len(stmt_holdings),
+        redaction_stats=redactor.audit_stats(),
     )
 
 
@@ -1073,7 +1076,7 @@ def export_review_job(
         "virtual_entries": virtual_payload,
         "top_holdings": [
             {
-                "symbol": h.symbol,
+                "symbol": redactor.redact_text(h.symbol),
                 "usd_value": f"{h.usd_value:.2f}",
                 "portfolio_pct": f"{h.portfolio_pct:.1f}",
             }
@@ -1111,6 +1114,7 @@ def export_review_job(
         job_type=AiJobType.MONTHLY_REVIEW,
         output_path=written,
         item_count=len(flagged_cats),
+        redaction_stats=redactor.audit_stats(),
     )
 
 

@@ -503,6 +503,27 @@ class FxRatesConfig(StrictModel):
     fx_rates: list[FxRate] = Field(default_factory=list)
 
 
+class PrivacyConfig(StrictModel):
+    """Optional personal PII blocklist stored in config/privacy.yaml (never exported raw)."""
+
+    addresses: list[str] = Field(default_factory=list)
+    employers: list[str] = Field(default_factory=list)
+    contacts: list[str] = Field(default_factory=list)
+    sensitive_terms: list[str] = Field(default_factory=list)
+    extra_identifiers: list[str] = Field(default_factory=list)
+
+    @field_validator("addresses", "employers", "contacts", "sensitive_terms", "extra_identifiers")
+    @classmethod
+    def _validate_non_empty_entries(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for entry in value:
+            stripped = entry.strip()
+            if not stripped:
+                raise ValueError("config/privacy.yaml entries must be non-empty strings")
+            cleaned.append(stripped)
+        return cleaned
+
+
 def _check_regex_list(patterns: list[str], field_name: str) -> None:
     for pat in patterns:
         try:
@@ -928,6 +949,7 @@ class WorkspaceConfig(StrictModel):
     overrides: OverridesConfig
     life_events: LifeEventsConfig
     fx_rates: FxRatesConfig
+    privacy: PrivacyConfig = Field(default_factory=PrivacyConfig)
     csv_profiles: list[CsvProfile] = Field(default_factory=list)
 
 

@@ -60,7 +60,7 @@ Then review each work-queue section reported by `caspar scan`:
 
 When `scan` identifies a new institution or a new account inside an existing `<source_dir>/`:
 
-1. **Gather metadata locally:** Inspect the raw CSV header (`uv run caspar inspect-csv <csv>`) and PDF locally to identify the institution display name, `source_dir` slug, account type (`checking`, `savings`, `credit_card`, `brokerage`, `retirement`, `loan`), currency, ownership weights, and **every real account number and card last-4 suffix** (passing all of them via repeatable `--identifier` flags ensures Pass 1 redacts them cleanly).
+1. **Gather metadata locally:** Inspect the raw CSV header (`uv run caspar inspect-csv <csv>`) and digital PDF summary text (`uv run caspar inspect-pdf <pdf> [--summary-pages <N>]`) locally to identify the institution display name, `source_dir` slug, account type (`checking`, `savings`, `credit_card`, `brokerage`, `retirement`, `loan`), currency, ownership weights, and **every real account number and card last-4 suffix** (passing all of them via repeatable `--identifier` flags ensures Pass 1 redacts them cleanly; add recurring addresses, employers, contacts, sensitive terms, or extra IDs to optional `config/privacy.yaml`).
 2. **Export the redacted onboarding bundle locally:**
    ```bash
    # New account
@@ -75,7 +75,7 @@ When `scan` identifies a new institution or a new account inside an existing `<s
    # Or attach new CSV profiles to an existing account
    uv run caspar onboard start --account <existing_account_id> --csv <csv> --pdf <pdf>
    ```
-3. **Pre-send local audit:** Watch for exit `3` (`REDACTION_PASS2_HIT` or `PDF_SPARSE_SUMMARY_YIELD`), then open `ai_jobs/outbox/<job_id>.md` locally and verify zero Category 2 data (unmasked account numbers, mailing addresses, unconfigured co-owner names) survived in the CSV sample or PDF summary text. If an unregistered identifier triggered Pass 2 (`NUM_XX`), add it via `--identifier` (or `config/accounts.yaml`) and re-export.
+3. **Pre-send local audit:** Review the local-only Pass 1 / Pass 2 redaction audit summary printed on `stdout` and watch for exit `3` (`REDACTION_PASS2_HIT` or `PDF_SPARSE_SUMMARY_YIELD`), then open `ai_jobs/outbox/<job_id>.md` locally and verify zero Category 2 data (unmasked account numbers, mailing addresses, unconfigured co-owner names) survived in the CSV sample or PDF summary text. If Pass 2 fired (`NUM_XX`, `EMAIL_XX`, `PHONE_XX`, `ADDR_XX`), register the missing identifier via `--identifier` / `config/accounts.yaml` or add recurring personal blocklist entries to `config/privacy.yaml` and re-export.
 4. **Solve in `agy` (`Enable Telemetry = OFF`) strictly from the redacted outbox:**
    - Pass **only** `ai_jobs/outbox/<job_id>.md` to `agy` and save the tokenized JSON proposal to `ai_jobs/inbox/<job_id>.json`.
    - Keep proposed `filename_patterns` generic and scoped by `source_dir`—never embed real account numbers or card suffixes in profile regexes.
@@ -87,7 +87,7 @@ When `scan` identifies a new institution or a new account inside an existing `<s
    uv run caspar onboard finish ai_jobs/inbox/<job_id>.json \
      (--csv <csv> | --positions-csv <pos_csv> [--activity-csv <act_csv>]) --pdf <pdf>
    ```
-   - If `--dry-run` fails (exits `10`–`14`), inspect the local diagnostics and `$XDG_STATE_HOME/caspar/telemetry.jsonl` locally; do **not** paste raw CSV rows, raw PDF pages, or raw telemetry log lines into cloud `agy`—pass only redacted diagnostic facts so the solver can revise `ai_jobs/inbox/<job_id>.json`.
+   - If `--dry-run` fails (exits `10`–`14`), inspect the local diagnostics, `uv run caspar inspect-pdf <pdf>` (for grounding/allowlist checks), and `$XDG_STATE_HOME/caspar/telemetry.jsonl` locally; do **not** paste raw CSV rows, raw PDF pages, or raw telemetry log lines into cloud `agy`—pass only redacted diagnostic facts so the solver can revise `ai_jobs/inbox/<job_id>.json`.
    - `onboard finish` writes `config/accounts.yaml` and `config/csv_profiles/*.yaml` ONLY (orthogonal to `ledger/caspar.db`). Proceed to Step 3 to ingest the statement.
 
 ---
@@ -121,7 +121,7 @@ uv run caspar ingest --csv <csv> --pdf <pdf> \
    # Or auto-discovered pairs
    uv run caspar export-ai extract [--source-dir <slug>]
    ```
-2. **Pre-send local audit:** Note any exit `3` warnings (`REDACTION_PASS2_HIT`, `PDF_SPARSE_SUMMARY_YIELD`) and review `ai_jobs/outbox/<job_id>.md` locally (typically 1–2 pages of allowlist-filtered summary text) to verify zero Category 2 leakage and check for unexpected `NUM_XX` hits pointing to missing `account_identifiers`.
+2. **Pre-send local audit:** Review the local-only Pass 1 / Pass 2 redaction audit summary and note any exit `3` warnings (`REDACTION_PASS2_HIT`, `PDF_SPARSE_SUMMARY_YIELD`). Open `ai_jobs/outbox/<job_id>.md` locally (typically 1–2 pages of allowlist-filtered summary text) to verify zero Category 2 leakage; if Pass 2 fired (`NUM_XX`, `EMAIL_XX`, `PHONE_XX`, `ADDR_XX`), register missing `account_identifiers` in `config/accounts.yaml` or personal blocklist entries in `config/privacy.yaml`, or inspect the PDF locally with `uv run caspar inspect-pdf <pdf> [--summary-pages <N>]` if summary yield is sparse.
 3. **Solve in `agy` (`Enable Telemetry = OFF`) strictly from `ai_jobs/outbox/<job_id>.md`:**
    - Extract `period_start`, `period_end`, `currency`, `opening_balance`, `closing_balance`, and optional `total_credits`/`total_debits` **solely from the redacted outbox text** using opaque tokens, and write `ai_jobs/inbox/<job_id>.json`.
    - Do **not** read raw PDFs or CSVs in `statements_dir` from a cloud `agy` session; Caspar's local verbatim PDF text-layer grounding and exact arithmetic reconciliation in `import-ai --dry-run` verify every number and date automatically.
@@ -132,23 +132,23 @@ uv run caspar ingest --csv <csv> --pdf <pdf> \
    uv run caspar import-ai ai_jobs/inbox/<job_id>.json
    ```
    - Use `--accept-mismatch` ONLY with explicit approval to commit a non-zero reconciliation delta as `manual` (exits `3` with `RECON_MANUAL_COMMIT`).
-   - If `--dry-run` exits `13` (grounding/schema error) or `14` (reconciliation mismatch), inspect details locally in `$XDG_STATE_HOME/caspar/telemetry.jsonl` by `job_id` and share only redacted diagnostics with `agy` (or commit as `manual` with `--accept-mismatch` and export a redacted `export-ai reconcile` bundle).
+   - If `--dry-run` exits `13` (grounding/schema error) or `14` (reconciliation mismatch), run `uv run caspar inspect-pdf <pdf>` locally to check indexed grounding dates/numbers and inspect `$XDG_STATE_HOME/caspar/telemetry.jsonl` by `job_id`; share only redacted diagnostics with `agy` (or commit as `manual` with `--accept-mismatch` and export a redacted `export-ai reconcile` bundle).
 
 ---
 
 ### 4. Categorization, Reconciliation & Monthly Review
 
-All three workflows follow the same **local export (`--format md` for direct local audit; omit for default `.zip`) → local pre-send check → `agy` (`Enable Telemetry = OFF`) solve on `outbox/` only → local `--dry-run` → confirm → local `import-ai`** boundary:
+All three workflows follow the same **local export (`--format md` for direct local audit; omit for default `.zip`) → local pre-send redaction audit check → `agy` (`Enable Telemetry = OFF`) solve on `outbox/` only → local `--dry-run` → confirm → local `import-ai`** boundary:
 
 - **Uncategorized transactions (`categorize`):**
-  1. **Keep sensitive descriptions local first:** Before running `export-ai categorize`, classify sensitive or identifying transactions (medical/legal providers, personal P2P payees, employer payroll strings) locally via `uv run caspar override set ...` or `uv run caspar rule add ...`. Because `export-ai categorize` exports **only** transactions with no override, no active rule match, and not marked as internal transfers, those descriptions never enter `outbox/`.
-  2. Export locally (`uv run caspar export-ai categorize [--month YYYY-MM] --format md`), check `ai_jobs/outbox/<job_id>.md`, solve in `agy` (`Enable Telemetry = OFF`) to `ai_jobs/inbox/<job_id>.json`, then run `import-ai --dry-run` and `import-ai` locally.
+  1. **Keep sensitive descriptions local first:** Populate recurring addresses, employers, contacts, sensitive providers, and extra IDs in optional `config/privacy.yaml` (Pass 1 redaction across all 5 AI job types), and before running `export-ai categorize`, classify sensitive or identifying transactions locally via `uv run caspar override set ...` or `uv run caspar rule add ...`. Because `export-ai categorize` exports **only** transactions with no override, no active rule match, and not marked as internal transfers, those descriptions never enter `outbox/`.
+  2. Export locally (`uv run caspar export-ai categorize [--month YYYY-MM] --format md`), check the redaction audit summary (and any exit `3` `REDACTION_PASS2_HIT` warning) plus `ai_jobs/outbox/<job_id>.md`, solve in `agy` (`Enable Telemetry = OFF`) to `ai_jobs/inbox/<job_id>.json`, then run `import-ai --dry-run` and `import-ai` locally.
   3. **Shrink future exposure:** After import, graduate recurring `proposed_rules[]` into `config/rules.yaml` with `uv run caspar rule add ...` so subsequent months export progressively fewer descriptions.
 - **Reconciliation mismatch (`reconcile`):**
-  - Run `uv run caspar export-ai reconcile --statement <statement_id> --format md` locally → inspect `ai_jobs/outbox/<job_id>.md` → solve patch JSON in `agy` (`Enable Telemetry = OFF`) to `ai_jobs/inbox/<job_id>.json` → local `import-ai --dry-run` → confirm → `import-ai`.
+  - Run `uv run caspar export-ai reconcile --statement <statement_id> --format md` locally → review the redaction audit summary and `ai_jobs/outbox/<job_id>.md` → solve patch JSON in `agy` (`Enable Telemetry = OFF`) to `ai_jobs/inbox/<job_id>.json` → local `import-ai --dry-run` → confirm → `import-ai`.
 - **Qualitative monthly review (`review`):**
-  - Keep `config/life_events.yaml` titles and `config/assets_liabilities.yaml` names generic (no street addresses or VINs).
-  - Run `uv run caspar export-ai review --month YYYY-MM --format md` locally → inspect `ai_jobs/outbox/<job_id>.md` → solve narrative JSON in `agy` (`Enable Telemetry = OFF`) to `ai_jobs/inbox/<job_id>.json` → local `import-ai --dry-run` → confirm → `import-ai`.
+  - Keep `config/life_events.yaml` titles and `config/assets_liabilities.yaml` names generic (no street addresses or VINs), and keep employer names in `config/privacy.yaml` so non-ticker 401(k) holding names redact cleanly.
+  - Run `uv run caspar export-ai review --month YYYY-MM --format md` locally → review the redaction audit summary and `ai_jobs/outbox/<job_id>.md` → solve narrative JSON in `agy` (`Enable Telemetry = OFF`) to `ai_jobs/inbox/<job_id>.json` → local `import-ai --dry-run` → confirm → `import-ai`.
 
 ---
 

@@ -28,6 +28,7 @@ from caspar.models import (
     LifeEventsConfig,
     MemberRole,
     OverridesConfig,
+    PrivacyConfig,
     RulesConfig,
     UserPointerConfig,
     WorkspaceConfig,
@@ -391,6 +392,8 @@ def load_workspace_config(data_dir: Path) -> WorkspaceConfig:
     overrides = _load_model(cfg / "overrides.yaml", OverridesConfig)
     life_events = _load_model(cfg / "life_events.yaml", LifeEventsConfig)
     fx_rates = _load_model(cfg / "fx_rates.yaml", FxRatesConfig)
+    privacy_path = cfg / "privacy.yaml"
+    privacy = _load_model(privacy_path, PrivacyConfig) if privacy_path.exists() else PrivacyConfig()
 
     profiles_dir = cfg / "csv_profiles"
     profiles: list[CsvProfile] = []
@@ -407,6 +410,7 @@ def load_workspace_config(data_dir: Path) -> WorkspaceConfig:
         overrides=overrides,
         life_events=life_events,
         fx_rates=fx_rates,
+        privacy=privacy,
         csv_profiles=profiles,
     )
     return assert_type(result, WorkspaceConfig)

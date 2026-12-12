@@ -56,6 +56,7 @@ from caspar.models import (
 from caspar.onboard import apply_onboard_job, export_onboard_job
 from caspar.ops_log import append_operation_log
 from caspar.parsers import inspect_csv_file
+from caspar.pdf_text import inspect_pdf_file
 from caspar.reconcile import compute_file_sha256, reconcile_credit_card_payments
 from caspar.report import generate_report
 from caspar.scan import format_scan_report, scan_statements
@@ -70,7 +71,9 @@ from caspar.workspace import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
+
+    from caspar.redaction import RedactionAuditStats
 
 
 def _parse_decimal_arg(raw: str, label: str) -> Decimal:
@@ -190,6 +193,19 @@ def _build_parser() -> argparse.ArgumentParser:
     # inspect-csv
     p_insp = sub.add_parser("inspect-csv", help="Read-only inspection of a CSV file's framing, headers, and sections")
     p_insp.add_argument("csv_path", help="Path to CSV file to inspect")
+
+    # inspect-pdf
+    p_insp_pdf = sub.add_parser(
+        "inspect-pdf",
+        help="Read-only local inspection of a digital PDF's allowlist-filtered summary text and grounding index",
+    )
+    p_insp_pdf.add_argument("pdf_path", help="Path to PDF file to inspect")
+    p_insp_pdf.add_argument(
+        "--summary-pages",
+        type=int,
+        default=2,
+        help="Number of leading PDF pages to inspect through the financial-summary allowlist (default: 2)",
+    )
 
     # onboard
     p_onb = sub.add_parser(
@@ -549,8 +565,29 @@ def _config_input(data_dir: Path, rel_path: str) -> LoggedInputFile:
     )
 
 
+def _emit_redaction_audit(stats: RedactionAuditStats, info_fn: Callable[[str], None]) -> int:
+    """Print local-only Pass 1/Pass 2 redaction summary and return exit 3 on Pass 2 fallback hits."""
+    info_fn(
+        f"  Redaction audit (local-only): Pass 1 = {stats.pass1_hits} hit(s), "
+        f"Pass 2 = {stats.pass2_total_hits} hit(s) "
+        f"(NUM={stats.pass2_num_hits}, EMAIL={stats.pass2_email_hits}, "
+        f"PHONE={stats.pass2_phone_hits}, ADDR={stats.pass2_addr_hits})"
+    )
+    if stats.pass2_total_hits > 0:
+        print(
+            f"Warning [REDACTION_PASS2_HIT]: Pass 2 fallback redacted {stats.pass2_total_hits} unrecognized "
+            f"pattern(s) (NUM={stats.pass2_num_hits}, EMAIL={stats.pass2_email_hits}, "
+            f"PHONE={stats.pass2_phone_hits}, ADDR={stats.pass2_addr_hits}). "
+            "Review the outbox bundle locally and consider registering missing `account_identifiers` in "
+            "config/accounts.yaml or personal blocklist entries in config/privacy.yaml before handing to agy.",
+            file=sys.stderr,
+        )
+        return 3
+    return 0
+
+
 def run_cli(argv: Sequence[str] | None = None) -> int:
-    """Execute Caspar CLI and return specification exit code (0, 1, or 2)."""
+    """Execute Caspar CLI and return specification exit code (0, 1, 2, or 3)."""
     raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
     parser = _build_parser()
     try:
@@ -600,6 +637,17 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         if cmd == "inspect-csv":
             report_text = inspect_csv_file(Path(str(args.csv_path)).expanduser().resolve())
             _info(report_text)
+            return 0
+
+        if cmd == "inspect-pdf":
+            summary_pages = int(args.summary_pages)
+            if summary_pages < 1:
+                raise CasparUsageError(f"--summary-pages must be >= 1, got {summary_pages}")
+            pdf_report = inspect_pdf_file(
+                Path(str(args.pdf_path)).expanduser().resolve(),
+                summary_pages=summary_pages,
+            )
+            _info(pdf_report)
             return 0
 
         data_dir = resolve_data_dir(args.data_dir)
@@ -743,11 +791,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 )
                 _info(f"Exported onboarding AI job {info.job_id} ({info.job_type.value}): {info.output_path}")
                 _info("  PII redaction enabled (zero raw PDFs attached); single-use local map saved.")
+                exit_code = _emit_redaction_audit(info.redaction_stats, _info)
                 _info(
                     "  Next: paste the bundle into your AI chat, save its JSON response, then run:\n"
                     "    caspar onboard finish <result.json> --csv <same-csv> --pdf <same-pdf>"
                 )
-                return 0
+                return exit_code
 
             if onb_cmd == "finish":
                 fin = apply_onboard_job(
@@ -1016,7 +1065,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 f"  Items: {info.item_count} "
                 "(PII redaction enabled; zero raw PDFs attached; single-use local map saved)"
             )
-            return 0
+            return _emit_redaction_audit(info.redaction_stats, _info)
 
         if cmd == "import-ai":
             imp_summary = import_ai_job(

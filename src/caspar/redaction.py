@@ -26,8 +26,84 @@ _PHONE_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<!\d)(?:\+?1[-.\s]?)?(?:\(\d{3}\)|\d{3})[-.\s]\d{3}[-.\s]\d{4}(?!\d)"
 )
 _MASKED_OR_LONG_NUM_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?:(?:\*{2,}|[Xx]{2,})[-\s]?\d{4}\b|(?<![\$€£\.])\b\d{6,}\b(?!\.\d)|\b\d{3}-\d{2}-\d{4}\b)"
+    r"(?:(?:\*{2,}|[Xx]{2,})[-\s]?\d{4}\b|(?<![\$€£\.])\b\d{6,}\b(?!\.\d)|\b\d{3}-\d{2}-\d{4}\b|\b\d{2}-\d{7}\b)"
 )
+_CONTEXTUAL_LAST4_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:"
+    r"(?:account|acct\.?|card)[ \t]+ending(?:[ \t]+in)?[ \t]*(?::|#|-)?[ \t]*\d{4}"
+    r"|ending[ \t]+in[ \t]*(?::|#|-)?[ \t]*\d{4}"
+    r"|(?:account|acct\.?|card)[ \t]*(?:(?:#|no\.?|number|:)[ \t]*|-)\d{4}"
+    r"|acct\.?[ \t]+\d{4}"
+    r"|(?:account|card)[ \t]+(?!19\d\d\b|20\d\d\b)\d{4}"
+    r"|last[ \t]+(?:4|four)(?:[ \t]+digits)?(?:[ \t]*[:#-])?[ \t]+\d{4}"
+    r")(?!\d|\.\d|,\d|[-/]\d)",
+    re.IGNORECASE,
+)
+_US_STATE_CODES: Final[str] = (
+    r"(?:AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|"
+    r"MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|"
+    r"DC|PR|VI|GU|AS|MP)"
+)
+_STREET_SUFFIX: Final[str] = (
+    r"(?:Street|St\.?|Avenue|Ave\.?|Boulevard|Blvd\.?|Drive|Dr\.?|Lane|Ln\.?|"
+    r"Road|Rd\.?|Court|Ct\.?|Place|Pl\.?|Terrace|Terr?\.?|Way|Parkway|Pkwy\.?|"
+    r"Circle|Cir\.?|Trail|Trl\.?|Highway|Hwy\.?)"
+)
+_DIRECTIONAL: Final[str] = r"(?:N\.?|S\.?|E\.?|W\.?|NE|NW|SE|SW)"
+_UNIT_DESIGNATOR: Final[str] = (
+    r"(?:(?:,[ \t]+|[ \t]+)(?:Apt\.?|Apartment|Suite|Ste\.?|Unit|Bldg\.?|Floor|Fl\.?|#)[ \t]*[A-Za-z0-9\-]+)"
+)
+_STREET_ADDR_RE: Final[re.Pattern[str]] = re.compile(
+    rf"(?<![\$€£\.\d/\-#])\b\d{{1,5}}[A-Za-z]?"
+    rf"(?:[ \t]+{_DIRECTIONAL})?"
+    rf"(?:[ \t]+(?:\d{{1,3}}(?:st|nd|rd|th)|[A-Za-z][A-Za-z'\.-]*)){{1,3}}"
+    rf"[ \t]+{_STREET_SUFFIX}(?!\w)"
+    rf"(?:[ \t]+{_DIRECTIONAL}\b)?"
+    rf"(?:{_UNIT_DESIGNATOR})?"
+    rf"(?:,[ \t]+[A-Za-z][A-Za-z .'\-]{{1,28}},?[ \t]+(?-i:{_US_STATE_CODES})[ \t]+\d{{5}}(?:-\d{{4}})?\b(?!\.\d))?",
+    re.IGNORECASE,
+)
+_PO_BOX_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bP\.?[ \t]*O\.?[ \t]+Box[ \t]+\d+[A-Za-z0-9\-]*\b",
+    re.IGNORECASE,
+)
+_STATE_ZIP_RE: Final[re.Pattern[str]] = re.compile(rf"\b{_US_STATE_CODES}[ \t]+\d{{5}}(?:-\d{{4}})?\b(?!\.\d)")
+
+
+def _boundary_pattern(literal: str) -> str:
+    """Wrap a literal regex with word boundaries on alphanumeric edges and non-word guards on punctuation edges."""
+    escaped = re.escape(literal)
+    start = r"\b" if (literal[0].isalnum() or literal[0] == "_") else r"(?<!\w)"
+    end = r"\b" if (literal[-1].isalnum() or literal[-1] == "_") else r"(?!\w)"
+    return f"{start}{escaped}{end}"
+
+
+def _unique_sorted(entries: Sequence[str]) -> list[str]:
+    """Deduplicate strings case-insensitively and return in deterministic lowercase order."""
+    by_norm: dict[str, str] = {}
+    for raw in entries:
+        cleaned = raw.strip()
+        if not cleaned:
+            continue
+        norm = cleaned.lower()
+        if norm not in by_norm:
+            by_norm[norm] = cleaned
+    return [by_norm[k] for k in sorted(by_norm.keys())]
+
+
+@dataclass(frozen=True, slots=True)
+class RedactionAuditStats:
+    """Per-job Pass 1 and Pass 2 replacement counts for pre-send local auditing."""
+
+    pass1_hits: int = 0
+    pass2_num_hits: int = 0
+    pass2_email_hits: int = 0
+    pass2_phone_hits: int = 0
+    pass2_addr_hits: int = 0
+
+    @property
+    def pass2_total_hits(self) -> int:
+        return self.pass2_num_hits + self.pass2_email_hits + self.pass2_phone_hits + self.pass2_addr_hits
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +112,7 @@ class ExportedJobInfo:
     job_type: AiJobType
     output_path: Path | None
     item_count: int
+    redaction_stats: RedactionAuditStats = RedactionAuditStats()
 
 
 class PairedInputRecord(StrictModel):
@@ -70,6 +147,11 @@ class RedactionMap(StrictModel):
     event_titles: dict[str, str] = Field(default_factory=dict)  # token -> real event title
     statements: dict[str, str] = Field(default_factory=dict)  # token -> statement_id
     reconcile_items: dict[str, str] = Field(default_factory=dict)  # token -> line/holding key
+    addresses: dict[str, str] = Field(default_factory=dict)  # ADDR_01 -> raw address (Pass 1 + Pass 2)
+    employers: dict[str, str] = Field(default_factory=dict)  # EMPLOYER_01 -> raw employer (Pass 1)
+    contacts: dict[str, str] = Field(default_factory=dict)  # PERSON_01 -> raw contact (Pass 1)
+    sensitive_terms: dict[str, str] = Field(default_factory=dict)  # SENSITIVE_01 -> raw term (Pass 1)
+    extra_identifiers: dict[str, str] = Field(default_factory=dict)  # ID_01 -> raw identifier (Pass 1)
     emails: dict[str, str] = Field(default_factory=dict)  # EMAIL_01 -> raw email
     phones: dict[str, str] = Field(default_factory=dict)  # PHONE_01 -> raw phone
     nums: dict[str, str] = Field(default_factory=dict)  # NUM_01 -> raw numeral
@@ -82,7 +164,7 @@ class RedactionMap(StrictModel):
 
 
 class JobRedactor:
-    """Two-pass deterministic per-job redactor (Pass 1: known entities; Pass 2: free-text PII)."""
+    """Two-pass deterministic per-job redactor (Pass 1: known entities + privacy.yaml; Pass 2: free-text PII)."""
 
     def __init__(
         self,
@@ -133,12 +215,25 @@ class JobRedactor:
         self._paired_inputs: dict[str, PairedInputRecord] = {}
         self._pending_new_account: Account | None = None
 
+        self._addr_to_tok: dict[str, str] = {}
+        self._tok_to_addr: dict[str, str] = {}
+        self._tok_to_employer: dict[str, str] = {}
+        self._tok_to_contact: dict[str, str] = {}
+        self._tok_to_sensitive: dict[str, str] = {}
+        self._tok_to_extra_id: dict[str, str] = {}
+
         self._email_to_tok: dict[str, str] = {}
         self._tok_to_email: dict[str, str] = {}
         self._phone_to_tok: dict[str, str] = {}
         self._tok_to_phone: dict[str, str] = {}
         self._num_to_tok: dict[str, str] = {}
         self._tok_to_num: dict[str, str] = {}
+
+        self._pass1_hits = 0
+        self._pass2_num_hits = 0
+        self._pass2_email_hits = 0
+        self._pass2_phone_hits = 0
+        self._pass2_addr_hits = 0
 
         # Pass-1 literal replacements (longest-first to avoid partial overlaps)
         self._known_replacements: list[tuple[re.Pattern[str], str]] = []
@@ -211,6 +306,46 @@ class JobRedactor:
             self._tok_to_event[tok] = event.event_id
             self._tok_to_event_title[tok] = event.title
 
+        # Optional config/privacy.yaml personal blocklist (folded deterministically into Pass 1)
+        privacy = self._config.privacy
+        for idx, addr in enumerate(_unique_sorted(privacy.addresses), start=1):
+            tok = f"ADDR_{idx:02d}"
+            self._addr_to_tok[re.sub(r"\s+", " ", addr).lower()] = tok
+            self._tok_to_addr[tok] = addr
+            raw_pairs.append((addr, tok, True))
+
+        for idx, emp in enumerate(_unique_sorted(privacy.employers), start=1):
+            tok = f"EMPLOYER_{idx:02d}"
+            self._tok_to_employer[tok] = emp
+            raw_pairs.append((emp, tok, True))
+
+        for idx, contact in enumerate(_unique_sorted(privacy.contacts), start=1):
+            tok = f"PERSON_{idx:02d}"
+            self._tok_to_contact[tok] = contact
+            raw_pairs.append((contact, tok, True))
+            parts = contact.split()
+            if len(parts) >= 2:
+                start_anc = r"\b" if (parts[0][0].isalnum() or parts[0][0] == "_") else r"(?<!\w)"
+                end_anc = r"\b" if (parts[-1][-1].isalnum() or parts[-1][-1] == "_") else r"(?!\w)"
+                first_esc = re.escape(parts[0])
+                last_esc = re.escape(parts[-1])
+                mid_pat = rf"{start_anc}{first_esc}(?:\s+[A-Za-z][A-Za-z'\-]*\.?)?\s+{last_esc}{end_anc}"
+                regex_pairs.append((len(contact) + 2, mid_pat, tok))
+
+        for idx, term in enumerate(_unique_sorted(privacy.sensitive_terms), start=1):
+            tok = f"SENSITIVE_{idx:02d}"
+            self._tok_to_sensitive[tok] = term
+            raw_pairs.append((term, tok, True))
+
+        for idx, extra_id in enumerate(_unique_sorted(privacy.extra_identifiers), start=1):
+            tok = f"ID_{idx:02d}"
+            self._tok_to_extra_id[tok] = extra_id
+            raw_pairs.append((extra_id, tok, False))
+            stripped_extra = re.sub(r"[-\s]+", "", extra_id)
+            if len(stripped_extra) >= 6:
+                flex_pat = r"[-\s]?".join(re.escape(ch) for ch in stripped_extra)
+                regex_pairs.append((len(extra_id) + 2, flex_pat, tok))
+
         # Deduplicate & sort longest-first so "Chase Sapphire Reserve" matches before "Chase"
         compiled_entries: list[tuple[int, re.Pattern[str], str]] = []
         seen_regex: set[str] = set()
@@ -226,8 +361,7 @@ class JobRedactor:
             if not norm or (norm, use_boundary) in seen:
                 continue
             seen.add((norm, use_boundary))
-            escaped = re.escape(literal)
-            pat = rf"\b{escaped}\b" if use_boundary else escaped
+            pat = _boundary_pattern(literal) if use_boundary else re.escape(literal)
             compiled_entries.append((len(literal), re.compile(pat, re.IGNORECASE), tok))
 
         compiled_entries.sort(key=lambda item: item[0], reverse=True)
@@ -302,15 +436,27 @@ class JobRedactor:
     def set_pending_new_account(self, account: Account) -> None:
         self._pending_new_account = account
 
-    def redact_text(self, text: str) -> str:
-        """Apply Pass 1 (known configured entities) then Pass 2 (unrecognized PII patterns)."""
-        out = text
-        # Pass 1: known entities -> structured tokens
-        for pattern, token in self._known_replacements:
-            out = pattern.sub(token, out)
+    def audit_stats(self) -> RedactionAuditStats:
+        """Return cumulative Pass 1 and Pass 2 replacement counts for this job."""
+        return RedactionAuditStats(
+            pass1_hits=self._pass1_hits,
+            pass2_num_hits=self._pass2_num_hits,
+            pass2_email_hits=self._pass2_email_hits,
+            pass2_phone_hits=self._pass2_phone_hits,
+            pass2_addr_hits=self._pass2_addr_hits,
+        )
 
-        # Pass 2: unrecognized emails, phones, and account-like/ID numerals -> numbered tokens
+    def redact_text(self, text: str) -> str:
+        """Apply Pass 1 (known configured entities + privacy.yaml) then Pass 2 (unrecognized PII patterns)."""
+        out = text
+        # Pass 1: known entities & personal blocklist -> structured tokens
+        for pattern, token in self._known_replacements:
+            out, count = pattern.subn(token, out)
+            self._pass1_hits += count
+
+        # Pass 2: unrecognized emails, phones, addresses/STATE ZIP, and account-like/ID numerals -> numbered tokens
         def _sub_email(match: re.Match[str]) -> str:
+            self._pass2_email_hits += 1
             raw = match.group(0)
             key = raw.lower()
             tok = self._email_to_tok.get(key)
@@ -321,6 +467,7 @@ class JobRedactor:
             return tok
 
         def _sub_phone(match: re.Match[str]) -> str:
+            self._pass2_phone_hits += 1
             raw = match.group(0)
             key = re.sub(r"\D", "", raw)
             tok = self._phone_to_tok.get(key)
@@ -330,18 +477,35 @@ class JobRedactor:
                 self._tok_to_phone[tok] = raw
             return tok
 
-        def _sub_num(match: re.Match[str]) -> str:
+        def _sub_addr(match: re.Match[str]) -> str:
+            self._pass2_addr_hits += 1
             raw = match.group(0)
-            tok = self._num_to_tok.get(raw)
+            key = re.sub(r"\s+", " ", raw.strip()).lower()
+            tok = self._addr_to_tok.get(key)
+            if tok is None:
+                tok = f"ADDR_{len(self._tok_to_addr) + 1:02d}"
+                self._addr_to_tok[key] = tok
+                self._tok_to_addr[tok] = raw
+            return tok
+
+        def _sub_num(match: re.Match[str]) -> str:
+            self._pass2_num_hits += 1
+            raw = match.group(0)
+            key = raw.lower()
+            tok = self._num_to_tok.get(key)
             if tok is None:
                 tok = f"NUM_{len(self._num_to_tok) + 1:02d}"
-                self._num_to_tok[raw] = tok
+                self._num_to_tok[key] = tok
                 self._tok_to_num[tok] = raw
             return tok
 
         out = _EMAIL_RE.sub(_sub_email, out)
         out = _PHONE_RE.sub(_sub_phone, out)
+        out = _STREET_ADDR_RE.sub(_sub_addr, out)
+        out = _PO_BOX_RE.sub(_sub_addr, out)
+        out = _STATE_ZIP_RE.sub(_sub_addr, out)
         out = _MASKED_OR_LONG_NUM_RE.sub(_sub_num, out)
+        out = _CONTEXTUAL_LAST4_RE.sub(_sub_num, out)
         return out
 
     def build_map(self) -> RedactionMap:
@@ -362,6 +526,11 @@ class JobRedactor:
             event_titles=dict(self._tok_to_event_title),
             statements=dict(self._tok_to_stmt),
             reconcile_items=dict(self._reconcile_items),
+            addresses=dict(self._tok_to_addr),
+            employers=dict(self._tok_to_employer),
+            contacts=dict(self._tok_to_contact),
+            sensitive_terms=dict(self._tok_to_sensitive),
+            extra_identifiers=dict(self._tok_to_extra_id),
             emails=dict(self._tok_to_email),
             phones=dict(self._tok_to_phone),
             nums=dict(self._tok_to_num),
@@ -433,6 +602,16 @@ def detokenize_markdown(text: str, rmap: RedactionMap) -> str:
         replacements.append((tok, name))
     for tok, title in rmap.event_titles.items():
         replacements.append((tok, title))
+    for tok, addr in rmap.addresses.items():
+        replacements.append((tok, addr))
+    for tok, emp in rmap.employers.items():
+        replacements.append((tok, emp))
+    for tok, contact in rmap.contacts.items():
+        replacements.append((tok, contact))
+    for tok, term in rmap.sensitive_terms.items():
+        replacements.append((tok, term))
+    for tok, extra_id in rmap.extra_identifiers.items():
+        replacements.append((tok, extra_id))
     for tok, email in rmap.emails.items():
         replacements.append((tok, email))
     for tok, phone in rmap.phones.items():

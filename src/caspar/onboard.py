@@ -260,6 +260,7 @@ def export_onboard_job(
         job_type=AiJobType.ONBOARD_ACCOUNT,
         output_path=written,
         item_count=len(csv_inputs),
+        redaction_stats=redactor.audit_stats(),
     )
 
 

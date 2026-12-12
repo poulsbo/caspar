@@ -17,7 +17,7 @@ Smoke-testing on CPU-only hardware (Dell OptiPlex 7050, `i5-7500T`, 15 GiB RAM) 
 
 | Dimension | 1. Full Local Agent (`ZeroClaw`/`OpenCode`) | 2. Hybrid: Local CLI + `agy` (`Telemetry OFF`) + Raw Ollama Worker | 3. Primary: Local CLI + Redacted Outbox + `agy` (`Telemetry OFF`) |
 | :--- | :---: | :---: | :---: |
-| **PII Exposure Risk** | Lowest (zero cloud) | Low (`1-Redacted` Tier 2/3 in `agy`; Tier 0/1 on-device) | Low–Moderate (`1-Redacted` `outbox/` in Tier B `agy`; strengthened by [`TODO_PII.md`](TODO_PII.md) hardening) |
+| **PII Exposure Risk** | Lowest (zero cloud) | Low (`1-Redacted` Tier 2/3 in `agy`; Tier 0/1 on-device) | Low–Moderate (`1-Redacted` `outbox/` in Tier B `agy`; hardened via `config/privacy.yaml`, Pass 2 regexes, & pre-send audit) |
 | **Speed on Dell 7050 (CPU)** | Poor (30–60+ min/run) | Acceptable for unattended Tier 1 batch (5–15 min) | Fast (seconds–1 min) |
 | **Tier 1 Accuracy (`extract`/`categorize`)** | Untested / likely mixed | Testable via Section 3 oracle | High |
 | **Tier 2–3 Accuracy (`reconcile`/`onboard`)** | Weak | High (handled by `agy` on `outbox/`) | High |
@@ -106,4 +106,4 @@ After running the synthetic benchmark and local replay:
 
 - **Adopt Tier 0 PII-Leak Audit Gate:** Keep an opt-in local script calling raw Ollama (`think: false`) on `ai_jobs/outbox/<job_id>.md` before cloud `agy` handoff.
 - **Adopt Hybrid Tier 1 Worker (only if bars are met):** Route `categorize_batch` (and optionally `extract_statement`) through a thin raw-Ollama worker writing `ai_jobs/inbox/<job_id>.json` with a bounded `--dry-run` retry cap (e.g., `pass@2`), falling back to `agy` (`Enable Telemetry = OFF`) on retry exhaustion.
-- **Stay Purely on Primary Tier B Workflow:** If CPU models miss accuracy or runtime targets, stay on local CLI + deterministic redaction ([`PRIVACY.md`](PRIVACY.md), [`TODO_PII.md`](TODO_PII.md)) + `agy` (`Enable Telemetry = OFF`) + aggressive `config/rules.yaml` graduation.
+- **Stay Purely on Primary Tier B Workflow:** If CPU models miss accuracy or runtime targets, stay on local CLI + deterministic redaction (`config/privacy.yaml`, tightened Pass 2 regexes, and pre-send audit per [`PRIVACY.md`](PRIVACY.md)) + `agy` (`Enable Telemetry = OFF`) + aggressive `config/rules.yaml` graduation.
