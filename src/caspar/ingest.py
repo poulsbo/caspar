@@ -35,6 +35,7 @@ from caspar.parsers import (
 )
 from caspar.reconcile import (
     ReconciliationResult,
+    apply_transfer_pairs,
     build_dedup_fingerprints,
     check_continuity_warnings,
     compute_file_sha256,
@@ -49,7 +50,7 @@ from caspar.reconcile import (
     reconcile_statement,
     resolve_holding_unit_price,
 )
-from caspar.workspace import resolve_statement_file, resolve_statement_target
+from caspar.workspace import resolve_source_dir_root, resolve_statement_file, resolve_statement_target
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
     from decimal import Decimal
     from pathlib import Path
 
+    from caspar.models import ParsedHolding
     from caspar.storage import LedgerStore
 
 
@@ -93,6 +95,43 @@ class BuiltPairedStatement:
     warnings: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class BuiltStatementRecords:
+    """Ledger child records built deterministically from a ParsedStatement."""
+
+    balances: list[BalanceSnapshot]
+    holdings: list[HoldingSnapshot]
+    transactions: list[TransactionRecord]
+    deduped: int
+    rule_classified: int
+    uncategorized: int
+
+
+def _slice_transactions_to_period(
+    transactions: Sequence[ParsedTransaction],
+    summary: PdfSummaryAnchor,
+    *,
+    slice_to_period: bool,
+    filename: str,
+    warnings: list[str],
+) -> tuple[list[ParsedTransaction], list[ParsedTransaction]]:
+    if not slice_to_period:
+        return list(transactions), []
+    in_period: list[ParsedTransaction] = []
+    excluded: list[ParsedTransaction] = []
+    for txn in transactions:
+        if summary.period_start <= txn.posted_date <= summary.period_end:
+            in_period.append(txn)
+        else:
+            excluded.append(txn)
+    if excluded:
+        warnings.append(
+            f"Period slicing ({filename}): excluded {len(excluded)} transaction(s) "
+            f"outside [{summary.period_start}..{summary.period_end}]."
+        )
+    return in_period, excluded
+
+
 def build_paired_statement(
     *,
     statements_dir: Path,
@@ -115,12 +154,14 @@ def build_paired_statement(
     warnings: list[str] = []
     excluded_txns: list[ParsedTransaction] = []
     companion_files: list[CompanionFile] = []
+    txns: list[ParsedTransaction] = []
+    holdings: list[ParsedHolding] = []
 
-    # Case A: Brokerage Positions CSV (+ optional Activity CSV) + PDF
     if positions_csv_path is not None:
+        # Case A: Brokerage Positions CSV (+ optional Activity CSV) + PDF
         if positions_profile is None:
             raise CasparError("Positions CSV profile is required when positions_csv_path is supplied")
-        resolved_pos, pos_rel, _ = resolve_statement_file(
+        resolved_pos, source_file, _ = resolve_statement_file(
             positions_csv_path, statements_dir, expected_source_dir=expected_sdir
         )
         pos_parsed = parse_csv_statement(
@@ -128,11 +169,11 @@ def build_paired_statement(
             positions_profile,
             account,
             as_of_date=summary.period_end,
-            source_rel_path=pos_rel,
+            source_rel_path=source_file,
         )
+        source_format = SourceFormat.CSV_PDF_PAIR
         primary_sha = pos_parsed.file_sha256
         holdings = list(pos_parsed.holdings)
-        txns: list[ParsedTransaction] = []
 
         if activity_csv_path is not None:
             if activity_profile is None:
@@ -147,124 +188,63 @@ def build_paired_statement(
                 allow_empty=True,
                 source_rel_path=act_rel,
             )
-            if activity_profile.slice_to_period:
-                for txn in act_parsed.transactions:
-                    if summary.period_start <= txn.posted_date <= summary.period_end:
-                        txns.append(txn)
-                    else:
-                        excluded_txns.append(txn)
-                if excluded_txns:
-                    warnings.append(
-                        f"Period slicing ({resolved_act.name}): excluded {len(excluded_txns)} transaction(s) "
-                        f"outside [{summary.period_start}..{summary.period_end}]."
-                    )
-            else:
-                txns.extend(act_parsed.transactions)
+            txns, excluded_txns = _slice_transactions_to_period(
+                act_parsed.transactions,
+                summary,
+                slice_to_period=activity_profile.slice_to_period,
+                filename=resolved_act.name,
+                warnings=warnings,
+            )
             if resolved_act != resolved_pos:
-                companion_files.append(
-                    CompanionFile(
-                        path=act_rel,
-                        sha256=act_parsed.file_sha256,
-                    )
-                )
+                companion_files.append(CompanionFile(path=act_rel, sha256=act_parsed.file_sha256))
 
         companion_files.append(CompanionFile(path=pdf_rel, sha256=pdf_sha))
-
-        stmt = ParsedStatement(
-            account_id=account.account_id,
-            source_file=pos_rel,
-            source_format=SourceFormat.CSV_PDF_PAIR,
-            file_sha256=primary_sha,
-            companion_files=companion_files,
-            period_start=summary.period_start,
-            period_end=summary.period_end,
-            currency=summary.currency,
-            opening_balance=summary.opening_balance,
-            closing_balance=summary.closing_balance,
-            total_credits=summary.total_credits,
-            total_debits=summary.total_debits,
-            transactions=txns,
-            holdings=holdings,
-            provenance=provenance,
-        )
-        return BuiltPairedStatement(
-            statement=stmt,
-            excluded_boundary_txns=tuple(excluded_txns),
-            warnings=tuple(warnings),
-        )
-
-    # Case B: Banking / Credit Card Transactions CSV (or single Holdings CSV) + PDF
-    if csv_path is not None:
+    elif csv_path is not None:
+        # Case B: Banking / Credit Card Transactions CSV (or single Holdings CSV) + PDF
         if csv_profile is None:
             raise CasparError("CSV profile is required when csv_path is supplied")
-        resolved_csv, csv_rel, _ = resolve_statement_file(csv_path, statements_dir, expected_source_dir=expected_sdir)
-
+        resolved_csv, source_file, _ = resolve_statement_file(
+            csv_path, statements_dir, expected_source_dir=expected_sdir
+        )
+        source_format = SourceFormat.CSV_PDF_PAIR
         if csv_profile.kind == CsvProfileKind.HOLDINGS:
             parsed_csv = parse_csv_statement(
                 resolved_csv,
                 csv_profile,
                 account,
                 as_of_date=summary.period_end,
-                source_rel_path=csv_rel,
+                source_rel_path=source_file,
             )
-            txns_in_period: list[ParsedTransaction] = []
-            holdings_list = list(parsed_csv.holdings)
+            holdings = list(parsed_csv.holdings)
         else:
             parsed_csv = parse_csv_statement(
                 resolved_csv,
                 csv_profile,
                 account,
                 allow_empty=True,
-                source_rel_path=csv_rel,
+                source_rel_path=source_file,
             )
-            txns_in_period = []
-            if csv_profile.slice_to_period:
-                for txn in parsed_csv.transactions:
-                    if summary.period_start <= txn.posted_date <= summary.period_end:
-                        txns_in_period.append(txn)
-                    else:
-                        excluded_txns.append(txn)
-                if excluded_txns:
-                    warnings.append(
-                        f"Period slicing ({resolved_csv.name}): excluded {len(excluded_txns)} transaction(s) "
-                        f"outside [{summary.period_start}..{summary.period_end}]."
-                    )
-            else:
-                txns_in_period.extend(parsed_csv.transactions)
-            holdings_list = []
-
+            txns, excluded_txns = _slice_transactions_to_period(
+                parsed_csv.transactions,
+                summary,
+                slice_to_period=csv_profile.slice_to_period,
+                filename=resolved_csv.name,
+                warnings=warnings,
+            )
+        primary_sha = parsed_csv.file_sha256
         companion_files.append(CompanionFile(path=pdf_rel, sha256=pdf_sha))
+    else:
+        # Case C: Coarse PDF-only balance summary (e.g., spousal IRA or dormant account with no CSV)
+        source_file = pdf_rel
+        source_format = SourceFormat.PDF_AI
+        primary_sha = pdf_sha
 
-        stmt = ParsedStatement(
-            account_id=account.account_id,
-            source_file=csv_rel,
-            source_format=SourceFormat.CSV_PDF_PAIR,
-            file_sha256=parsed_csv.file_sha256,
-            companion_files=companion_files,
-            period_start=summary.period_start,
-            period_end=summary.period_end,
-            currency=summary.currency,
-            opening_balance=summary.opening_balance,
-            closing_balance=summary.closing_balance,
-            total_credits=summary.total_credits,
-            total_debits=summary.total_debits,
-            transactions=txns_in_period,
-            holdings=holdings_list,
-            provenance=provenance,
-        )
-        return BuiltPairedStatement(
-            statement=stmt,
-            excluded_boundary_txns=tuple(excluded_txns),
-            warnings=tuple(warnings),
-        )
-
-    # Case C: Coarse PDF-only balance summary (e.g., spousal IRA or dormant account with no CSV)
     stmt = ParsedStatement(
         account_id=account.account_id,
-        source_file=pdf_rel,
-        source_format=SourceFormat.PDF_AI,
-        file_sha256=pdf_sha,
-        companion_files=[],
+        source_file=source_file,
+        source_format=source_format,
+        file_sha256=primary_sha,
+        companion_files=companion_files,
         period_start=summary.period_start,
         period_end=summary.period_end,
         currency=summary.currency,
@@ -272,13 +252,13 @@ def build_paired_statement(
         closing_balance=summary.closing_balance,
         total_credits=summary.total_credits,
         total_debits=summary.total_debits,
-        transactions=[],
-        holdings=[],
+        transactions=txns,
+        holdings=holdings,
         provenance=provenance,
     )
     return BuiltPairedStatement(
         statement=stmt,
-        excluded_boundary_txns=(),
+        excluded_boundary_txns=tuple(excluded_txns),
         warnings=tuple(warnings),
     )
 
@@ -299,31 +279,25 @@ def validate_statement_for_commit(
     account = account_map[parsed.account_id]
 
     primary_is_pdf = parsed.source_format == SourceFormat.PDF_AI or parsed.source_file.lower().endswith(".pdf")
-    primary_period: date | None = None if primary_is_pdf else parsed.period_end
-    primary_key: tuple[str, str, date | None] = (parsed.account_id, parsed.file_sha256, primary_period)
-    if (seen_acct_shas is not None and primary_key in seen_acct_shas) or store.has_statement_sha256(
-        parsed.file_sha256, account_id=parsed.account_id, period_end=primary_period
-    ):
-        raise CasparError(
-            f"Duplicate statement rejected: {parsed.source_file!r} (sha256={parsed.file_sha256[:12]}...) "
-            f"has already been ingested for account {parsed.account_id!r}."
-        )
-    if seen_acct_shas is not None:
-        seen_acct_shas.add(primary_key)
-
-    for comp in parsed.companion_files:
-        comp_is_pdf = comp.path.lower().endswith(".pdf")
-        comp_period: date | None = None if comp_is_pdf else parsed.period_end
-        comp_key: tuple[str, str, date | None] = (parsed.account_id, comp.sha256, comp_period)
-        if (seen_acct_shas is not None and comp_key in seen_acct_shas) or store.has_statement_sha256(
-            comp.sha256, account_id=parsed.account_id, period_end=comp_period
+    files_to_check: list[tuple[str, str, bool, str]] = [
+        (parsed.source_file, parsed.file_sha256, primary_is_pdf, "statement"),
+        *(
+            (comp.path, comp.sha256, comp.path.lower().endswith(".pdf"), "companion file")
+            for comp in parsed.companion_files
+        ),
+    ]
+    for path_label, sha, is_pdf, kind_label in files_to_check:
+        period_key: date | None = None if is_pdf else parsed.period_end
+        dedup_key: tuple[str, str, date | None] = (parsed.account_id, sha, period_key)
+        if (seen_acct_shas is not None and dedup_key in seen_acct_shas) or store.has_statement_sha256(
+            sha, account_id=parsed.account_id, period_end=period_key
         ):
             raise CasparError(
-                f"Duplicate companion file rejected: {comp.path!r} (sha256={comp.sha256[:12]}...) "
+                f"Duplicate {kind_label} rejected: {path_label!r} (sha256={sha[:12]}...) "
                 f"has already been ingested for account {parsed.account_id!r}."
             )
         if seen_acct_shas is not None:
-            seen_acct_shas.add(comp_key)
+            seen_acct_shas.add(dedup_key)
 
     recon = reconcile_statement(
         parsed,
@@ -338,6 +312,117 @@ def validate_statement_for_commit(
             "Run `caspar export-ai reconcile` for AI-assisted diagnosis, or pass --accept-mismatch."
         )
     return account, recon
+
+
+def build_statement_records(
+    parsed: ParsedStatement,
+    statement_id: str,
+    account: Account,
+    config: WorkspaceConfig,
+    existing_fps: set[str],
+) -> BuiltStatementRecords:
+    """Build BalanceSnapshot, HoldingSnapshot, and rule-classified TransactionRecord lists for a statement."""
+    balances: list[BalanceSnapshot] = []
+    if parsed.closing_balance is not None:
+        balances.append(
+            BalanceSnapshot(
+                snapshot_id=make_snapshot_id(
+                    parsed.account_id,
+                    statement_id,
+                    parsed.period_end,
+                    BalanceSource.STATEMENT,
+                ),
+                account_id=parsed.account_id,
+                statement_id=statement_id,
+                as_of_date=parsed.period_end,
+                balance=parsed.closing_balance,
+                currency=parsed.currency,
+                source=BalanceSource.STATEMENT,
+            )
+        )
+
+    holdings: list[HoldingSnapshot] = []
+    sym_counts: dict[str, int] = {}
+    for hold in parsed.holdings:
+        unit_price, price_source = resolve_holding_unit_price(hold)
+        sym_up = hold.symbol.upper()
+        occ = sym_counts.get(sym_up, 0) + 1
+        sym_counts[sym_up] = occ
+        holdings.append(
+            HoldingSnapshot(
+                holding_id=make_holding_id(
+                    parsed.account_id,
+                    statement_id,
+                    parsed.period_end,
+                    sym_up,
+                    occ,
+                ),
+                account_id=parsed.account_id,
+                statement_id=statement_id,
+                as_of_date=parsed.period_end,
+                symbol=sym_up,
+                name=hold.name,
+                asset_class=hold.asset_class,
+                quantity=hold.quantity,
+                unit_price=unit_price,
+                price_source=price_source,
+                market_value=hold.market_value,
+                currency=hold.currency,
+            )
+        )
+
+    seen_fps = set(existing_fps)
+    fingerprints = build_dedup_fingerprints(parsed.account_id, parsed.transactions)
+    new_txns: list[TransactionRecord] = []
+    deduped = 0
+    rule_classified = 0
+    uncategorized = 0
+
+    for ptxn, fp in zip(parsed.transactions, fingerprints, strict=True):
+        if fp in seen_fps:
+            deduped += 1
+            continue
+        seen_fps.add(fp)
+        merchant = normalize_merchant(ptxn.normalized_merchant or ptxn.raw_description)
+        base_txn = TransactionRecord(
+            txn_id=make_txn_id(parsed.account_id, fp),
+            account_id=parsed.account_id,
+            statement_id=statement_id,
+            posted_date=ptxn.posted_date,
+            dedup_fingerprint=fp,
+            amount=ptxn.amount,
+            currency=ptxn.currency,
+            settled_usd_amount=ptxn.settled_usd_amount,
+            raw_description=ptxn.raw_description,
+            normalized_merchant=merchant,
+            card_member_hint=ptxn.card_member_hint,
+        )
+        rule_id, rule_cat, rule_members = match_rule_for_transaction(base_txn, account, config.rules.rules)
+        if ptxn.is_profile_transfer and rule_cat is None:
+            rule_cat = "internal_transfer"
+        is_transfer = ptxn.is_profile_transfer or rule_cat == "internal_transfer"
+        txn_rec = base_txn.model_copy(
+            update={
+                "rule_id": rule_id,
+                "auto_category_id": rule_cat,
+                "auto_member_ids": rule_members,
+                "is_internal_transfer": is_transfer,
+            }
+        )
+        if rule_cat is not None:
+            rule_classified += 1
+        else:
+            uncategorized += 1
+        new_txns.append(txn_rec)
+
+    return BuiltStatementRecords(
+        balances=balances,
+        holdings=holdings,
+        transactions=new_txns,
+        deduped=deduped,
+        rule_classified=rule_classified,
+        uncategorized=uncategorized,
+    )
 
 
 def commit_parsed_statement(
@@ -392,133 +477,38 @@ def commit_parsed_statement(
         ingested_at=now,
     )
 
-    balances: list[BalanceSnapshot] = []
-    if parsed.closing_balance is not None:
-        balances.append(
-            BalanceSnapshot(
-                snapshot_id=make_snapshot_id(
-                    parsed.account_id,
-                    statement_id,
-                    parsed.period_end,
-                    BalanceSource.STATEMENT,
-                ),
-                account_id=parsed.account_id,
-                statement_id=statement_id,
-                as_of_date=parsed.period_end,
-                balance=parsed.closing_balance,
-                currency=parsed.currency,
-                source=BalanceSource.STATEMENT,
-            )
-        )
+    records = build_statement_records(
+        parsed,
+        statement_id,
+        account,
+        config,
+        store.get_existing_fingerprints(parsed.account_id),
+    )
 
-    holdings: list[HoldingSnapshot] = []
-    sym_counts: dict[str, int] = {}
-    for hold in parsed.holdings:
-        unit_price, price_source = resolve_holding_unit_price(hold)
-        sym_up = hold.symbol.upper()
-        occ = sym_counts.get(sym_up, 0) + 1
-        sym_counts[sym_up] = occ
-        holdings.append(
-            HoldingSnapshot(
-                holding_id=make_holding_id(
-                    parsed.account_id,
-                    statement_id,
-                    parsed.period_end,
-                    sym_up,
-                    occ,
-                ),
-                account_id=parsed.account_id,
-                statement_id=statement_id,
-                as_of_date=parsed.period_end,
-                symbol=sym_up,
-                name=hold.name,
-                asset_class=hold.asset_class,
-                quantity=hold.quantity,
-                unit_price=unit_price,
-                price_source=price_source,
-                market_value=hold.market_value,
-                currency=hold.currency,
-            )
-        )
-
-    existing_fps = store.get_existing_fingerprints(parsed.account_id)
-    fingerprints = build_dedup_fingerprints(parsed.account_id, parsed.transactions)
-    new_txns: list[TransactionRecord] = []
-    deduped = 0
-    rule_classified = 0
-    uncategorized = 0
-
-    for ptxn, fp in zip(parsed.transactions, fingerprints, strict=True):
-        if fp in existing_fps:
-            deduped += 1
-            continue
-        existing_fps.add(fp)
-        merchant = normalize_merchant(ptxn.normalized_merchant or ptxn.raw_description)
-        base_txn = TransactionRecord(
-            txn_id=make_txn_id(parsed.account_id, fp),
-            account_id=parsed.account_id,
-            statement_id=statement_id,
-            posted_date=ptxn.posted_date,
-            dedup_fingerprint=fp,
-            amount=ptxn.amount,
-            currency=ptxn.currency,
-            settled_usd_amount=ptxn.settled_usd_amount,
-            raw_description=ptxn.raw_description,
-            normalized_merchant=merchant,
-            card_member_hint=ptxn.card_member_hint,
-        )
-        rule_id, rule_cat, rule_members = match_rule_for_transaction(base_txn, account, config.rules.rules)
-        if ptxn.is_profile_transfer and rule_cat is None:
-            rule_cat = "internal_transfer"
-        is_transfer = ptxn.is_profile_transfer or rule_cat == "internal_transfer"
-        txn_rec = base_txn.model_copy(
-            update={
-                "rule_id": rule_id,
-                "auto_category_id": rule_cat,
-                "auto_member_ids": rule_members,
-                "is_internal_transfer": is_transfer,
-            }
-        )
-        if rule_cat is not None:
-            rule_classified += 1
-        else:
-            uncategorized += 1
-        new_txns.append(txn_rec)
-
-    all_txns_for_transfers = [*store.get_transactions(), *new_txns]
+    all_txns_for_transfers = [*store.get_transactions(), *records.transactions]
     transfer_pairs = find_transfer_pairs(all_txns_for_transfers, config)
-    pair_lookup: dict[str, str] = {}
-    for txn_a, txn_b in transfer_pairs:
-        pair_lookup[txn_a] = txn_b
-        pair_lookup[txn_b] = txn_a
-    txns_post_transfer = [
-        t.model_copy(update={"is_internal_transfer": True, "transfer_pair_id": pair_lookup[t.txn_id]})
-        if t.txn_id in pair_lookup
-        else t
-        for t in all_txns_for_transfers
-    ]
+    txns_post_transfer = apply_transfer_pairs(all_txns_for_transfers, transfer_pairs)
     all_stmts_post = [*store.get_statements(), statement_rec]
     cc_links, cc_transfer_txns = reconcile_credit_card_payments(all_stmts_post, txns_post_transfer, config, now)
 
     if not dry_run:
         with store.transaction() as conn:
-            store.insert_statement_bundle(conn, statement_rec, balances, holdings, new_txns)
-            for txn_a, txn_b in transfer_pairs:
-                store.update_transaction_transfer(conn, txn_a, txn_b)
-                store.update_transaction_transfer(conn, txn_b, txn_a)
-            for tid in cc_transfer_txns:
-                store.mark_transaction_internal_transfer(conn, tid)
-            store.replace_statement_payment_links(conn, cc_links)
+            store.insert_statement_bundle(conn, statement_rec, records.balances, records.holdings, records.transactions)
+            store.persist_transfer_and_payment_links(conn, cc_links, cc_transfer_txns, transfer_pairs)
             if ai_job_id_to_commit is not None and ai_job_type is not None:
                 store.record_committed_ai_job(conn, ai_job_id_to_commit, ai_job_type, now)
 
-    primary_role = "pdf" if parsed.source_file.lower().endswith(".pdf") else "csv"
     logged_inputs: list[LoggedInputFile] = [
-        LoggedInputFile(role=primary_role, path=parsed.source_file, sha256=parsed.file_sha256),
+        LoggedInputFile(
+            role="pdf" if path.lower().endswith(".pdf") else "csv",
+            path=path,
+            sha256=sha,
+        )
+        for path, sha in [
+            (parsed.source_file, parsed.file_sha256),
+            *((comp.path, comp.sha256) for comp in parsed.companion_files),
+        ]
     ]
-    for comp in parsed.companion_files:
-        comp_role = "pdf" if comp.path.lower().endswith(".pdf") else "csv"
-        logged_inputs.append(LoggedInputFile(role=comp_role, path=comp.path, sha256=comp.sha256))
 
     return StatementCommitSummary(
         statement_id=statement_id,
@@ -526,12 +516,12 @@ def commit_parsed_statement(
         source_file=parsed.source_file,
         reconciliation_status=final_status,
         reconciliation_delta=recon.delta,
-        transactions_added=len(new_txns),
-        transactions_deduped=deduped,
-        holdings_added=len(holdings),
+        transactions_added=len(records.transactions),
+        transactions_deduped=records.deduped,
+        holdings_added=len(records.holdings),
         transfers_paired=len(transfer_pairs),
-        rule_classified=rule_classified,
-        uncategorized=uncategorized,
+        rule_classified=records.rule_classified,
+        uncategorized=records.uncategorized,
         warnings=tuple(warnings),
         logged_inputs=tuple(logged_inputs),
     )
@@ -772,21 +762,11 @@ def ingest_path(
 ) -> IngestRunSummary:
     """Ingest standalone deterministic CSV statements and detect paired CSV+PDF statements in statements_dir."""
     stmt_root = statements_dir.expanduser().resolve()
-    if target is not None:
-        scan_target = resolve_statement_target(target, stmt_root)
-    elif source_dir is not None:
-        cand = (stmt_root / source_dir).resolve()
-        if not cand.is_relative_to(stmt_root) or cand.parent != stmt_root or source_dir.startswith("."):
-            raise CasparError(
-                f"Invalid --source-dir {source_dir!r}: must be a top-level subdirectory inside {stmt_root}"
-            )
-        if not cand.is_dir():
-            raise CasparError(f"Source directory does not exist: {cand}")
-        scan_target = cand
-    else:
-        if not stmt_root.is_dir():
-            raise CasparError(f"Statements directory does not exist: {stmt_root}")
-        scan_target = stmt_root
+    scan_target = (
+        resolve_statement_target(target, stmt_root)
+        if target is not None
+        else resolve_source_dir_root(stmt_root, source_dir)
+    )
 
     acct_map = {a.account_id: a for a in config.accounts.accounts}
     if explicit_account_id is not None and explicit_account_id not in acct_map:
@@ -797,6 +777,30 @@ def ingest_path(
     staged_batches: list[list[ParsedStatement]] = []
     seen_acct_shas: set[tuple[str, str, date | None]] = set()
     target_acct_opt = acct_map[explicit_account_id] if explicit_account_id is not None else None
+
+    def _parse_csv_for_ingest(csv_file: Path, profile: CsvProfile, file_sdir: str, rel_p: str) -> list[ParsedStatement]:
+        if explicit_account_id is not None:
+            target_account = _resolve_paired_account(profile, explicit_account_id, acct_map)
+            _ensure_account_source_dir(target_account, file_sdir, rel_p)
+            return [
+                parse_csv_statement(
+                    csv_file,
+                    profile,
+                    target_account,
+                    as_of_date=as_of_date,
+                    source_rel_path=rel_p,
+                )
+            ]
+        parsed_items = parse_csv_statements(
+            csv_file,
+            profile,
+            config,
+            as_of_date=as_of_date,
+            source_rel_path=rel_p,
+        )
+        for parsed in parsed_items:
+            _ensure_account_source_dir(acct_map[parsed.account_id], file_sdir, rel_p)
+        return parsed_items
 
     if scan_target.is_file():
         resolved_file, rel_path, file_source_dir = resolve_statement_file(scan_target, stmt_root)
@@ -812,28 +816,7 @@ def ingest_path(
             file_source_dir=file_source_dir,
             accounts=config.accounts.accounts,
         )
-        if explicit_account_id is not None:
-            target_account = _resolve_paired_account(profile, explicit_account_id, acct_map)
-            _ensure_account_source_dir(target_account, file_source_dir, rel_path)
-            parsed_list = [
-                parse_csv_statement(
-                    resolved_file,
-                    profile,
-                    target_account,
-                    as_of_date=as_of_date,
-                    source_rel_path=rel_path,
-                )
-            ]
-        else:
-            parsed_list = parse_csv_statements(
-                resolved_file,
-                profile,
-                config,
-                as_of_date=as_of_date,
-                source_rel_path=rel_path,
-            )
-            for parsed in parsed_list:
-                _ensure_account_source_dir(acct_map[parsed.account_id], file_source_dir, rel_path)
+        parsed_list = _parse_csv_for_ingest(resolved_file, profile, file_source_dir, rel_path)
         for parsed in parsed_list:
             validate_statement_for_commit(
                 parsed,
@@ -904,28 +887,7 @@ def ingest_path(
                 accounts=config.accounts.accounts,
             )
             try:
-                if explicit_account_id is not None:
-                    target_account = _resolve_paired_account(profile, explicit_account_id, acct_map)
-                    _ensure_account_source_dir(target_account, file_source_dir, rel_path)
-                    parsed_list = [
-                        parse_csv_statement(
-                            file_path,
-                            profile,
-                            target_account,
-                            as_of_date=as_of_date,
-                            source_rel_path=rel_path,
-                        )
-                    ]
-                else:
-                    parsed_list = parse_csv_statements(
-                        file_path,
-                        profile,
-                        config,
-                        as_of_date=as_of_date,
-                        source_rel_path=rel_path,
-                    )
-                    for parsed in parsed_list:
-                        _ensure_account_source_dir(acct_map[parsed.account_id], file_source_dir, rel_path)
+                parsed_list = _parse_csv_for_ingest(file_path, profile, file_source_dir, rel_path)
             except CasparError as exc:
                 if already_paired_in_dir and "contained zero parseable transactions" in str(exc):
                     continue

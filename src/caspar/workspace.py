@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from decimal import Decimal
 from pathlib import Path
-from typing import Final, assert_type
+from typing import TYPE_CHECKING, Final, assert_type
 
 import yaml
 from pydantic import BaseModel
@@ -32,56 +32,25 @@ from caspar.models import (
     RulesConfig,
     UserPointerConfig,
     WorkspaceConfig,
+    write_text_atomic,
 )
 from caspar.ops_log import OPS_LOG_FILENAME, read_operation_log
 from caspar.reconcile import compute_file_sha256
 from caspar.storage import LedgerStore
 
+if TYPE_CHECKING:
+    from caspar.models import StatementRecord
+
 DEFAULT_CATEGORIES: Final[tuple[Category, ...]] = (
     Category(category_id="income", name="Income", kind=CategoryKind.INCOME, is_system_default=True),
     Category(category_id="housing", name="Housing", kind=CategoryKind.EXPENSE, is_system_default=True),
-    Category(
-        category_id="groceries",
-        name="Groceries",
-        kind=CategoryKind.EXPENSE,
-        is_system_default=True,
-    ),
-    Category(
-        category_id="dining",
-        name="Dining & Coffee",
-        kind=CategoryKind.EXPENSE,
-        is_system_default=True,
-    ),
-    Category(
-        category_id="utilities",
-        name="Utilities & Bills",
-        kind=CategoryKind.EXPENSE,
-        is_system_default=True,
-    ),
-    Category(
-        category_id="transportation",
-        name="Transportation",
-        kind=CategoryKind.EXPENSE,
-        is_system_default=True,
-    ),
-    Category(
-        category_id="healthcare",
-        name="Healthcare",
-        kind=CategoryKind.EXPENSE,
-        is_system_default=True,
-    ),
-    Category(
-        category_id="childcare",
-        name="Childcare & Education",
-        kind=CategoryKind.EXPENSE,
-        is_system_default=True,
-    ),
-    Category(
-        category_id="shopping",
-        name="Shopping",
-        kind=CategoryKind.EXPENSE,
-        is_system_default=True,
-    ),
+    Category(category_id="groceries", name="Groceries", kind=CategoryKind.EXPENSE, is_system_default=True),
+    Category(category_id="dining", name="Dining & Coffee", kind=CategoryKind.EXPENSE, is_system_default=True),
+    Category(category_id="utilities", name="Utilities & Bills", kind=CategoryKind.EXPENSE, is_system_default=True),
+    Category(category_id="transportation", name="Transportation", kind=CategoryKind.EXPENSE, is_system_default=True),
+    Category(category_id="healthcare", name="Healthcare", kind=CategoryKind.EXPENSE, is_system_default=True),
+    Category(category_id="childcare", name="Childcare & Education", kind=CategoryKind.EXPENSE, is_system_default=True),
+    Category(category_id="shopping", name="Shopping", kind=CategoryKind.EXPENSE, is_system_default=True),
     Category(category_id="travel", name="Travel", kind=CategoryKind.EXPENSE, is_system_default=True),
     Category(
         category_id="entertainment",
@@ -89,18 +58,8 @@ DEFAULT_CATEGORIES: Final[tuple[Category, ...]] = (
         kind=CategoryKind.EXPENSE,
         is_system_default=True,
     ),
-    Category(
-        category_id="giving",
-        name="Giving/Gifts",
-        kind=CategoryKind.EXPENSE,
-        is_system_default=True,
-    ),
-    Category(
-        category_id="uncategorized",
-        name="Uncategorized",
-        kind=CategoryKind.EXPENSE,
-        is_system_default=True,
-    ),
+    Category(category_id="giving", name="Giving/Gifts", kind=CategoryKind.EXPENSE, is_system_default=True),
+    Category(category_id="uncategorized", name="Uncategorized", kind=CategoryKind.EXPENSE, is_system_default=True),
     Category(
         category_id="investments_savings",
         name="Investments & Savings",
@@ -137,6 +96,11 @@ def load_user_pointer_config(config_file: Path) -> UserPointerConfig | None:
     return assert_type(parsed, UserPointerConfig)
 
 
+def _resolve_relative_to(raw: str, base_dir: Path) -> Path:
+    expanded = Path(raw.strip()).expanduser()
+    return expanded.resolve() if expanded.is_absolute() else (base_dir / expanded).resolve()
+
+
 def resolve_data_dir(cli_data_dir: str | None = None) -> Path:
     """Resolve workspace path strictly: --data-dir > CASPAR_DATA_DIR > ~/.config/caspar.yaml."""
     if cli_data_dir is not None and cli_data_dir.strip():
@@ -149,10 +113,7 @@ def resolve_data_dir(cli_data_dir: str | None = None) -> Path:
     cfg_file = user_config_path()
     pointer = load_user_pointer_config(cfg_file)
     if pointer is not None:
-        raw_path = Path(pointer.data_dir).expanduser()
-        if not raw_path.is_absolute():
-            raw_path = (cfg_file.parent / raw_path).resolve()
-        return raw_path.resolve()
+        return _resolve_relative_to(pointer.data_dir, cfg_file.parent)
 
     raise CasparUsageError(
         "No Caspar workspace configured. Run `caspar init <data-dir>` or set "
@@ -176,15 +137,32 @@ def resolve_statements_dir(
     cfg_file = user_config_path()
     pointer = load_user_pointer_config(cfg_file)
     if pointer is not None and pointer.statements_dir is not None and pointer.statements_dir.strip():
-        raw_ptr = Path(pointer.statements_dir.strip()).expanduser()
-        if not raw_ptr.is_absolute():
-            raw_ptr = (cfg_file.parent / raw_ptr).resolve()
-        return raw_ptr.resolve()
+        return _resolve_relative_to(pointer.statements_dir, cfg_file.parent)
 
-    raw_hh = Path(config.household.statements_dir.strip()).expanduser()
-    if not raw_hh.is_absolute():
-        raw_hh = (data_dir / raw_hh).resolve()
-    return raw_hh.resolve()
+    return _resolve_relative_to(config.household.statements_dir, data_dir)
+
+
+def _expand_in_statements_dir(raw_path: Path, stmt_root: Path) -> Path:
+    expanded = raw_path.expanduser()
+    if expanded.is_absolute():
+        return expanded.resolve()
+    rel_candidate = (stmt_root / expanded).resolve()
+    return rel_candidate if rel_candidate.exists() else expanded.resolve()
+
+
+def resolve_source_dir_root(statements_dir: Path, source_dir: str | None, *, require_root: bool = True) -> Path:
+    """Resolve statements_dir (or a validated top-level <source_dir> subdirectory inside it)."""
+    stmt_root = statements_dir.expanduser().resolve()
+    if require_root and not stmt_root.is_dir():
+        raise CasparError(f"Statements directory does not exist: {stmt_root}")
+    if source_dir is None:
+        return stmt_root
+    scan_root = (stmt_root / source_dir).resolve()
+    if not scan_root.is_relative_to(stmt_root) or scan_root.parent != stmt_root or source_dir.startswith("."):
+        raise CasparError(f"Invalid --source-dir {source_dir!r}: must be a top-level subdirectory inside {stmt_root}")
+    if not scan_root.is_dir():
+        raise CasparError(f"Source directory does not exist: {scan_root}")
+    return scan_root
 
 
 def resolve_statement_file(
@@ -195,12 +173,7 @@ def resolve_statement_file(
 ) -> tuple[Path, str, str]:
     """Validate that a statement file lives inside <statements_dir>/<source_dir>/ and return (abs, posix_rel, dir)."""
     stmt_root = statements_dir.expanduser().resolve()
-    expanded = raw_path.expanduser()
-    if expanded.is_absolute():
-        resolved = expanded.resolve()
-    else:
-        rel_candidate = (stmt_root / expanded).resolve()
-        resolved = rel_candidate if rel_candidate.exists() else expanded.resolve()
+    resolved = _expand_in_statements_dir(raw_path, stmt_root)
 
     if not resolved.exists():
         raise CasparError(f"Statement file not found: {resolved}")
@@ -230,12 +203,7 @@ def resolve_statement_file(
 def resolve_statement_target(raw_path: Path, statements_dir: Path) -> Path:
     """Resolve a file or directory target for ingest strictly inside statements_dir."""
     stmt_root = statements_dir.expanduser().resolve()
-    expanded = raw_path.expanduser()
-    if expanded.is_absolute():
-        resolved = expanded.resolve()
-    else:
-        rel_candidate = (stmt_root / expanded).resolve()
-        resolved = rel_candidate if rel_candidate.exists() else expanded.resolve()
+    resolved = _expand_in_statements_dir(raw_path, stmt_root)
 
     if not resolved.exists():
         raise CasparError(f"Ingest path does not exist: {resolved}")
@@ -247,6 +215,27 @@ def resolve_statement_target(raw_path: Path, statements_dir: Path) -> Path:
     if resolved.is_file():
         resolve_statement_file(resolved, stmt_root)
     return resolved
+
+
+def check_statement_files_integrity(stmt_root: Path, stmt: StatementRecord) -> list[tuple[str, str, str]]:
+    """Verify primary and companion files for a committed statement; return (kind_label, rel_path, reason) tuples."""
+    findings: list[tuple[str, str, str]] = []
+    files = [("source file", stmt.source_file, stmt.file_sha256)] + [
+        ("companion file", comp.path, comp.sha256) for comp in stmt.companion_files
+    ]
+    for kind, rel_p, expected_sha in files:
+        resolved_p = (stmt_root / rel_p).resolve()
+        if not resolved_p.is_relative_to(stmt_root):
+            findings.append((kind, rel_p, "escapes statements_dir"))
+        elif not resolved_p.is_file():
+            findings.append((kind, rel_p, "missing"))
+        else:
+            actual_sha = compute_file_sha256(resolved_p.read_bytes())
+            if actual_sha != expected_sha:
+                findings.append(
+                    (kind, rel_p, f"SHA-256 mismatch (expected {expected_sha[:12]}..., got {actual_sha[:12]}...)")
+                )
+    return findings
 
 
 def _read_yaml_raw(path: Path) -> object:
@@ -263,17 +252,9 @@ def _read_yaml_raw(path: Path) -> object:
 
 def write_yaml_atomic(path: Path, model: BaseModel) -> None:
     """Serialize a Pydantic model to clean UTF-8 YAML atomically."""
-    path.parent.mkdir(parents=True, exist_ok=True)
     dumped: object = model.model_dump(mode="json", exclude_none=True)
-    text = yaml.safe_dump(
-        dumped,
-        sort_keys=False,
-        allow_unicode=True,
-        default_flow_style=False,
-    )
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(text, encoding="utf-8")
-    tmp_path.replace(path)
+    text = yaml.safe_dump(dumped, sort_keys=False, allow_unicode=True, default_flow_style=False)
+    write_text_atomic(path, text)
 
 
 def _load_model[T: BaseModel](path: Path, model_cls: type[T]) -> T:
@@ -297,8 +278,7 @@ def init_workspace(
     root = data_dir.expanduser().resolve()
     pointer_stmt_dir: str | None = None
     if statements_dir is not None and statements_dir.strip():
-        raw_stmt = Path(statements_dir.strip()).expanduser()
-        resolved_stmt_dir = raw_stmt.resolve()
+        resolved_stmt_dir = Path(statements_dir.strip()).expanduser().resolve()
         if resolved_stmt_dir == root:
             raise CasparUsageError(
                 "statements_dir cannot be the same directory as data_dir; "
@@ -313,7 +293,7 @@ def init_workspace(
         hh_stmt_cfg = "statements"
         resolved_stmt_dir = (root / "statements").resolve()
 
-    subdirs = (
+    for subdir in (
         root / "config" / "csv_profiles",
         resolved_stmt_dir,
         root / "ledger",
@@ -322,8 +302,7 @@ def init_workspace(
         root / "ai_jobs" / "applied",
         root / "ai_jobs" / ".redaction_maps",
         root / "reports",
-    )
-    for subdir in subdirs:
+    ):
         subdir.mkdir(parents=True, exist_ok=True)
 
     created: list[Path] = []
@@ -339,14 +318,8 @@ def init_workspace(
             ),
         ),
         (root / "config" / "accounts.yaml", AccountsConfig(accounts=[])),
-        (
-            root / "config" / "assets_liabilities.yaml",
-            AssetsLiabilitiesConfig(assets=[], liabilities=[]),
-        ),
-        (
-            root / "config" / "categories.yaml",
-            CategoriesConfig(categories=list(DEFAULT_CATEGORIES)),
-        ),
+        (root / "config" / "assets_liabilities.yaml", AssetsLiabilitiesConfig(assets=[], liabilities=[])),
+        (root / "config" / "categories.yaml", CategoriesConfig(categories=list(DEFAULT_CATEGORIES))),
         (root / "config" / "rules.yaml", RulesConfig(rules=[])),
         (root / "config" / "overrides.yaml", OverridesConfig(overrides=[])),
         (root / "config" / "life_events.yaml", LifeEventsConfig(life_events=[])),
@@ -384,33 +357,22 @@ def load_workspace_config(data_dir: Path) -> WorkspaceConfig:
     if not cfg.is_dir():
         raise CasparUsageError(f"Not a Caspar workspace (missing config/ directory): {data_dir}")
 
-    household = _load_model(cfg / "household.yaml", HouseholdConfig)
-    accounts = _load_model(cfg / "accounts.yaml", AccountsConfig)
-    assets_liabilities = _load_model(cfg / "assets_liabilities.yaml", AssetsLiabilitiesConfig)
-    categories = _load_model(cfg / "categories.yaml", CategoriesConfig)
-    rules = _load_model(cfg / "rules.yaml", RulesConfig)
-    overrides = _load_model(cfg / "overrides.yaml", OverridesConfig)
-    life_events = _load_model(cfg / "life_events.yaml", LifeEventsConfig)
-    fx_rates = _load_model(cfg / "fx_rates.yaml", FxRatesConfig)
     privacy_path = cfg / "privacy.yaml"
-    privacy = _load_model(privacy_path, PrivacyConfig) if privacy_path.exists() else PrivacyConfig()
-
     profiles_dir = cfg / "csv_profiles"
-    profiles: list[CsvProfile] = []
-    if profiles_dir.is_dir():
-        for prof_path in sorted(profiles_dir.glob("*.yaml")):
-            profiles.append(_load_model(prof_path, CsvProfile))
+    profiles = (
+        [_load_model(p, CsvProfile) for p in sorted(profiles_dir.glob("*.yaml"))] if profiles_dir.is_dir() else []
+    )
 
     result = WorkspaceConfig(
-        household=household,
-        accounts=accounts,
-        assets_liabilities=assets_liabilities,
-        categories=categories,
-        rules=rules,
-        overrides=overrides,
-        life_events=life_events,
-        fx_rates=fx_rates,
-        privacy=privacy,
+        household=_load_model(cfg / "household.yaml", HouseholdConfig),
+        accounts=_load_model(cfg / "accounts.yaml", AccountsConfig),
+        assets_liabilities=_load_model(cfg / "assets_liabilities.yaml", AssetsLiabilitiesConfig),
+        categories=_load_model(cfg / "categories.yaml", CategoriesConfig),
+        rules=_load_model(cfg / "rules.yaml", RulesConfig),
+        overrides=_load_model(cfg / "overrides.yaml", OverridesConfig),
+        life_events=_load_model(cfg / "life_events.yaml", LifeEventsConfig),
+        fx_rates=_load_model(cfg / "fx_rates.yaml", FxRatesConfig),
+        privacy=_load_model(privacy_path, PrivacyConfig) if privacy_path.exists() else PrivacyConfig(),
         csv_profiles=profiles,
     )
     return assert_type(result, WorkspaceConfig)
@@ -447,14 +409,30 @@ def validate_workspace(data_dir: Path, *, cli_statements_dir: str | None = None)
         except CasparError as exc:
             errors.append(str(exc))
 
-    # Unique member IDs
+    member_ids, category_map, account_currencies, event_ids = _validate_config_refs(config, errors)
+
+    # SQLite ledger checks + cross-store referential integrity
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    if not store.db_path.exists():
+        errors.append(f"Missing ledger database: {store.db_path}")
+        return errors
+
+    errors.extend(store.check_integrity())
+    stmt_root = statements_dir.resolve() if statements_dir is not None and statements_dir.is_dir() else None
+    _validate_ledger_refs(config, store, stmt_root, member_ids, category_map, account_currencies, event_ids, errors)
+    return errors
+
+
+def _validate_config_refs(
+    config: WorkspaceConfig,
+    errors: list[str],
+) -> tuple[set[str], dict[str, Category], dict[str, str], set[str]]:
     member_ids: set[str] = set()
     for member in config.household.members:
         if member.member_id in member_ids:
             errors.append(f"config/household.yaml: duplicate member_id {member.member_id!r}")
         member_ids.add(member.member_id)
 
-    # Categories invariants
     category_map: dict[str, Category] = {}
     for cat in config.categories.categories:
         if cat.category_id in category_map:
@@ -464,13 +442,10 @@ def validate_workspace(data_dir: Path, *, cli_statements_dir: str | None = None)
         if req_cat not in category_map:
             errors.append(f"config/categories.yaml: missing required system category {req_cat!r}")
 
-    # Accounts invariants
-    account_ids: set[str] = set()
     account_currencies: dict[str, str] = {}
     for acct in config.accounts.accounts:
-        if acct.account_id in account_ids:
+        if acct.account_id in account_currencies:
             errors.append(f"config/accounts.yaml: duplicate account_id {acct.account_id!r}")
-        account_ids.add(acct.account_id)
         account_currencies[acct.account_id] = acct.currency
         for owner_id in acct.ownership:
             if owner_id not in member_ids:
@@ -481,33 +456,24 @@ def validate_workspace(data_dir: Path, *, cli_statements_dir: str | None = None)
                 f"{acct.default_member_attribution!r}"
             )
 
-    # Virtual Assets & Liabilities invariants
+    virtual_entries = (*config.assets_liabilities.assets, *config.assets_liabilities.liabilities)
     virtual_ids: set[str] = set()
-    for asset in config.assets_liabilities.assets:
-        if asset.entry_id in virtual_ids:
-            errors.append(f"config/assets_liabilities.yaml: duplicate virtual entry_id {asset.entry_id!r}")
-        virtual_ids.add(asset.entry_id)
-        for owner_id in asset.ownership:
+    for entry in virtual_entries:
+        if entry.entry_id in virtual_ids:
+            errors.append(f"config/assets_liabilities.yaml: duplicate virtual entry_id {entry.entry_id!r}")
+        virtual_ids.add(entry.entry_id)
+        for owner_id in entry.ownership:
             if owner_id not in member_ids:
-                errors.append(f"config/assets_liabilities.yaml ({asset.entry_id}): unknown owner {owner_id!r}")
-    for liab in config.assets_liabilities.liabilities:
-        if liab.entry_id in virtual_ids:
-            errors.append(f"config/assets_liabilities.yaml: duplicate virtual entry_id {liab.entry_id!r}")
-        virtual_ids.add(liab.entry_id)
-        for owner_id in liab.ownership:
-            if owner_id not in member_ids:
-                errors.append(f"config/assets_liabilities.yaml ({liab.entry_id}): unknown owner {owner_id!r}")
+                errors.append(f"config/assets_liabilities.yaml ({entry.entry_id}): unknown owner {owner_id!r}")
 
-    # CSV profile account references & duplicate profile_ids
     profile_ids: set[str] = set()
     for profile in config.csv_profiles:
         if profile.profile_id in profile_ids:
             errors.append(f"config/csv_profiles: duplicate profile_id {profile.profile_id!r}")
         profile_ids.add(profile.profile_id)
-        if profile.account_id is not None and profile.account_id not in account_ids:
+        if profile.account_id is not None and profile.account_id not in account_currencies:
             errors.append(f"config/csv_profiles/{profile.profile_id}.yaml: unknown account_id {profile.account_id!r}")
 
-    # Life events
     event_ids: set[str] = set()
     for ev in config.life_events.life_events:
         if ev.event_id in event_ids:
@@ -517,21 +483,15 @@ def validate_workspace(data_dir: Path, *, cli_statements_dir: str | None = None)
             if v_id not in virtual_ids:
                 errors.append(f"config/life_events.yaml ({ev.event_id}): unknown virtual_entry_id {v_id!r}")
         for a_id in ev.account_ids:
-            if a_id not in account_ids:
+            if a_id not in account_currencies:
                 errors.append(f"config/life_events.yaml ({ev.event_id}): unknown account_id {a_id!r}")
 
-    for asset in config.assets_liabilities.assets:
-        if asset.life_event_id is not None and asset.life_event_id not in event_ids:
+    for entry in virtual_entries:
+        if entry.life_event_id is not None and entry.life_event_id not in event_ids:
             errors.append(
-                f"config/assets_liabilities.yaml ({asset.entry_id}): unknown life_event_id {asset.life_event_id!r}"
-            )
-    for liab in config.assets_liabilities.liabilities:
-        if liab.life_event_id is not None and liab.life_event_id not in event_ids:
-            errors.append(
-                f"config/assets_liabilities.yaml ({liab.entry_id}): unknown life_event_id {liab.life_event_id!r}"
+                f"config/assets_liabilities.yaml ({entry.entry_id}): unknown life_event_id {entry.life_event_id!r}"
             )
 
-    # Rules
     rule_ids: set[str] = set()
     for rule in config.rules.rules:
         if rule.rule_id in rule_ids:
@@ -544,61 +504,33 @@ def validate_workspace(data_dir: Path, *, cli_statements_dir: str | None = None)
                 if m_id not in member_ids:
                     errors.append(f"config/rules.yaml ({rule.rule_id}): unknown member_id {m_id!r}")
 
-    # SQLite ledger checks + cross-store referential integrity
-    store = LedgerStore(data_dir / "ledger" / "caspar.db")
-    if not store.db_path.exists():
-        errors.append(f"Missing ledger database: {store.db_path}")
-        return errors
+    return member_ids, category_map, account_currencies, event_ids
 
-    errors.extend(store.check_integrity())
+
+def _validate_ledger_refs(
+    config: WorkspaceConfig,
+    store: LedgerStore,
+    stmt_root: Path | None,
+    member_ids: set[str],
+    category_map: dict[str, Category],
+    account_currencies: dict[str, str],
+    event_ids: set[str],
+    errors: list[str],
+) -> None:
     statements = store.get_statements()
     balances = store.get_balances()
     holdings = store.get_holdings()
     transactions = store.get_transactions()
 
-    stmt_root = statements_dir.resolve() if statements_dir is not None and statements_dir.is_dir() else None
     for stmt in statements:
-        if stmt.account_id not in account_ids:
+        if stmt.account_id not in account_currencies:
             errors.append(f"ledger/caspar.db (statement {stmt.statement_id}): unknown account_id {stmt.account_id!r}")
         if stmt_root is not None:
-            src_path = (stmt_root / stmt.source_file).resolve()
-            if not src_path.is_relative_to(stmt_root):
-                errors.append(
-                    f"ledger/caspar.db (statement {stmt.statement_id}): "
-                    f"source_file {stmt.source_file!r} escapes statements_dir"
-                )
-            elif not src_path.is_file():
-                errors.append(
-                    f"ledger/caspar.db (statement {stmt.statement_id}): missing source file {stmt.source_file!r}"
-                )
-            else:
-                actual_sha = compute_file_sha256(src_path.read_bytes())
-                if actual_sha != stmt.file_sha256:
-                    errors.append(
-                        f"ledger/caspar.db (statement {stmt.statement_id}): "
-                        f"SHA-256 mismatch for source file {stmt.source_file!r}"
-                    )
-            for comp in stmt.companion_files:
-                comp_path = (stmt_root / comp.path).resolve()
-                if not comp_path.is_relative_to(stmt_root):
-                    errors.append(
-                        f"ledger/caspar.db (statement {stmt.statement_id}): "
-                        f"companion file {comp.path!r} escapes statements_dir"
-                    )
-                elif not comp_path.is_file():
-                    errors.append(
-                        f"ledger/caspar.db (statement {stmt.statement_id}): missing companion file {comp.path!r}"
-                    )
-                else:
-                    comp_sha = compute_file_sha256(comp_path.read_bytes())
-                    if comp_sha != comp.sha256:
-                        errors.append(
-                            f"ledger/caspar.db (statement {stmt.statement_id}): "
-                            f"SHA-256 mismatch for companion file {comp.path!r}"
-                        )
+            for kind, rel_p, reason in check_statement_files_integrity(stmt_root, stmt):
+                errors.append(f"ledger/caspar.db (statement {stmt.statement_id}): {kind} {rel_p!r}: {reason}")
 
     for bal in balances:
-        if bal.account_id not in account_ids:
+        if bal.account_id not in account_currencies:
             errors.append(f"ledger/caspar.db (balance {bal.snapshot_id}): unknown account_id {bal.account_id!r}")
         elif bal.currency != account_currencies[bal.account_id]:
             errors.append(
@@ -607,19 +539,18 @@ def validate_workspace(data_dir: Path, *, cli_statements_dir: str | None = None)
             )
 
     for hold in holdings:
-        if hold.account_id not in account_ids:
+        if hold.account_id not in account_currencies:
             errors.append(f"ledger/caspar.db (holding {hold.holding_id}): unknown account_id {hold.account_id!r}")
 
     txn_map = {t.txn_id: t for t in transactions}
     for txn in transactions:
-        if txn.account_id not in account_ids:
+        if txn.account_id not in account_currencies:
             errors.append(f"ledger/caspar.db (txn {txn.txn_id}): unknown account_id {txn.account_id!r}")
         if txn.auto_category_id is not None and txn.auto_category_id not in category_map:
             errors.append(f"ledger/caspar.db (txn {txn.txn_id}): unknown auto_category_id {txn.auto_category_id!r}")
         if txn.ai_category_id is not None and txn.ai_category_id not in category_map:
             errors.append(f"ledger/caspar.db (txn {txn.txn_id}): unknown ai_category_id {txn.ai_category_id!r}")
 
-    # Overrides cross-store validation
     seen_override_txns: set[str] = set()
     for ov in config.overrides.overrides:
         if ov.txn_id in seen_override_txns:
@@ -647,7 +578,6 @@ def validate_workspace(data_dir: Path, *, cli_statements_dir: str | None = None)
                 f"config/overrides.yaml ({ov.txn_id}): unknown override_life_event_id {ov.override_life_event_id!r}"
             )
 
-    # Manual credit-card statement payment links cross-store validation
     account_types = {a.account_id: a.type for a in config.accounts.accounts}
     stmt_map = {s.statement_id: s for s in statements}
     seen_link_stmts: set[str] = set()
@@ -681,17 +611,20 @@ def validate_workspace(data_dir: Path, *, cli_statements_dir: str | None = None)
                     f"of the same transfer ({tid!r} and {txn_opt.transfer_pair_id!r})"
                 )
 
-    # Check non-USD FX coverage for existing snapshots/txns/virtual entries
-    non_usd_currencies: list[str] = []
-    for bal in balances:
-        if bal.currency != USD and bal.currency not in non_usd_currencies:
-            non_usd_currencies.append(bal.currency)
-    for asset in config.assets_liabilities.assets:
-        if asset.currency != USD and asset.valuations and asset.currency not in non_usd_currencies:
-            non_usd_currencies.append(asset.currency)
-    for liab in config.assets_liabilities.liabilities:
-        if liab.currency != USD and liab.valuations and liab.currency not in non_usd_currencies:
-            non_usd_currencies.append(liab.currency)
+    non_usd_currencies = list(
+        dict.fromkeys(
+            cur
+            for cur in (
+                *(b.currency for b in balances),
+                *(
+                    e.currency
+                    for e in (*config.assets_liabilities.assets, *config.assets_liabilities.liabilities)
+                    if e.valuations
+                ),
+            )
+            if cur != USD
+        )
+    )
     for cur_code in non_usd_currencies:
         has_pair = any(
             (r.from_currency == cur_code and r.to_currency == USD)
@@ -701,5 +634,3 @@ def validate_workspace(data_dir: Path, *, cli_statements_dir: str | None = None)
         if not has_pair:
             errors.append(f"config/fx_rates.yaml: missing USD FX rate pair for currency {cur_code!r}")
             break
-
-    return errors

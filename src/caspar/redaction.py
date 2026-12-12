@@ -11,13 +11,13 @@ from typing import TYPE_CHECKING, Final, Literal, assert_type
 
 from pydantic import Field
 
-from caspar.models import Account, CasparError, StrictModel, WorkspaceConfig, utc_now
+from caspar.models import Account, CasparError, StrictModel, WorkspaceConfig, utc_now, write_text_atomic
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
     from pathlib import Path
 
-    from caspar.models import AiJobType
+    from caspar.models import AiJobType, VirtualAssetEntry, VirtualLiabilityEntry
 
 SCHEMA_VERSION: Final[str] = "1.0"
 _JSON_FENCE_RE: Final[re.Pattern[str]] = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
@@ -70,12 +70,33 @@ _PO_BOX_RE: Final[re.Pattern[str]] = re.compile(
 _STATE_ZIP_RE: Final[re.Pattern[str]] = re.compile(rf"\b{_US_STATE_CODES}[ \t]+\d{{5}}(?:-\d{{4}})?\b(?!\.\d)")
 
 
+def _edge_anchors(first_char: str, last_char: str) -> tuple[str, str]:
+    start = r"\b" if (first_char.isalnum() or first_char == "_") else r"(?<!\w)"
+    end = r"\b" if (last_char.isalnum() or last_char == "_") else r"(?!\w)"
+    return start, end
+
+
 def _boundary_pattern(literal: str) -> str:
     """Wrap a literal regex with word boundaries on alphanumeric edges and non-word guards on punctuation edges."""
-    escaped = re.escape(literal)
-    start = r"\b" if (literal[0].isalnum() or literal[0] == "_") else r"(?<!\w)"
-    end = r"\b" if (literal[-1].isalnum() or literal[-1] == "_") else r"(?!\w)"
-    return f"{start}{escaped}{end}"
+    start, end = _edge_anchors(literal[0], literal[-1])
+    return f"{start}{re.escape(literal)}{end}"
+
+
+def _middle_name_pattern(full_name: str) -> str | None:
+    """Build a regex matching 'First [Middle/Initial] Last' when full_name has >= 2 whitespace-separated parts."""
+    parts = full_name.split()
+    if len(parts) < 2:
+        return None
+    start, end = _edge_anchors(parts[0][0], parts[-1][-1])
+    return rf"{start}{re.escape(parts[0])}(?:\s+[A-Za-z][A-Za-z'\-]*\.?)?\s+{re.escape(parts[-1])}{end}"
+
+
+def _flex_identifier_pattern(identifier: str) -> str | None:
+    """Build a separator-tolerant regex for identifiers with at least 6 non-separator characters."""
+    stripped = re.sub(r"[-\s]+", "", identifier)
+    if len(stripped) < 6:
+        return None
+    return r"[-\s]?".join(re.escape(ch) for ch in stripped)
 
 
 def _unique_sorted(entries: Sequence[str]) -> list[str]:
@@ -85,10 +106,8 @@ def _unique_sorted(entries: Sequence[str]) -> list[str]:
         cleaned = raw.strip()
         if not cleaned:
             continue
-        norm = cleaned.lower()
-        if norm not in by_norm:
-            by_norm[norm] = cleaned
-    return [by_norm[k] for k in sorted(by_norm.keys())]
+        by_norm.setdefault(cleaned.lower(), cleaned)
+    return [by_norm[k] for k in sorted(by_norm)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,9 +268,8 @@ class JobRedactor:
             self._tok_to_member[tok] = member.member_id
             self._tok_to_member_name[tok] = member.name
             raw_pairs.append((member.name, tok, True))
-            parts = member.name.split()
-            if len(parts) >= 2:
-                mid_pat = rf"\b{re.escape(parts[0])}(?:\s+[A-Za-z][A-Za-z'\-]*\.?)?\s+{re.escape(parts[-1])}\b"
+            mid_pat = _middle_name_pattern(member.name)
+            if mid_pat is not None:
                 regex_pairs.append((len(member.name) + 2, mid_pat, tok))
             if len(member.member_id) >= 3:
                 raw_pairs.append((member.member_id, tok, True))
@@ -265,35 +283,47 @@ class JobRedactor:
             self._account_to_tok[acct.account_id] = tok
             self._tok_to_account[tok] = acct.account_id
             self._tok_to_account_name[tok] = acct.name
-            raw_pairs.append((acct.name, tok, True))
-            raw_pairs.append((acct.institution, tok, True))
-            raw_pairs.append((acct.account_id, tok, True))
+            raw_pairs.extend(((acct.name, tok, True), (acct.institution, tok, True), (acct.account_id, tok, True)))
             for ident in acct.account_identifiers:
                 cleaned_id = ident.strip()
                 if cleaned_id:
                     raw_pairs.append((cleaned_id, tok, False))
-                    stripped_id = re.sub(r"[-\s]+", "", cleaned_id)
-                    if len(stripped_id) >= 6:
-                        flex_pat = r"[-\s]?".join(re.escape(ch) for ch in stripped_id)
+                    flex_pat = _flex_identifier_pattern(cleaned_id)
+                    if flex_pat is not None:
                         regex_pairs.append((len(cleaned_id) + 2, flex_pat, tok))
 
-        for idx, asset in enumerate(sorted(self._config.assets_liabilities.assets, key=lambda a: a.entry_id), start=1):
-            tok = f"ASSET_{idx:02d}"
-            self._asset_to_tok[asset.entry_id] = tok
-            self._tok_to_asset[tok] = asset.entry_id
-            self._tok_to_asset_name[tok] = asset.name
-            raw_pairs.append((asset.name, tok, True))
-            raw_pairs.append((asset.entry_id, tok, True))
-
-        for idx, liab in enumerate(
-            sorted(self._config.assets_liabilities.liabilities, key=lambda x: x.entry_id), start=1
-        ):
-            tok = f"LIABILITY_{idx:02d}"
-            self._liab_to_tok[liab.entry_id] = tok
-            self._tok_to_liab[tok] = liab.entry_id
-            self._tok_to_liab_name[tok] = liab.name
-            raw_pairs.append((liab.name, tok, True))
-            raw_pairs.append((liab.entry_id, tok, True))
+        virtual_specs: tuple[
+            tuple[
+                str,
+                Sequence[VirtualAssetEntry | VirtualLiabilityEntry],
+                dict[str, str],
+                dict[str, str],
+                dict[str, str],
+            ],
+            ...,
+        ] = (
+            (
+                "ASSET",
+                self._config.assets_liabilities.assets,
+                self._asset_to_tok,
+                self._tok_to_asset,
+                self._tok_to_asset_name,
+            ),
+            (
+                "LIABILITY",
+                self._config.assets_liabilities.liabilities,
+                self._liab_to_tok,
+                self._tok_to_liab,
+                self._tok_to_liab_name,
+            ),
+        )
+        for prefix, entries, fwd_map, rev_map, name_map in virtual_specs:
+            for idx, entry in enumerate(sorted(entries, key=lambda e: e.entry_id), start=1):
+                tok = f"{prefix}_{idx:02d}"
+                fwd_map[entry.entry_id] = tok
+                rev_map[tok] = entry.entry_id
+                name_map[tok] = entry.name
+                raw_pairs.extend(((entry.name, tok, True), (entry.entry_id, tok, True)))
 
         for idx, rule in enumerate(sorted(self._config.rules.rules, key=lambda r: r.rule_id), start=1):
             tok = f"RULE_{idx:03d}"
@@ -323,13 +353,8 @@ class JobRedactor:
             tok = f"PERSON_{idx:02d}"
             self._tok_to_contact[tok] = contact
             raw_pairs.append((contact, tok, True))
-            parts = contact.split()
-            if len(parts) >= 2:
-                start_anc = r"\b" if (parts[0][0].isalnum() or parts[0][0] == "_") else r"(?<!\w)"
-                end_anc = r"\b" if (parts[-1][-1].isalnum() or parts[-1][-1] == "_") else r"(?!\w)"
-                first_esc = re.escape(parts[0])
-                last_esc = re.escape(parts[-1])
-                mid_pat = rf"{start_anc}{first_esc}(?:\s+[A-Za-z][A-Za-z'\-]*\.?)?\s+{last_esc}{end_anc}"
+            mid_pat = _middle_name_pattern(contact)
+            if mid_pat is not None:
                 regex_pairs.append((len(contact) + 2, mid_pat, tok))
 
         for idx, term in enumerate(_unique_sorted(privacy.sensitive_terms), start=1):
@@ -341,9 +366,8 @@ class JobRedactor:
             tok = f"ID_{idx:02d}"
             self._tok_to_extra_id[tok] = extra_id
             raw_pairs.append((extra_id, tok, False))
-            stripped_extra = re.sub(r"[-\s]+", "", extra_id)
-            if len(stripped_extra) >= 6:
-                flex_pat = r"[-\s]?".join(re.escape(ch) for ch in stripped_extra)
+            flex_pat = _flex_identifier_pattern(extra_id)
+            if flex_pat is not None:
                 regex_pairs.append((len(extra_id) + 2, flex_pat, tok))
 
         # Deduplicate & sort longest-first so "Chase Sapphire Reserve" matches before "Chase"
@@ -367,35 +391,29 @@ class JobRedactor:
         compiled_entries.sort(key=lambda item: item[0], reverse=True)
         self._known_replacements = [(rx, tok) for _, rx, tok in compiled_entries]
 
+    @staticmethod
+    def _require_token(mapping: Mapping[str, str], key: str, label: str) -> str:
+        if key not in mapping:
+            raise CasparError(f"Unknown {label} for redaction: {key!r}")
+        return mapping[key]
+
     def member_token(self, member_id: str) -> str:
-        if member_id not in self._member_to_tok:
-            raise CasparError(f"Unknown member_id for redaction: {member_id!r}")
-        return self._member_to_tok[member_id]
+        return self._require_token(self._member_to_tok, member_id, "member_id")
 
     def account_token(self, account_id: str) -> str:
-        if account_id not in self._account_to_tok:
-            raise CasparError(f"Unknown account_id for redaction: {account_id!r}")
-        return self._account_to_tok[account_id]
+        return self._require_token(self._account_to_tok, account_id, "account_id")
 
     def asset_token(self, entry_id: str) -> str:
-        if entry_id not in self._asset_to_tok:
-            raise CasparError(f"Unknown virtual asset entry_id for redaction: {entry_id!r}")
-        return self._asset_to_tok[entry_id]
+        return self._require_token(self._asset_to_tok, entry_id, "virtual asset entry_id")
 
     def liability_token(self, entry_id: str) -> str:
-        if entry_id not in self._liab_to_tok:
-            raise CasparError(f"Unknown virtual liability entry_id for redaction: {entry_id!r}")
-        return self._liab_to_tok[entry_id]
+        return self._require_token(self._liab_to_tok, entry_id, "virtual liability entry_id")
 
     def rule_token(self, rule_id: str) -> str:
-        if rule_id not in self._rule_to_tok:
-            raise CasparError(f"Unknown rule_id for redaction: {rule_id!r}")
-        return self._rule_to_tok[rule_id]
+        return self._require_token(self._rule_to_tok, rule_id, "rule_id")
 
     def event_token(self, event_id: str) -> str:
-        if event_id not in self._event_to_tok:
-            raise CasparError(f"Unknown event_id for redaction: {event_id!r}")
-        return self._event_to_tok[event_id]
+        return self._require_token(self._event_to_tok, event_id, "event_id")
 
     def register_transaction(self, txn_id: str) -> str:
         existing = self._txn_to_tok.get(txn_id)
@@ -446,6 +464,21 @@ class JobRedactor:
             pass2_addr_hits=self._pass2_addr_hits,
         )
 
+    @staticmethod
+    def _alloc_pass2_token(
+        key: str,
+        raw: str,
+        fwd_map: dict[str, str],
+        rev_map: dict[str, str],
+        prefix: str,
+    ) -> str:
+        tok = fwd_map.get(key)
+        if tok is None:
+            tok = f"{prefix}_{len(rev_map) + 1:02d}"
+            fwd_map[key] = tok
+            rev_map[tok] = raw
+        return tok
+
     def redact_text(self, text: str) -> str:
         """Apply Pass 1 (known configured entities + privacy.yaml) then Pass 2 (unrecognized PII patterns)."""
         out = text
@@ -458,46 +491,23 @@ class JobRedactor:
         def _sub_email(match: re.Match[str]) -> str:
             self._pass2_email_hits += 1
             raw = match.group(0)
-            key = raw.lower()
-            tok = self._email_to_tok.get(key)
-            if tok is None:
-                tok = f"EMAIL_{len(self._email_to_tok) + 1:02d}"
-                self._email_to_tok[key] = tok
-                self._tok_to_email[tok] = raw
-            return tok
+            return self._alloc_pass2_token(raw.lower(), raw, self._email_to_tok, self._tok_to_email, "EMAIL")
 
         def _sub_phone(match: re.Match[str]) -> str:
             self._pass2_phone_hits += 1
             raw = match.group(0)
-            key = re.sub(r"\D", "", raw)
-            tok = self._phone_to_tok.get(key)
-            if tok is None:
-                tok = f"PHONE_{len(self._phone_to_tok) + 1:02d}"
-                self._phone_to_tok[key] = tok
-                self._tok_to_phone[tok] = raw
-            return tok
+            return self._alloc_pass2_token(re.sub(r"\D", "", raw), raw, self._phone_to_tok, self._tok_to_phone, "PHONE")
 
         def _sub_addr(match: re.Match[str]) -> str:
             self._pass2_addr_hits += 1
             raw = match.group(0)
             key = re.sub(r"\s+", " ", raw.strip()).lower()
-            tok = self._addr_to_tok.get(key)
-            if tok is None:
-                tok = f"ADDR_{len(self._tok_to_addr) + 1:02d}"
-                self._addr_to_tok[key] = tok
-                self._tok_to_addr[tok] = raw
-            return tok
+            return self._alloc_pass2_token(key, raw, self._addr_to_tok, self._tok_to_addr, "ADDR")
 
         def _sub_num(match: re.Match[str]) -> str:
             self._pass2_num_hits += 1
             raw = match.group(0)
-            key = raw.lower()
-            tok = self._num_to_tok.get(key)
-            if tok is None:
-                tok = f"NUM_{len(self._num_to_tok) + 1:02d}"
-                self._num_to_tok[key] = tok
-                self._tok_to_num[tok] = raw
-            return tok
+            return self._alloc_pass2_token(raw.lower(), raw, self._num_to_tok, self._tok_to_num, "NUM")
 
         out = _EMAIL_RE.sub(_sub_email, out)
         out = _PHONE_RE.sub(_sub_phone, out)
@@ -549,18 +559,12 @@ def redaction_map_path(data_dir: Path, job_id: str) -> Path:
 
 def save_redaction_map(data_dir: Path, redaction_map: RedactionMap) -> Path:
     path = redaction_map_path(data_dir, redaction_map.job_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         raise CasparError(
             f"Refusing to overwrite existing redaction map for job_id {redaction_map.job_id!r}; "
             "redaction maps must never be reused across jobs."
         )
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(
-        json.dumps(redaction_map.model_dump(mode="json"), indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
-    tmp.replace(path)
+    write_text_atomic(path, json.dumps(redaction_map.model_dump(mode="json"), indent=2, sort_keys=True))
     return path
 
 
@@ -568,13 +572,10 @@ def mark_redaction_map_applied(data_dir: Path, job_id: str) -> None:
     """Atomically mark a single-use redaction map as applied (used for config-only onboard jobs)."""
     rmap = load_redaction_map(data_dir, job_id)
     updated = rmap.model_copy(update={"applied": True})
-    path = redaction_map_path(data_dir, job_id)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(
+    write_text_atomic(
+        redaction_map_path(data_dir, job_id),
         json.dumps(updated.model_dump(mode="json"), indent=2, sort_keys=True),
-        encoding="utf-8",
     )
-    tmp.replace(path)
 
 
 def load_redaction_map(data_dir: Path, job_id: str) -> RedactionMap:
@@ -591,34 +592,22 @@ def load_redaction_map(data_dir: Path, job_id: str) -> RedactionMap:
 
 def detokenize_markdown(text: str, rmap: RedactionMap) -> str:
     """Resolve opaque tokens back to human-readable household names in imported narrative text."""
-    replacements: list[tuple[str, str]] = []
-    for tok, name in rmap.member_names.items():
-        replacements.append((tok, name))
-    for tok, name in rmap.account_names.items():
-        replacements.append((tok, name))
-    for tok, name in rmap.asset_names.items():
-        replacements.append((tok, name))
-    for tok, name in rmap.liability_names.items():
-        replacements.append((tok, name))
-    for tok, title in rmap.event_titles.items():
-        replacements.append((tok, title))
-    for tok, addr in rmap.addresses.items():
-        replacements.append((tok, addr))
-    for tok, emp in rmap.employers.items():
-        replacements.append((tok, emp))
-    for tok, contact in rmap.contacts.items():
-        replacements.append((tok, contact))
-    for tok, term in rmap.sensitive_terms.items():
-        replacements.append((tok, term))
-    for tok, extra_id in rmap.extra_identifiers.items():
-        replacements.append((tok, extra_id))
-    for tok, email in rmap.emails.items():
-        replacements.append((tok, email))
-    for tok, phone in rmap.phones.items():
-        replacements.append((tok, phone))
-    for tok, num in rmap.nums.items():
-        replacements.append((tok, num))
-
+    token_maps = (
+        rmap.member_names,
+        rmap.account_names,
+        rmap.asset_names,
+        rmap.liability_names,
+        rmap.event_titles,
+        rmap.addresses,
+        rmap.employers,
+        rmap.contacts,
+        rmap.sensitive_terms,
+        rmap.extra_identifiers,
+        rmap.emails,
+        rmap.phones,
+        rmap.nums,
+    )
+    replacements = [pair for mapping in token_maps for pair in mapping.items()]
     replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
     result = text
     for tok, real in replacements:
@@ -657,7 +646,6 @@ def write_ai_bundle(
     payload_obj: dict[str, object],
 ) -> Path:
     """Atomically write an offline AI job bundle in Markdown or ZIP format."""
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     schema_text = json.dumps(schema_obj, indent=2, sort_keys=True)
     payload_text = json.dumps(payload_obj, indent=2, sort_keys=True)
 
@@ -671,11 +659,10 @@ def write_ai_bundle(
             "## Redacted Input Payload\n\n"
             f"```json\n{payload_text}\n```\n"
         )
-        tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-        tmp.write_text(combined, encoding="utf-8")
-        tmp.replace(out_path)
+        write_text_atomic(out_path, combined)
         return out_path
 
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = out_path.with_suffix(".zip.tmp")
     with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("PROMPT.md", prompt_md)
@@ -683,6 +670,32 @@ def write_ai_bundle(
         zf.writestr("payload.json", payload_text)
     tmp_zip.replace(out_path)
     return out_path
+
+
+def finalize_ai_job_export(
+    data_dir: Path,
+    redactor: JobRedactor,
+    job_type: AiJobType,
+    bundle_format: Literal["zip", "md"],
+    prompt_md: str,
+    schema_obj: dict[str, object],
+    payload_obj: dict[str, object],
+    *,
+    item_count: int,
+    output_path: Path | None = None,
+) -> ExportedJobInfo:
+    """Persist the redaction map, write the outbox bundle atomically, and return ExportedJobInfo."""
+    save_redaction_map(data_dir, redactor.build_map())
+    ext = ".md" if bundle_format == "md" else ".zip"
+    dest = output_path if output_path is not None else (data_dir / "ai_jobs" / "outbox" / f"{redactor.job_id}{ext}")
+    written = write_ai_bundle(dest, bundle_format, prompt_md, schema_obj, payload_obj)
+    return ExportedJobInfo(
+        job_id=redactor.job_id,
+        job_type=job_type,
+        output_path=written,
+        item_count=item_count,
+        redaction_stats=redactor.audit_stats(),
+    )
 
 
 def extract_result_json(result_path: Path) -> dict[str, object]:

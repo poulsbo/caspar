@@ -31,11 +31,10 @@ from caspar.redaction import (
     JobRedactor,
     detokenize_markdown,
     extract_result_json,
+    finalize_ai_job_export,
     load_redaction_map,
     mark_redaction_map_applied,
     new_job_id,
-    save_redaction_map,
-    write_ai_bundle,
 )
 from caspar.workspace import resolve_statement_file, write_yaml_atomic
 
@@ -251,16 +250,16 @@ def export_onboard_job(
         "  7. **Privacy:** All PII and PDF text were redacted locally; no raw PDF is attached.\n"
     )
 
-    save_redaction_map(data_dir, redactor.build_map())
-    ext = ".md" if bundle_format == "md" else ".zip"
-    dest = output_path if output_path is not None else (data_dir / "ai_jobs" / "outbox" / f"{job_id}{ext}")
-    written = write_ai_bundle(dest, bundle_format, prompt, schema, payload)
-    return ExportedJobInfo(
-        job_id=job_id,
-        job_type=AiJobType.ONBOARD_ACCOUNT,
-        output_path=written,
+    return finalize_ai_job_export(
+        data_dir,
+        redactor,
+        AiJobType.ONBOARD_ACCOUNT,
+        bundle_format,
+        prompt,
+        schema,
+        payload,
         item_count=len(csv_inputs),
-        redaction_stats=redactor.audit_stats(),
+        output_path=output_path,
     )
 
 
@@ -277,46 +276,11 @@ def _proposal_to_csv_profile(
             f"Proposed CSV profile {prop.profile_id!r} specifies source_dir={prop.source_dir!r}, "
             f"which conflicts with account source_dir {source_dir!r}."
         )
-    patterns = [detokenize_markdown(p, rmap) for p in prop.filename_patterns]
-    return CsvProfile(
-        profile_id=prop.profile_id,
-        kind=prop.kind,
-        source_dir=source_dir,
-        account_id=None if prop.account_column is not None else account_id,
-        account_column=prop.account_column,
-        filename_patterns=patterns,
-        delimiter=prop.delimiter,
-        skip_rows=prop.skip_rows,
-        has_header=prop.has_header,
-        header_row_pattern=prop.header_row_pattern,
-        stop_at_blank_row=prop.stop_at_blank_row,
-        stop_row_pattern=prop.stop_row_pattern,
-        table_section=prop.table_section,
-        ignore_row_patterns=list(prop.ignore_row_patterns),
-        date_column=prop.date_column,
-        date_format=prop.date_format,
-        date_extract_regex=prop.date_extract_regex,
-        slice_to_period=prop.slice_to_period,
-        description_column=prop.description_column,
-        amount_column=prop.amount_column,
-        negate_amount=prop.negate_amount,
-        debit_column=prop.debit_column,
-        credit_column=prop.credit_column,
-        category_hint_column=prop.category_hint_column,
-        card_member_column=prop.card_member_column,
-        running_balance_column=prop.running_balance_column,
-        currency_column=prop.currency_column,
-        opening_balance_column=prop.opening_balance_column,
-        closing_balance_column=prop.closing_balance_column,
-        transfer_row_patterns=list(prop.transfer_row_patterns),
-        symbol_column=prop.symbol_column,
-        name_column=prop.name_column,
-        quantity_column=prop.quantity_column,
-        unit_price_column=prop.unit_price_column,
-        market_value_column=prop.market_value_column,
-        asset_class_column=prop.asset_class_column,
-        cash_row_patterns=list(prop.cash_row_patterns),
-    )
+    data = prop.model_dump(exclude={"csv_alias"})
+    data["source_dir"] = source_dir
+    data["account_id"] = None if prop.account_column is not None else account_id
+    data["filename_patterns"] = [detokenize_markdown(p, rmap) for p in prop.filename_patterns]
+    return CsvProfile.model_validate(data)
 
 
 def apply_onboard_job(

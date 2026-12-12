@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING, Final, Literal, assert_never, assert_type
+from typing import TYPE_CHECKING, Final, Literal, assert_type
 
 from caspar.models import (
     CC_PAYMENT_MAX_SUBSET,
@@ -33,6 +33,7 @@ from caspar.models import (
     TransactionOverride,
     TransactionRecord,
     WorkspaceConfig,
+    format_decimal,
 )
 
 if TYPE_CHECKING:
@@ -91,8 +92,7 @@ def make_statement_id(
 
 def make_txn_id(account_id: str, dedup_fingerprint: str) -> str:
     """Derive deterministic txn_id from account_id and dedup_fingerprint."""
-    raw = f"{account_id}|{dedup_fingerprint}"
-    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(f"{account_id}|{dedup_fingerprint}".encode()).hexdigest()
     return f"txn-{digest[:12]}"
 
 
@@ -130,8 +130,7 @@ def build_dedup_fingerprints(
     fingerprints: list[str] = []
     for txn in txns:
         merchant = normalize_merchant(txn.normalized_merchant or txn.raw_description).lower()
-        amt_str = format(txn.amount.normalize(), "f") if txn.amount != Decimal("0") else "0"
-        key = (account_id, txn.posted_date.isoformat(), amt_str, merchant)
+        key = (account_id, txn.posted_date.isoformat(), format_decimal(txn.amount), merchant)
         occ = occurrence_counts.get(key, 0) + 1
         occurrence_counts[key] = occ
         raw = f"{key[0]}|{key[1]}|{key[2]}|{key[3]}|{occ}"
@@ -515,36 +514,33 @@ def match_rule_for_transaction(
     haystack = f"{txn.normalized_merchant} {txn.raw_description}".lower()
 
     # 1. merchant_map / recurring_series (longest pattern, then most recently updated)
-    merchant_matches: list[MemoryRule] = []
-    for rule in active_rules:
-        if rule.rule_type in (RuleType.MERCHANT_MAP, RuleType.RECURRING_SERIES) and rule.pattern.lower() in haystack:
-            merchant_matches.append(rule)
-    best_merchant: MemoryRule | None = None
-    if merchant_matches:
-        merchant_matches.sort(key=lambda r: (len(r.pattern), r.updated_at), reverse=True)
-        best_merchant = merchant_matches[0]
+    best_merchant = max(
+        (
+            r
+            for r in active_rules
+            if r.rule_type in (RuleType.MERCHANT_MAP, RuleType.RECURRING_SERIES) and r.pattern.lower() in haystack
+        ),
+        key=lambda r: (len(r.pattern), r.updated_at),
+        default=None,
+    )
 
     # 2. card_member_hint (for member attribution)
     best_card: MemoryRule | None = None
     if txn.card_member_hint:
         hint_lower = txn.card_member_hint.lower()
-        card_matches = [
-            r for r in active_rules if r.rule_type == RuleType.CARD_MEMBER_HINT and r.pattern.lower() in hint_lower
-        ]
-        if card_matches:
-            card_matches.sort(key=lambda r: (len(r.pattern), r.updated_at), reverse=True)
-            best_card = card_matches[0]
+        best_card = max(
+            (r for r in active_rules if r.rule_type == RuleType.CARD_MEMBER_HINT and r.pattern.lower() in hint_lower),
+            key=lambda r: (len(r.pattern), r.updated_at),
+            default=None,
+        )
 
     # 3. account_default
-    acct_matches = [
-        r
-        for r in active_rules
-        if r.rule_type == RuleType.ACCOUNT_DEFAULT and r.pattern.lower() == account.account_id.lower()
-    ]
-    best_acct: MemoryRule | None = None
-    if acct_matches:
-        acct_matches.sort(key=lambda r: r.updated_at, reverse=True)
-        best_acct = acct_matches[0]
+    acct_id_lower = account.account_id.lower()
+    best_acct = max(
+        (r for r in active_rules if r.rule_type == RuleType.ACCOUNT_DEFAULT and r.pattern.lower() == acct_id_lower),
+        key=lambda r: r.updated_at,
+        default=None,
+    )
 
     chosen_rule_id: str | None = None
     category_id: str | None = None
@@ -556,17 +552,14 @@ def match_rule_for_transaction(
         member_ids = best_merchant.member_ids
     if member_ids is None and best_card is not None:
         member_ids = best_card.member_ids
-        if chosen_rule_id is None:
-            chosen_rule_id = best_card.rule_id
+        chosen_rule_id = chosen_rule_id or best_card.rule_id
     if best_acct is not None:
         if category_id is None and best_acct.category_id is not None:
             category_id = best_acct.category_id
-            if chosen_rule_id is None:
-                chosen_rule_id = best_acct.rule_id
+            chosen_rule_id = chosen_rule_id or best_acct.rule_id
         if member_ids is None and best_acct.member_ids is not None:
             member_ids = best_acct.member_ids
-            if chosen_rule_id is None:
-                chosen_rule_id = best_acct.rule_id
+            chosen_rule_id = chosen_rule_id or best_acct.rule_id
 
     return chosen_rule_id, category_id, member_ids
 
@@ -578,13 +571,11 @@ def resolve_effective_classification(
     life_event_by_txn: dict[str, str],
 ) -> EffectiveClassification:
     """Resolve effective category/member/flags under strict Override > Rule > AI > Fallback order."""
-    account_map = {a.account_id: a for a in config.accounts.accounts}
-    account = account_map[txn.account_id]
+    account = next(a for a in config.accounts.accounts if a.account_id == txn.account_id)
     override = overrides_by_txn.get(txn.txn_id)
 
     _, rule_cat, rule_members = match_rule_for_transaction(txn, account, config.rules.rules)
 
-    # Category & origin resolution
     if override is not None and override.override_category_id is not None:
         category_id = override.override_category_id
         origin = ClassificationOrigin.OVERRIDE
@@ -598,7 +589,6 @@ def resolve_effective_classification(
         category_id = "uncategorized"
         origin = ClassificationOrigin.UNCATEGORIZED
 
-    # Member attribution resolution
     resolved_members: Literal["shared"] | tuple[str, ...]
     if override is not None and override.override_member_ids is not None:
         resolved_members = "shared" if override.override_member_ids == "shared" else tuple(override.override_member_ids)
@@ -618,18 +608,6 @@ def resolve_effective_classification(
     )
     is_one_off = (override is not None and override.is_one_off_exception) or (life_event_id is not None)
     is_transfer = txn.is_internal_transfer or category_id == "internal_transfer"
-
-    # Exhaustiveness check on ClassificationOrigin
-    match origin:
-        case (
-            ClassificationOrigin.OVERRIDE
-            | ClassificationOrigin.RULE
-            | ClassificationOrigin.AI
-            | ClassificationOrigin.UNCATEGORIZED
-        ):
-            pass
-        case _ as unreachable:
-            assert_never(unreachable)
 
     return EffectiveClassification(
         category_id=category_id,
@@ -680,8 +658,7 @@ def find_transfer_pairs(
                 continue
             if usd_a * usd_b >= Decimal("0"):
                 continue
-            day_diff = abs((txn_a.posted_date - txn_b.posted_date).days)
-            if day_diff > TRANSFER_MAX_DAYS:
+            if abs((txn_a.posted_date - txn_b.posted_date).days) > TRANSFER_MAX_DAYS:
                 continue
             same_usd = txn_a.currency == USD and txn_b.currency == USD
             tol = Decimal("0.01") if same_usd else max(Decimal("0.05"), Decimal("0.005") * abs(usd_a))
@@ -694,13 +671,28 @@ def find_transfer_pairs(
     return pairs
 
 
+def apply_transfer_pairs(
+    transactions: Sequence[TransactionRecord],
+    transfer_pairs: Sequence[tuple[str, str]],
+) -> list[TransactionRecord]:
+    """Return transactions updated in memory with bidirectional transfer_pair_id links."""
+    if not transfer_pairs:
+        return list(transactions)
+    pair_lookup: dict[str, str] = {}
+    for txn_a, txn_b in transfer_pairs:
+        pair_lookup[txn_a] = txn_b
+        pair_lookup[txn_b] = txn_a
+    return [
+        t.model_copy(update={"is_internal_transfer": True, "transfer_pair_id": pair_lookup[t.txn_id]})
+        if t.txn_id in pair_lookup
+        else t
+        for t in transactions
+    ]
+
+
 def build_life_event_txn_index(config: WorkspaceConfig) -> dict[str, str]:
     """Map txn_id -> event_id from config/life_events.yaml."""
-    mapping: dict[str, str] = {}
-    for event in config.life_events.life_events:
-        for txn_id in event.linked_txn_ids:
-            mapping[txn_id] = event.event_id
-    return mapping
+    return {txn_id: event.event_id for event in config.life_events.life_events for txn_id in event.linked_txn_ids}
 
 
 _CC_PAYMENT_KEYWORDS: Final[tuple[str, ...]] = (
@@ -769,7 +761,6 @@ _CC_HINT_STOPWORDS: Final[frozenset[str]] = frozenset(
 FUNDING_ACCOUNT_TYPES: Final[frozenset[AccountType]] = frozenset(
     {AccountType.CHECKING, AccountType.SAVINGS, AccountType.BROKERAGE}
 )
-_FUNDING_ACCOUNT_TYPES: Final[frozenset[AccountType]] = FUNDING_ACCOUNT_TYPES
 
 
 def _clean_cc_haystack(text: str) -> str:
@@ -781,16 +772,13 @@ def _matches_cc_account(haystack: str, cc_account: Account) -> bool:
     clean_haystack = _clean_cc_haystack(haystack)
     acct_tokens = re.findall(r"[a-z0-9]{4,}", f"{cc_account.institution} {cc_account.name}".lower())
     for tok in acct_tokens:
-        if tok in _CC_HINT_STOPWORDS:
-            continue
-        if re.search(rf"\b{re.escape(tok)}\b", clean_haystack):
+        if tok not in _CC_HINT_STOPWORDS and re.search(rf"\b{re.escape(tok)}\b", clean_haystack):
             return True
     norm_haystack = re.sub(r"[^a-z0-9]", "", clean_haystack)
-    for ident in cc_account.account_identifiers:
-        norm_ident = re.sub(r"[^a-z0-9]", "", ident.lower())
-        if len(norm_ident) >= 4 and norm_ident in norm_haystack:
-            return True
-    return False
+    return any(
+        len(norm_ident := re.sub(r"[^a-z0-9]", "", ident.lower())) >= 4 and norm_ident in norm_haystack
+        for ident in cc_account.account_identifiers
+    )
 
 
 def _has_cc_payment_hint(txn: TransactionRecord, cc_account: Account) -> bool:
@@ -798,9 +786,7 @@ def _has_cc_payment_hint(txn: TransactionRecord, cc_account: Account) -> bool:
     if txn.is_internal_transfer or txn.auto_category_id == "internal_transfer":
         return True
     haystack = f"{_clean_cc_haystack(txn.normalized_merchant)} {_clean_cc_haystack(txn.raw_description)}"
-    if any(kw in haystack for kw in _CC_PAYMENT_KEYWORDS):
-        return True
-    return _matches_cc_account(haystack, cc_account)
+    return any(kw in haystack for kw in _CC_PAYMENT_KEYWORDS) or _matches_cc_account(haystack, cc_account)
 
 
 def detect_likely_cc_payment_targets(
@@ -914,6 +900,18 @@ def _find_unique_exact_subset(
     return None
 
 
+def _match_native_or_usd(
+    native_cands: Sequence[tuple[TransactionRecord, Decimal]],
+    usd_cands: Sequence[tuple[TransactionRecord, Decimal]],
+    due_native: Decimal,
+    due_usd: Decimal,
+) -> list[TransactionRecord] | None:
+    matched = _find_unique_exact_subset(native_cands, due_native, BANK_RECON_TOLERANCE) if native_cands else None
+    if matched is None and usd_cands:
+        matched = _find_unique_exact_subset(usd_cands, due_usd, max(Decimal("0.05"), Decimal("0.005") * due_usd))
+    return matched
+
+
 def reconcile_credit_card_payments(
     statements: Sequence[StatementRecord],
     transactions: Sequence[TransactionRecord],
@@ -948,6 +946,27 @@ def reconcile_credit_card_payments(
     manual_statement_ids: set[str] = set()
     used_txn_ids: set[str] = set()
 
+    def _record_link(
+        stmt_id: str,
+        txn: TransactionRecord,
+        source: StatementPaymentLinkSource,
+        notes: str | None,
+        linked_at: datetime,
+    ) -> None:
+        links.append(
+            StatementPaymentLinkRecord(
+                statement_id=stmt_id, txn_id=txn.txn_id, source=source, notes=notes, linked_at=linked_at
+            )
+        )
+        used_txn_ids.add(txn.txn_id)
+        if _can_mark_transfer(txn):
+            transfer_txn_ids.add(txn.txn_id)
+        if txn.transfer_pair_id is not None:
+            used_txn_ids.add(txn.transfer_pair_id)
+            paired = txn_map.get(txn.transfer_pair_id)
+            if paired is not None and _can_mark_transfer(paired):
+                transfer_txn_ids.add(paired.txn_id)
+
     # 1. Apply authoritative manual links from config/overrides.yaml
     for manual in config.overrides.statement_payment_links:
         if manual.statement_id not in stmt_map:
@@ -955,37 +974,24 @@ def reconcile_credit_card_payments(
         manual_statement_ids.add(manual.statement_id)
         for tid in manual.txn_ids:
             txn_opt = txn_map.get(tid)
-            if txn_opt is None:
-                continue
-            links.append(
-                StatementPaymentLinkRecord(
-                    statement_id=manual.statement_id,
-                    txn_id=tid,
-                    source=StatementPaymentLinkSource.MANUAL,
-                    notes=manual.notes,
-                    linked_at=manual.updated_at,
+            if txn_opt is not None:
+                _record_link(
+                    manual.statement_id, txn_opt, StatementPaymentLinkSource.MANUAL, manual.notes, manual.updated_at
                 )
-            )
-            used_txn_ids.add(tid)
-            if _can_mark_transfer(txn_opt):
-                transfer_txn_ids.add(tid)
-            if txn_opt.transfer_pair_id is not None:
-                used_txn_ids.add(txn_opt.transfer_pair_id)
-                paired = txn_map.get(txn_opt.transfer_pair_id)
-                if paired is not None and _can_mark_transfer(paired):
-                    transfer_txn_ids.add(paired.txn_id)
 
     # 2. Conservative deterministic auto-matching for unlinked credit-card statements with balance due (< 0)
-    cc_statements = [
-        s
-        for s in statements
-        if s.statement_id not in manual_statement_ids
-        and s.account_id in account_map
-        and account_map[s.account_id].type == AccountType.CREDIT_CARD
-        and s.closing_balance is not None
-        and s.closing_balance < Decimal("0")
-    ]
-    cc_statements.sort(key=lambda s: (s.period_end, s.statement_id))
+    cc_statements = sorted(
+        (
+            s
+            for s in statements
+            if s.statement_id not in manual_statement_ids
+            and s.account_id in account_map
+            and account_map[s.account_id].type == AccountType.CREDIT_CARD
+            and s.closing_balance is not None
+            and s.closing_balance < Decimal("0")
+        ),
+        key=lambda s: (s.period_end, s.statement_id),
+    )
 
     def _txn_amount_for_stmt(txn: TransactionRecord, target_stmt: StatementRecord) -> Decimal:
         if txn.currency == target_stmt.currency:
@@ -1004,14 +1010,7 @@ def reconcile_credit_card_payments(
         assert stmt.closing_balance is not None
         cc_account = account_map[stmt.account_id]
         due_native = abs(stmt.closing_balance)
-        due_usd = abs(
-            convert_to_usd(
-                stmt.closing_balance,
-                stmt.currency,
-                stmt.period_end,
-                config.fx_rates.fx_rates,
-            )
-        )
+        due_usd = abs(convert_to_usd(stmt.closing_balance, stmt.currency, stmt.period_end, config.fx_rates.fx_rates))
         win_start = stmt.period_end
         win_end = stmt.period_end + timedelta(days=CC_PAYMENT_WINDOW_DAYS)
 
@@ -1020,12 +1019,10 @@ def reconcile_credit_card_payments(
         tier1_usd: list[tuple[TransactionRecord, Decimal]] = []
         tier1_cc_dates: dict[str, date] = {}
         for txn in transactions:
-            if txn.txn_id in used_txn_ids or txn.amount >= Decimal("0"):
+            if txn.txn_id in used_txn_ids or txn.amount >= Decimal("0") or txn.transfer_pair_id is None:
                 continue
             acct = account_map.get(txn.account_id)
-            if acct is None or acct.type not in _FUNDING_ACCOUNT_TYPES:
-                continue
-            if txn.transfer_pair_id is None:
+            if acct is None or acct.type not in FUNDING_ACCOUNT_TYPES:
                 continue
             cc_leg = txn_map.get(txn.transfer_pair_id)
             if (
@@ -1036,22 +1033,14 @@ def reconcile_credit_card_payments(
                 or cc_leg.amount <= Decimal("0")
             ):
                 continue
-            in_window = (win_start <= cc_leg.posted_date <= win_end) or (win_start <= txn.posted_date <= win_end)
-            if not in_window:
+            if not ((win_start <= cc_leg.posted_date <= win_end) or (win_start <= txn.posted_date <= win_end)):
                 continue
             amt = _txn_amount_for_stmt(txn, stmt)
             tier1_cc_dates[txn.txn_id] = max(cc_leg.posted_date, txn.posted_date)
-            if txn.currency == stmt.currency:
-                tier1_native.append((txn, amt))
-            else:
-                tier1_usd.append((txn, amt))
+            (tier1_native if txn.currency == stmt.currency else tier1_usd).append((txn, amt))
 
-        matched: list[TransactionRecord] | None = None
+        matched = _match_native_or_usd(tier1_native, tier1_usd, due_native, due_usd)
         auto_notes: str | None = None
-        if tier1_native:
-            matched = _find_unique_exact_subset(tier1_native, due_native, BANK_RECON_TOLERANCE)
-        if matched is None and tier1_usd:
-            matched = _find_unique_exact_subset(tier1_usd, due_usd, max(Decimal("0.05"), Decimal("0.005") * due_usd))
 
         # Tier 1b: Refund-adjusted AutoPay (unique Tier 1 transfer-paired payment + post-close card credits == due)
         if matched is None and tier1_native:
@@ -1082,71 +1071,42 @@ def reconcile_credit_card_payments(
                 if txn.txn_id in used_txn_ids or txn.amount >= Decimal("0"):
                     continue
                 acct = account_map.get(txn.account_id)
-                if acct is None or acct.type not in _FUNDING_ACCOUNT_TYPES:
-                    continue
-                if not (win_start <= txn.posted_date <= win_end):
+                if (
+                    acct is None
+                    or acct.type not in FUNDING_ACCOUNT_TYPES
+                    or not (win_start <= txn.posted_date <= win_end)
+                ):
                     continue
                 if txn.transfer_pair_id is not None:
                     paired = txn_map.get(txn.transfer_pair_id)
                     if paired is not None and paired.account_id != stmt.account_id:
                         continue
-                if _has_explicit_non_transfer_classification(txn):
-                    continue
-                if not _has_cc_payment_hint(txn, cc_account):
+                if _has_explicit_non_transfer_classification(txn) or not _has_cc_payment_hint(txn, cc_account):
                     continue
                 amt = _txn_amount_for_stmt(txn, stmt)
-                if txn.currency == stmt.currency:
-                    tier2_native.append((txn, amt))
-                else:
-                    tier2_usd.append((txn, amt))
-
-            if tier2_native:
-                matched = _find_unique_exact_subset(tier2_native, due_native, BANK_RECON_TOLERANCE)
-            if matched is None and tier2_usd:
-                matched = _find_unique_exact_subset(
-                    tier2_usd, due_usd, max(Decimal("0.05"), Decimal("0.005") * due_usd)
-                )
+                (tier2_native if txn.currency == stmt.currency else tier2_usd).append((txn, amt))
+            matched = _match_native_or_usd(tier2_native, tier2_usd, due_native, due_usd)
 
         # Tier 3: Card-side positive payment inflows (when funding bank account is untracked)
         if matched is None:
-            tier3_native: list[tuple[TransactionRecord, Decimal]] = []
-            for txn in transactions:
-                if txn.txn_id in used_txn_ids or txn.amount <= Decimal("0"):
-                    continue
-                if txn.account_id != stmt.account_id or txn.statement_id == stmt.statement_id:
-                    continue
-                if txn.transfer_pair_id is not None:
-                    continue
-                if not (win_start < txn.posted_date <= win_end):
-                    continue
-                if _has_explicit_non_transfer_classification(txn):
-                    continue
-                if not _has_cc_payment_hint(txn, cc_account):
-                    continue
-                tier3_native.append((txn, abs(txn.amount)))
-
+            tier3_native = [
+                (txn, abs(txn.amount))
+                for txn in transactions
+                if txn.txn_id not in used_txn_ids
+                and txn.amount > Decimal("0")
+                and txn.account_id == stmt.account_id
+                and txn.statement_id != stmt.statement_id
+                and txn.transfer_pair_id is None
+                and win_start < txn.posted_date <= win_end
+                and not _has_explicit_non_transfer_classification(txn)
+                and _has_cc_payment_hint(txn, cc_account)
+            ]
             if tier3_native:
                 matched = _find_unique_exact_subset(tier3_native, due_native, BANK_RECON_TOLERANCE)
 
         if matched is not None:
             for txn in matched:
-                links.append(
-                    StatementPaymentLinkRecord(
-                        statement_id=stmt.statement_id,
-                        txn_id=txn.txn_id,
-                        source=StatementPaymentLinkSource.AUTO,
-                        notes=auto_notes,
-                        linked_at=now,
-                    )
-                )
-                used_txn_ids.add(txn.txn_id)
-                if _can_mark_transfer(txn):
-                    transfer_txn_ids.add(txn.txn_id)
-                if txn.transfer_pair_id is not None:
-                    used_txn_ids.add(txn.transfer_pair_id)
-                    paired = txn_map.get(txn.transfer_pair_id)
-                    if paired is not None and _can_mark_transfer(paired):
-                        transfer_txn_ids.add(paired.txn_id)
+                _record_link(stmt.statement_id, txn, StatementPaymentLinkSource.AUTO, auto_notes, now)
 
     links.sort(key=lambda item: (item.statement_id, item.txn_id))
     return links, transfer_txn_ids

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError as PydanticValidationError
 
 from caspar.ai_jobs import apply_reconcile_patches
-from caspar.ingest import build_paired_statement
+from caspar.ingest import build_paired_statement, build_statement_records
 from caspar.models import (
     MONTH_PATTERN,
     Account,
@@ -35,17 +35,11 @@ from caspar.models import (
 from caspar.parsers import match_csv_profile, match_dual_table_profiles, parse_csv_statement
 from caspar.pdf_text import extract_digital_pdf_text, verify_verbatim_grounding
 from caspar.reconcile import (
-    build_dedup_fingerprints,
+    apply_transfer_pairs,
     compute_file_sha256,
     find_transfer_pairs,
-    make_holding_id,
-    make_snapshot_id,
-    make_txn_id,
-    match_rule_for_transaction,
-    normalize_merchant,
     reconcile_credit_card_payments,
     reconcile_statement,
-    resolve_holding_unit_price,
 )
 from caspar.redaction import PairedInputRecord, RedactionMap, load_redaction_map
 from caspar.workspace import resolve_statement_file
@@ -86,6 +80,12 @@ class BacktestReport:
     cross_statement_diffs: tuple[str, ...] = ()
 
 
+def _require_profile(prof_map: dict[str, CsvProfile], profile_id: str, label: str = "CSV profile") -> CsvProfile:
+    if profile_id not in prof_map:
+        raise CasparError(f"{label} {profile_id!r} no longer exists in config/csv_profiles/")
+    return prof_map[profile_id]
+
+
 def _load_applied_extract_context(
     data_dir: Path,
     job_id: str,
@@ -107,11 +107,7 @@ def _load_applied_extract_context(
             if (
                 prec.account_id == stmt.account_id
                 and prec.pdf_path == pdf_rel
-                and (
-                    prec.csv_path == stmt.source_file
-                    or prec.positions_csv_path == stmt.source_file
-                    or prec.pdf_path == stmt.source_file
-                )
+                and stmt.source_file in (prec.csv_path, prec.positions_csv_path, prec.pdf_path)
             ):
                 pair_meta = prec
                 matched_pair_id = pid
@@ -132,15 +128,7 @@ def _load_applied_extract_context(
             for item in ext_res.statements:
                 acct_id = rmap.accounts.get(item.account_token)
                 if acct_id == stmt.account_id and (matched_pair_id is None or item.pair_id == matched_pair_id):
-                    summary_anchor = PdfSummaryAnchor(
-                        period_start=item.period_start,
-                        period_end=item.period_end,
-                        currency=item.currency,
-                        opening_balance=item.opening_balance,
-                        closing_balance=item.closing_balance,
-                        total_credits=item.total_credits,
-                        total_debits=item.total_debits,
-                    )
+                    summary_anchor = item
                     break
         except (OSError, json.JSONDecodeError, PydanticValidationError, CasparError):
             summary_anchor = None
@@ -191,9 +179,7 @@ def _reconstruct_base_statement(
 
     if base_prov.startswith("csv-profile:"):
         profile_id = base_prov.split(":", 1)[1]
-        if profile_id not in prof_map:
-            raise CasparError(f"CSV profile {profile_id!r} no longer exists in config/csv_profiles/")
-        profile = prof_map[profile_id]
+        profile = _require_profile(prof_map, profile_id)
         if profile.source_dir is not None and profile.source_dir != expected_sdir:
             raise CasparError(
                 f"CSV profile {profile_id!r} source_dir {profile.source_dir!r} conflicts with {expected_sdir!r}"
@@ -214,57 +200,57 @@ def _reconstruct_base_statement(
         )
         return parsed, ()
 
-    if base_prov.startswith("paired-ai:") or base_prov.startswith("paired-manual:"):
-        pdf_rel_candidates = [c.path for c in stmt.companion_files if c.path.lower().endswith(".pdf")]
-        if stmt.source_file.lower().endswith(".pdf"):
-            pdf_rel_candidates.append(stmt.source_file)
-        if not pdf_rel_candidates:
-            raise CasparError(f"Paired statement {stmt.statement_id!r} has no associated PDF path")
-        pdf_rel = pdf_rel_candidates[0]
-        pdf_abs, _, _ = resolve_statement_file(stmt_root / pdf_rel, stmt_root, expected_source_dir=expected_sdir)
+    if not (base_prov.startswith("paired-ai:") or base_prov.startswith("paired-manual:")):
+        raise CasparError(f"Unsupported statement provenance for backtest: {base_prov!r}")
 
-        anchor = PdfSummaryAnchor(
-            period_start=stmt.period_start,
-            period_end=stmt.period_end,
-            currency=stmt.currency,
-            opening_balance=stmt.opening_balance,
-            closing_balance=stmt.closing_balance,
-            total_credits=stmt.total_credits,
-            total_debits=stmt.total_debits,
+    pdf_rel_candidates = [c.path for c in stmt.companion_files if c.path.lower().endswith(".pdf")]
+    if stmt.source_file.lower().endswith(".pdf"):
+        pdf_rel_candidates.append(stmt.source_file)
+    if not pdf_rel_candidates:
+        raise CasparError(f"Paired statement {stmt.statement_id!r} has no associated PDF path")
+    pdf_rel = pdf_rel_candidates[0]
+    pdf_abs, _, _ = resolve_statement_file(stmt_root / pdf_rel, stmt_root, expected_source_dir=expected_sdir)
+
+    anchor = PdfSummaryAnchor(
+        period_start=stmt.period_start,
+        period_end=stmt.period_end,
+        currency=stmt.currency,
+        opening_balance=stmt.opening_balance,
+        closing_balance=stmt.closing_balance,
+        total_credits=stmt.total_credits,
+        total_debits=stmt.total_debits,
+    )
+    pair_meta: PairedInputRecord | None = None
+    if base_prov.startswith("paired-ai:"):
+        extract_job_id = base_prov.split(":", 1)[1]
+        pair_meta, loaded_anchor = _load_applied_extract_context(data_dir, extract_job_id, stmt, pdf_rel)
+        if loaded_anchor is not None:
+            anchor = loaded_anchor
+        pdf_ext = extract_digital_pdf_text(pdf_abs, summary_pages=2)
+        verify_verbatim_grounding(
+            pdf_ext.grounding_numbers,
+            pdf_ext.grounding_dates,
+            amounts=[
+                ("opening_balance", anchor.opening_balance),
+                ("closing_balance", anchor.closing_balance),
+                ("total_credits", anchor.total_credits),
+                ("total_debits", anchor.total_debits),
+            ],
+            dates=[
+                ("period_start", anchor.period_start),
+                ("period_end", anchor.period_end),
+            ],
+            source_label=pdf_abs.name,
         )
-        pair_meta: PairedInputRecord | None = None
-        if base_prov.startswith("paired-ai:"):
-            extract_job_id = base_prov.split(":", 1)[1]
-            pair_meta, loaded_anchor = _load_applied_extract_context(data_dir, extract_job_id, stmt, pdf_rel)
-            if loaded_anchor is not None:
-                anchor = loaded_anchor
-            pdf_ext = extract_digital_pdf_text(pdf_abs, summary_pages=2)
-            verify_verbatim_grounding(
-                pdf_ext.grounding_numbers,
-                pdf_ext.grounding_dates,
-                amounts=[
-                    ("opening_balance", anchor.opening_balance),
-                    ("closing_balance", anchor.closing_balance),
-                    ("total_credits", anchor.total_credits),
-                    ("total_debits", anchor.total_debits),
-                ],
-                dates=[
-                    ("period_start", anchor.period_start),
-                    ("period_end", anchor.period_end),
-                ],
-                source_label=pdf_abs.name,
-            )
 
-        if stmt.source_format == SourceFormat.PDF_AI:
-            built = build_paired_statement(
-                statements_dir=stmt_root,
-                account=account,
-                pdf_path=pdf_abs,
-                summary=anchor,
-                provenance=base_prov,
-            )
-            return built.statement, built.excluded_boundary_txns
+    csv_path: Path | None = None
+    csv_profile: CsvProfile | None = None
+    positions_csv_path: Path | None = None
+    positions_profile: CsvProfile | None = None
+    activity_csv_path: Path | None = None
+    activity_profile: CsvProfile | None = None
 
+    if stmt.source_format != SourceFormat.PDF_AI:
         non_pdf_comps = [c.path for c in stmt.companion_files if not c.path.lower().endswith(".pdf")]
         src_abs = stmt_root / stmt.source_file
 
@@ -272,82 +258,26 @@ def _reconstruct_base_statement(
             spec = base_prov.split(":", 1)[1]
             if "+" in spec:
                 pos_pid, act_pid = spec.split("+", 1)
-                if pos_pid not in prof_map:
-                    raise CasparError(f"Positions CSV profile {pos_pid!r} no longer exists in config/csv_profiles/")
-                if act_pid not in prof_map:
-                    raise CasparError(f"Activity CSV profile {act_pid!r} no longer exists in config/csv_profiles/")
-                act_rel = non_pdf_comps[0] if non_pdf_comps else stmt.source_file
-                built = build_paired_statement(
-                    statements_dir=stmt_root,
-                    account=account,
-                    pdf_path=pdf_abs,
-                    summary=anchor,
-                    provenance=base_prov,
-                    positions_csv_path=src_abs,
-                    positions_profile=prof_map[pos_pid],
-                    activity_csv_path=stmt_root / act_rel,
-                    activity_profile=prof_map[act_pid],
-                )
-                return built.statement, built.excluded_boundary_txns
-            if spec not in prof_map:
-                raise CasparError(f"CSV profile {spec!r} no longer exists in config/csv_profiles/")
-            built = build_paired_statement(
-                statements_dir=stmt_root,
-                account=account,
-                pdf_path=pdf_abs,
-                summary=anchor,
-                provenance=base_prov,
-                csv_path=src_abs,
-                csv_profile=prof_map[spec],
-            )
-            return built.statement, built.excluded_boundary_txns
-
-        # paired-ai CSV resolution using archived redaction map profiles or deterministic match fallback
-        if pair_meta is not None and pair_meta.positions_profile_id is not None:
-            pos_pid = pair_meta.positions_profile_id
-            if pos_pid not in prof_map:
-                raise CasparError(f"Positions CSV profile {pos_pid!r} no longer exists in config/csv_profiles/")
-            act_prof: CsvProfile | None = None
-            act_path: Path | None = None
+                positions_csv_path = src_abs
+                positions_profile = _require_profile(prof_map, pos_pid, "Positions CSV profile")
+                activity_csv_path = stmt_root / (non_pdf_comps[0] if non_pdf_comps else stmt.source_file)
+                activity_profile = _require_profile(prof_map, act_pid, "Activity CSV profile")
+            else:
+                csv_path = src_abs
+                csv_profile = _require_profile(prof_map, spec)
+        elif pair_meta is not None and pair_meta.positions_profile_id is not None:
+            positions_csv_path = src_abs
+            positions_profile = _require_profile(prof_map, pair_meta.positions_profile_id, "Positions CSV profile")
             if pair_meta.activity_profile_id is not None:
-                if pair_meta.activity_profile_id not in prof_map:
-                    raise CasparError(
-                        f"Activity CSV profile {pair_meta.activity_profile_id!r} "
-                        "no longer exists in config/csv_profiles/"
-                    )
-                act_prof = prof_map[pair_meta.activity_profile_id]
+                activity_profile = _require_profile(prof_map, pair_meta.activity_profile_id, "Activity CSV profile")
                 act_rel = pair_meta.activity_csv_path or (non_pdf_comps[0] if non_pdf_comps else stmt.source_file)
-                act_path = stmt_root / act_rel
-            built = build_paired_statement(
-                statements_dir=stmt_root,
-                account=account,
-                pdf_path=pdf_abs,
-                summary=anchor,
-                provenance=base_prov,
-                positions_csv_path=src_abs,
-                positions_profile=prof_map[pos_pid],
-                activity_csv_path=act_path,
-                activity_profile=act_prof,
-            )
-            return built.statement, built.excluded_boundary_txns
-
-        if pair_meta is not None and pair_meta.csv_profile_id is not None:
-            csv_pid = pair_meta.csv_profile_id
-            if csv_pid not in prof_map:
-                raise CasparError(f"CSV profile {csv_pid!r} no longer exists in config/csv_profiles/")
-            built = build_paired_statement(
-                statements_dir=stmt_root,
-                account=account,
-                pdf_path=pdf_abs,
-                summary=anchor,
-                provenance=base_prov,
-                csv_path=src_abs,
-                csv_profile=prof_map[csv_pid],
-            )
-            return built.statement, built.excluded_boundary_txns
-
-        if non_pdf_comps:
-            pos_prof = match_csv_profile(
+                activity_csv_path = stmt_root / act_rel
+        elif pair_meta is not None and pair_meta.csv_profile_id is not None:
+            csv_path = src_abs
+            csv_profile = _require_profile(prof_map, pair_meta.csv_profile_id)
+        elif non_pdf_comps:
+            positions_csv_path = src_abs
+            positions_profile = match_csv_profile(
                 src_abs,
                 config.csv_profiles,
                 required_kind=CsvProfileKind.HOLDINGS,
@@ -355,69 +285,51 @@ def _reconstruct_base_statement(
                 file_source_dir=expected_sdir,
                 accounts=config.accounts.accounts,
             )
-            act_path = stmt_root / non_pdf_comps[0]
-            act_prof = match_csv_profile(
-                act_path,
+            activity_csv_path = stmt_root / non_pdf_comps[0]
+            activity_profile = match_csv_profile(
+                activity_csv_path,
                 config.csv_profiles,
                 required_kind=CsvProfileKind.TRANSACTIONS,
                 target_account=account,
                 file_source_dir=expected_sdir,
                 accounts=config.accounts.accounts,
             )
-            built = build_paired_statement(
-                statements_dir=stmt_root,
-                account=account,
-                pdf_path=pdf_abs,
-                summary=anchor,
-                provenance=base_prov,
-                positions_csv_path=src_abs,
-                positions_profile=pos_prof,
-                activity_csv_path=act_path,
-                activity_profile=act_prof,
+        else:
+            dual_match = match_dual_table_profiles(
+                src_abs,
+                config.csv_profiles,
+                target_account=account,
+                file_source_dir=expected_sdir,
+                accounts=config.accounts.accounts,
             )
-            return built.statement, built.excluded_boundary_txns
+            if dual_match is not None:
+                positions_csv_path = src_abs
+                activity_csv_path = src_abs
+                positions_profile, activity_profile = dual_match
+            else:
+                csv_path = src_abs
+                csv_profile = match_csv_profile(
+                    src_abs,
+                    config.csv_profiles,
+                    target_account=account,
+                    file_source_dir=expected_sdir,
+                    accounts=config.accounts.accounts,
+                )
 
-        dual_match = match_dual_table_profiles(
-            src_abs,
-            config.csv_profiles,
-            target_account=account,
-            file_source_dir=expected_sdir,
-            accounts=config.accounts.accounts,
-        )
-        if dual_match is not None:
-            dual_pos, dual_act = dual_match
-            built = build_paired_statement(
-                statements_dir=stmt_root,
-                account=account,
-                pdf_path=pdf_abs,
-                summary=anchor,
-                provenance=base_prov,
-                positions_csv_path=src_abs,
-                positions_profile=dual_pos,
-                activity_csv_path=src_abs,
-                activity_profile=dual_act,
-            )
-            return built.statement, built.excluded_boundary_txns
-
-        matched_prof = match_csv_profile(
-            src_abs,
-            config.csv_profiles,
-            target_account=account,
-            file_source_dir=expected_sdir,
-            accounts=config.accounts.accounts,
-        )
-        built = build_paired_statement(
-            statements_dir=stmt_root,
-            account=account,
-            pdf_path=pdf_abs,
-            summary=anchor,
-            provenance=base_prov,
-            csv_path=src_abs,
-            csv_profile=matched_prof,
-        )
-        return built.statement, built.excluded_boundary_txns
-
-    raise CasparError(f"Unsupported statement provenance for backtest: {base_prov!r}")
+    built = build_paired_statement(
+        statements_dir=stmt_root,
+        account=account,
+        pdf_path=pdf_abs,
+        summary=anchor,
+        provenance=base_prov,
+        csv_path=csv_path,
+        csv_profile=csv_profile,
+        positions_csv_path=positions_csv_path,
+        positions_profile=positions_profile,
+        activity_csv_path=activity_csv_path,
+        activity_profile=activity_profile,
+    )
+    return built.statement, built.excluded_boundary_txns
 
 
 def run_backtest(
@@ -506,28 +418,20 @@ def run_backtest(
 
         try:
             expected_sdir = acct.resolved_source_dir()
-            src_abs, _, _ = resolve_statement_file(
-                stmt_root / stmt.source_file,
-                stmt_root,
-                expected_source_dir=expected_sdir,
-            )
-            actual_src_sha = compute_file_sha256(src_abs.read_bytes())
-            if actual_src_sha != stmt.file_sha256:
-                raise CasparError(
-                    f"Source file SHA-256 mismatch on {stmt.source_file!r}: "
-                    f"expected {stmt.file_sha256[:12]}..., got {actual_src_sha[:12]}..."
-                )
-            for comp in stmt.companion_files:
-                comp_abs, _, _ = resolve_statement_file(
-                    stmt_root / comp.path,
+            files_to_verify = [("Source file", stmt.source_file, stmt.file_sha256)] + [
+                ("Companion file", comp.path, comp.sha256) for comp in stmt.companion_files
+            ]
+            for file_label, rel_path, expected_sha in files_to_verify:
+                abs_path, _, _ = resolve_statement_file(
+                    stmt_root / rel_path,
                     stmt_root,
                     expected_source_dir=expected_sdir,
                 )
-                actual_comp_sha = compute_file_sha256(comp_abs.read_bytes())
-                if actual_comp_sha != comp.sha256:
+                actual_sha = compute_file_sha256(abs_path.read_bytes())
+                if actual_sha != expected_sha:
                     raise CasparError(
-                        f"Companion file SHA-256 mismatch on {comp.path!r}: "
-                        f"expected {comp.sha256[:12]}..., got {actual_comp_sha[:12]}..."
+                        f"{file_label} SHA-256 mismatch on {rel_path!r}: "
+                        f"expected {expected_sha[:12]}..., got {actual_sha[:12]}..."
                     )
 
             prov_parts = stmt.provenance.split("+reconcile:")
@@ -571,94 +475,15 @@ def run_backtest(
                     "provenance": base_prov,
                 }
             )
-            cur_bals: list[BalanceSnapshot] = []
-            if base_parsed.closing_balance is not None:
-                cur_bals.append(
-                    BalanceSnapshot(
-                        snapshot_id=make_snapshot_id(
-                            stmt.account_id,
-                            stmt.statement_id,
-                            base_parsed.period_end,
-                            BalanceSource.STATEMENT,
-                        ),
-                        account_id=stmt.account_id,
-                        statement_id=stmt.statement_id,
-                        as_of_date=base_parsed.period_end,
-                        balance=base_parsed.closing_balance,
-                        currency=base_parsed.currency,
-                        source=BalanceSource.STATEMENT,
-                    )
-                )
-
-            cur_holdings: list[HoldingSnapshot] = []
-            sym_counts: dict[str, int] = {}
-            for phold in base_parsed.holdings:
-                u_price, p_src = resolve_holding_unit_price(phold)
-                sym_up = phold.symbol.upper()
-                occ = sym_counts.get(sym_up, 0) + 1
-                sym_counts[sym_up] = occ
-                cur_holdings.append(
-                    HoldingSnapshot(
-                        holding_id=make_holding_id(
-                            stmt.account_id,
-                            stmt.statement_id,
-                            base_parsed.period_end,
-                            sym_up,
-                            occ,
-                        ),
-                        account_id=stmt.account_id,
-                        statement_id=stmt.statement_id,
-                        as_of_date=base_parsed.period_end,
-                        symbol=sym_up,
-                        name=phold.name,
-                        asset_class=phold.asset_class,
-                        quantity=phold.quantity,
-                        unit_price=u_price,
-                        price_source=p_src,
-                        market_value=phold.market_value,
-                        currency=phold.currency,
-                    )
-                )
-
             other_stmt_fps = {
                 t.dedup_fingerprint
                 for t in all_stored_txns
                 if t.account_id == stmt.account_id and t.statement_id != stmt.statement_id
             }
-            seen_in_stmt: set[str] = set()
-            base_fps = build_dedup_fingerprints(stmt.account_id, base_parsed.transactions)
-            cur_txns: list[TransactionRecord] = []
-            for ptxn, fp in zip(base_parsed.transactions, base_fps, strict=True):
-                if fp in other_stmt_fps or fp in seen_in_stmt:
-                    continue
-                seen_in_stmt.add(fp)
-                merchant = normalize_merchant(ptxn.normalized_merchant or ptxn.raw_description)
-                t_rec = TransactionRecord(
-                    txn_id=make_txn_id(stmt.account_id, fp),
-                    account_id=stmt.account_id,
-                    statement_id=stmt.statement_id,
-                    posted_date=ptxn.posted_date,
-                    dedup_fingerprint=fp,
-                    amount=ptxn.amount,
-                    currency=ptxn.currency,
-                    settled_usd_amount=ptxn.settled_usd_amount,
-                    raw_description=ptxn.raw_description,
-                    normalized_merchant=merchant,
-                    card_member_hint=ptxn.card_member_hint,
-                )
-                r_id, r_cat, r_mem = match_rule_for_transaction(t_rec, acct, config.rules.rules)
-                if ptxn.is_profile_transfer and r_cat is None:
-                    r_cat = "internal_transfer"
-                cur_txns.append(
-                    t_rec.model_copy(
-                        update={
-                            "rule_id": r_id,
-                            "auto_category_id": r_cat,
-                            "auto_member_ids": r_mem,
-                            "is_internal_transfer": ptxn.is_profile_transfer or r_cat == "internal_transfer",
-                        }
-                    )
-                )
+            built_records = build_statement_records(base_parsed, stmt.statement_id, acct, config, other_stmt_fps)
+            cur_bals = built_records.balances
+            cur_holdings = built_records.holdings
+            cur_txns = built_records.transactions
 
             for r_job_id in reconcile_job_ids:
                 rec_map_path = data_dir / "ai_jobs" / ".redaction_maps" / f"{r_job_id}.json"
@@ -804,16 +629,7 @@ def run_backtest(
                 sandbox_txns.append(rp_t.model_copy(update={"transfer_pair_id": None}))
 
         transfer_pairs = find_transfer_pairs(sandbox_txns, config)
-        pair_lookup: dict[str, str] = {}
-        for txn_a, txn_b in transfer_pairs:
-            pair_lookup[txn_a] = txn_b
-            pair_lookup[txn_b] = txn_a
-        sandbox_txns_paired = [
-            t.model_copy(update={"is_internal_transfer": True, "transfer_pair_id": pair_lookup[t.txn_id]})
-            if t.txn_id in pair_lookup
-            else t
-            for t in sandbox_txns
-        ]
+        sandbox_txns_paired = apply_transfer_pairs(sandbox_txns, transfer_pairs)
         cc_links, cc_transfer_txns = reconcile_credit_card_payments(
             sandbox_stmts, sandbox_txns_paired, config, utc_now()
         )

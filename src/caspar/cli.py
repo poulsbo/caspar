@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 import sys
 import uuid
+from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
+from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
 
 from caspar.ai_jobs import (
@@ -22,7 +24,7 @@ from caspar.ai_jobs import (
 )
 from caspar.analytics import compute_credit_card_payments
 from caspar.backtest import format_backtest_report, run_backtest
-from caspar.ingest import ingest_paired_manual, ingest_path
+from caspar.ingest import StatementCommitSummary, ingest_paired_manual, ingest_path
 from caspar.models import (
     USD,
     Account,
@@ -44,6 +46,7 @@ from caspar.models import (
     RulesConfig,
     RuleSource,
     RuleType,
+    StatementPaymentLinkRecord,
     TransactionOverride,
     ValuationRecord,
     ValuationSource,
@@ -51,6 +54,7 @@ from caspar.models import (
     VirtualAssetEntry,
     VirtualLiabilityCategory,
     VirtualLiabilityEntry,
+    WorkspaceConfig,
     utc_now,
 )
 from caspar.onboard import apply_onboard_job, export_onboard_job
@@ -74,6 +78,17 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from caspar.redaction import RedactionAuditStats
+
+
+@dataclass(frozen=True, slots=True)
+class _CliContext:
+    args: argparse.Namespace
+    raw_argv: list[str]
+    data_dir: Path
+    statements_dir: Path
+    config: WorkspaceConfig
+    store: LedgerStore
+    info: Callable[[str], None]
 
 
 def _parse_decimal_arg(raw: str, label: str) -> Decimal:
@@ -133,6 +148,54 @@ def _parse_bool_arg(raw: str) -> bool:
     if low == "false":
         return False
     raise CasparUsageError(f"Expected 'true' or 'false', got {raw!r}")
+
+
+def _opt_path(raw: object) -> Path | None:
+    return Path(str(raw)) if raw is not None else None
+
+
+def _add_paired_file_args(parser: argparse.ArgumentParser, *, pdf_required: bool = False) -> None:
+    parser.add_argument("--csv", dest="csv_path", default=None, help="Transactions (or single) CSV file")
+    parser.add_argument(
+        "--positions-csv",
+        dest="positions_csv_path",
+        default=None,
+        help="Brokerage positions/holdings CSV file",
+    )
+    parser.add_argument(
+        "--activity-csv",
+        dest="activity_csv_path",
+        default=None,
+        help="Optional brokerage activity/transactions CSV file",
+    )
+    parser.add_argument(
+        "--pdf",
+        dest="pdf_path",
+        required=pdf_required,
+        default=None,
+        help="Authoritative digital statement PDF",
+    )
+
+
+def _add_virtual_entry_parser(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    cmd_name: str,
+    account_label: str,
+    value_help: str,
+    category_choices: list[str],
+) -> None:
+    p_virt = sub.add_parser(cmd_name, help=f"Manage entries in built-in virtual {account_label} account")
+    v_sub = p_virt.add_subparsers(dest=f"{cmd_name}_cmd", required=True)
+    p_set = v_sub.add_parser("set", help=f"Add or append a dated valuation for a virtual {account_label} entry")
+    p_set.add_argument("entry_id", help=f"Virtual {cmd_name} entry slug")
+    p_set.add_argument("--value", required=True, help=value_help)
+    p_set.add_argument("--date", dest="as_of_date", required=True, help="YYYY-MM-DD valuation date")
+    p_set.add_argument("--name", default=None, help=f"Human-readable {cmd_name} name (required for new entries)")
+    p_set.add_argument("--category", default="other", choices=category_choices)
+    p_set.add_argument("--currency", default=USD, help="ISO-4217 currency code")
+    p_set.add_argument("--ownership", default=None, help="member_id=weight,... (required for new entries)")
+    p_set.add_argument("--life-event", default=None, help="Optional linked life_event_id")
+    p_set.add_argument("--notes", default=None, help="Optional valuation notes")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -252,20 +315,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional account identifier / last-4 digits (repeatable; redacted before AI export)",
     )
-    p_onb_start.add_argument("--csv", dest="csv_path", default=None, help="Transactions (or single) CSV file")
-    p_onb_start.add_argument(
-        "--positions-csv",
-        dest="positions_csv_path",
-        default=None,
-        help="Brokerage positions/holdings CSV file",
-    )
-    p_onb_start.add_argument(
-        "--activity-csv",
-        dest="activity_csv_path",
-        default=None,
-        help="Optional brokerage activity/transactions CSV file",
-    )
-    p_onb_start.add_argument("--pdf", dest="pdf_path", required=True, help="Authoritative digital statement PDF")
+    _add_paired_file_args(p_onb_start, pdf_required=True)
     p_onb_start.add_argument(
         "--format",
         dest="bundle_format",
@@ -286,20 +336,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Step 2: Prove CSV+PDF reconciliation & verbatim grounding, then save config YAML only",
     )
     p_onb_fin.add_argument("result_path", help="Path to AI result.json, .zip, or fenced-JSON .md/.txt")
-    p_onb_fin.add_argument("--csv", dest="csv_path", default=None, help="Same CSV passed to onboard start")
-    p_onb_fin.add_argument(
-        "--positions-csv",
-        dest="positions_csv_path",
-        default=None,
-        help="Same positions CSV passed to onboard start",
-    )
-    p_onb_fin.add_argument(
-        "--activity-csv",
-        dest="activity_csv_path",
-        default=None,
-        help="Same activity CSV passed to onboard start",
-    )
-    p_onb_fin.add_argument("--pdf", dest="pdf_path", required=True, help="Same PDF passed to onboard start")
+    _add_paired_file_args(p_onb_fin, pdf_required=True)
     p_onb_fin.add_argument("--dry-run", action="store_true", help="Verify reconciliation without writing YAML config")
     p_onb_fin.add_argument("--force", action="store_true", help="Allow overwriting existing profile/account config")
 
@@ -323,20 +360,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Target account_id for multi-account CSVs or PDF-only manual ingest",
     )
-    p_ing.add_argument("--pdf", dest="pdf_path", default=None, help="Zero-AI fast path: paired statement PDF")
-    p_ing.add_argument("--csv", dest="csv_path", default=None, help="Zero-AI fast path: paired CSV")
-    p_ing.add_argument(
-        "--positions-csv",
-        dest="positions_csv_path",
-        default=None,
-        help="Zero-AI fast path: brokerage positions CSV",
-    )
-    p_ing.add_argument(
-        "--activity-csv",
-        dest="activity_csv_path",
-        default=None,
-        help="Zero-AI fast path: brokerage activity CSV",
-    )
+    _add_paired_file_args(p_ing)
     p_ing.add_argument("--positions-profile", default=None, help="Explicit holdings CSV profile ID")
     p_ing.add_argument("--activity-profile", default=None, help="Explicit activity CSV profile ID")
     p_ing.add_argument("--period", default=None, help="Statement period YYYY-MM-DD..YYYY-MM-DD (paired fast path)")
@@ -379,20 +403,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Bundle format (zip or single-file md; defaults to md for extract, zip for others)",
     )
     p_exp.add_argument("--output", default=None, help="Explicit output path")
-    p_exp.add_argument("--csv", dest="csv_path", default=None, help="Explicit CSV for extract pair")
-    p_exp.add_argument(
-        "--positions-csv",
-        dest="positions_csv_path",
-        default=None,
-        help="Explicit brokerage positions CSV for extract pair",
-    )
-    p_exp.add_argument(
-        "--activity-csv",
-        dest="activity_csv_path",
-        default=None,
-        help="Explicit brokerage activity CSV for extract pair",
-    )
-    p_exp.add_argument("--pdf", dest="pdf_path", default=None, help="Explicit statement PDF for extract pair")
+    _add_paired_file_args(p_exp)
     p_exp.add_argument(
         "--account",
         dest="account_ids",
@@ -456,7 +467,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ov_set.add_argument("--life-event", default=None, help="Linked life event_id")
     p_ov_set.add_argument("--notes", default=None, help="Optional override notes")
 
-    # payment-link (credit card statement-to-payment settlement links)
+    # payment-link
     p_pl = sub.add_parser(
         "payment-link",
         help="Inspect or manually link payment transaction(s) to a credit card statement balance",
@@ -496,41 +507,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_r_tog.add_argument("--active", required=True, help="'true' or 'false'")
     r_sub.add_parser("list", help="List configured rules")
 
-    # asset (virtual Assets)
-    p_asset = sub.add_parser("asset", help="Manage entries in built-in virtual Assets account")
-    a_sub = p_asset.add_subparsers(dest="asset_cmd", required=True)
-    p_a_set = a_sub.add_parser("set", help="Add or append a dated valuation for a virtual Asset entry")
-    p_a_set.add_argument("entry_id", help="Virtual asset entry slug")
-    p_a_set.add_argument("--value", required=True, help="Non-negative valuation in native currency")
-    p_a_set.add_argument("--date", dest="as_of_date", required=True, help="YYYY-MM-DD valuation date")
-    p_a_set.add_argument("--name", default=None, help="Human-readable asset name (required for new entries)")
-    p_a_set.add_argument(
-        "--category",
-        default="other",
-        choices=[c.value for c in VirtualAssetCategory],
+    # asset & liability (virtual accounts)
+    _add_virtual_entry_parser(
+        sub, "asset", "Assets", "Non-negative valuation in native currency", [c.value for c in VirtualAssetCategory]
     )
-    p_a_set.add_argument("--currency", default=USD, help="ISO-4217 currency code")
-    p_a_set.add_argument("--ownership", default=None, help="member_id=weight,... (required for new entries)")
-    p_a_set.add_argument("--life-event", default=None, help="Optional linked life_event_id")
-    p_a_set.add_argument("--notes", default=None, help="Optional valuation notes")
-
-    # liability (virtual Liabilities)
-    p_liab = sub.add_parser("liability", help="Manage entries in built-in virtual Liabilities account")
-    l_sub = p_liab.add_subparsers(dest="liability_cmd", required=True)
-    p_l_set = l_sub.add_parser("set", help="Add or append a dated valuation for a virtual Liability entry")
-    p_l_set.add_argument("entry_id", help="Virtual liability entry slug")
-    p_l_set.add_argument("--value", required=True, help="Non-positive liability value (<= 0)")
-    p_l_set.add_argument("--date", dest="as_of_date", required=True, help="YYYY-MM-DD valuation date")
-    p_l_set.add_argument("--name", default=None, help="Human-readable liability name")
-    p_l_set.add_argument(
-        "--category",
-        default="other",
-        choices=[c.value for c in VirtualLiabilityCategory],
+    _add_virtual_entry_parser(
+        sub,
+        "liability",
+        "Liabilities",
+        "Non-positive liability value (<= 0)",
+        [c.value for c in VirtualLiabilityCategory],
     )
-    p_l_set.add_argument("--currency", default=USD, help="ISO-4217 currency code")
-    p_l_set.add_argument("--ownership", default=None, help="member_id=weight,... (required for new entries)")
-    p_l_set.add_argument("--life-event", default=None, help="Optional linked life_event_id")
-    p_l_set.add_argument("--notes", default=None, help="Optional valuation notes")
 
     # life-event
     p_le = sub.add_parser("life-event", help="Manage one-off life events")
@@ -565,6 +552,56 @@ def _config_input(data_dir: Path, rel_path: str) -> LoggedInputFile:
     )
 
 
+def _save_and_validate_config(
+    ctx: _CliContext,
+    rel_path: str,
+    updated_model: BaseModel,
+    rollback_model: BaseModel,
+    error_prefix: str,
+) -> None:
+    """Atomically save a config YAML, validate the full workspace, and roll back on any failure."""
+    dest = ctx.data_dir / rel_path
+    write_yaml_atomic(dest, updated_model)
+    issues = validate_workspace(ctx.data_dir, cli_statements_dir=ctx.args.statements_dir)
+    if issues:
+        write_yaml_atomic(dest, rollback_model)
+        raise CasparError(f"{error_prefix}:\n" + "\n".join(issues))
+
+
+def _refresh_cc_payment_links(
+    ctx: _CliContext,
+    updated_overrides: OverridesConfig,
+) -> tuple[WorkspaceConfig, list[StatementPaymentLinkRecord]]:
+    """Recompute and atomically persist credit-card statement payment links after override edits."""
+    refreshed_cfg = ctx.config.model_copy(update={"overrides": updated_overrides})
+    cc_links, cc_transfer_txns = reconcile_credit_card_payments(
+        ctx.store.get_statements(),
+        ctx.store.get_transactions(),
+        refreshed_cfg,
+        utc_now(),
+    )
+    with ctx.store.transaction() as conn:
+        ctx.store.persist_transfer_and_payment_links(conn, cc_links, cc_transfer_txns)
+    return refreshed_cfg, cc_links
+
+
+def _print_commit_summary(
+    item: StatementCommitSummary,
+    info_fn: Callable[[str], None],
+    *,
+    prefix: str,
+) -> None:
+    info_fn(
+        f"{prefix} {item.account_id} ({item.source_file}) -> {item.statement_id} "
+        f"[{item.reconciliation_status.value}, delta={item.reconciliation_delta}]: "
+        f"+{item.transactions_added} txns ({item.transactions_deduped} deduped), "
+        f"+{item.holdings_added} holdings, {item.transfers_paired} transfer pair(s), "
+        f"{item.rule_classified} rule-classified, {item.uncategorized} uncategorized"
+    )
+    for warn in item.warnings:
+        info_fn(f"  Warning: {warn}")
+
+
 def _emit_redaction_audit(stats: RedactionAuditStats, info_fn: Callable[[str], None]) -> int:
     """Print local-only Pass 1/Pass 2 redaction summary and return exit 3 on Pass 2 fallback hits."""
     info_fn(
@@ -586,6 +623,749 @@ def _emit_redaction_audit(stats: RedactionAuditStats, info_fn: Callable[[str], N
     return 0
 
 
+def _cmd_init(args: argparse.Namespace, raw_argv: list[str], info_fn: Callable[[str], None]) -> int:
+    init_target = Path(str(args.target_dir)).expanduser().resolve()
+    init_stmt_raw: str | None = (
+        str(args.init_statements_dir)
+        if args.init_statements_dir is not None
+        else (str(args.statements_dir) if args.statements_dir is not None else None)
+    )
+    created, skipped, wrote_cfg = init_workspace(
+        init_target,
+        statements_dir=init_stmt_raw,
+        force=bool(args.force),
+        set_default=bool(args.set_default),
+    )
+    append_operation_log(
+        init_target,
+        command="init",
+        argv=raw_argv,
+        inputs=(
+            [_config_input(init_target, "config/household.yaml")]
+            if (init_target / "config" / "household.yaml").is_file()
+            else ()
+        ),
+        summary=f"Initialized Caspar workspace at {init_target}",
+    )
+    info_fn(f"Initialized Caspar workspace at {init_target}")
+    info_fn(f"  Created: {len(created)} file(s), Skipped: {len(skipped)} file(s)")
+    if wrote_cfg:
+        info_fn("  Updated user config pointer (~/.config/caspar.yaml)")
+    return 0
+
+
+def _cmd_backtest(ctx: _CliContext) -> int:
+    args = ctx.args
+    has_bt_filter = bool(args.bt_all) or any(
+        v is not None for v in (args.institution, args.source_dir, args.account_id, args.period, args.statement_id)
+    )
+    if not has_bt_filter:
+        raise CasparUsageError(
+            "backtest requires --all or at least one filter "
+            "(--institution, --source-dir, --account, --period, --statement)."
+        )
+    bt_rep = run_backtest(
+        ctx.data_dir,
+        ctx.statements_dir,
+        ctx.config,
+        ctx.store,
+        institution=args.institution,
+        source_dir=args.source_dir,
+        account_id=args.account_id,
+        period=args.period,
+        statement_id=args.statement_id,
+    )
+    ctx.info(format_backtest_report(bt_rep))
+    return 0 if (bt_rep.failed_count == 0 and not bt_rep.cross_statement_diffs) else 1
+
+
+def _cmd_onboard(ctx: _CliContext) -> int:
+    args = ctx.args
+    onb_cmd = str(args.onboard_cmd)
+    if args.csv_path is not None and args.positions_csv_path is not None:
+        raise CasparUsageError("Pass either --csv OR --positions-csv (not both).")
+    if args.activity_csv_path is not None and args.positions_csv_path is None:
+        raise CasparUsageError("--activity-csv requires --positions-csv.")
+    if args.csv_path is None and args.positions_csv_path is None:
+        raise CasparUsageError("onboard requires --csv <path> or --positions-csv <path> alongside --pdf <path>.")
+
+    csv_p = _opt_path(args.csv_path)
+    pos_p = _opt_path(args.positions_csv_path)
+    act_p = _opt_path(args.activity_csv_path)
+    pdf_p = Path(str(args.pdf_path))
+
+    if onb_cmd == "start":
+        new_account: Account | None = None
+        existing_acct_id: str | None = str(args.account) if args.account is not None else None
+        new_acct_flags_used = any(
+            v is not None
+            for v in (
+                args.account_id,
+                args.name,
+                args.institution,
+                args.source_dir,
+                args.account_type,
+                args.ownership,
+            )
+        )
+        if existing_acct_id is not None and new_acct_flags_used:
+            raise CasparUsageError(
+                "Cannot combine --account with new-account flags "
+                "(--account-id, --name, --institution, --source-dir, --type, --ownership)."
+            )
+        if existing_acct_id is None:
+            missing = [
+                flag
+                for flag, val in (
+                    ("--account-id", args.account_id),
+                    ("--name", args.name),
+                    ("--institution", args.institution),
+                    ("--type", args.account_type),
+                    ("--ownership", args.ownership),
+                )
+                if val is None
+            ]
+            if missing:
+                raise CasparUsageError(
+                    "New-account onboarding requires: "
+                    + ", ".join(missing)
+                    + " (or pass --account <existing_account_id>)."
+                )
+            try:
+                new_account = Account(
+                    account_id=str(args.account_id),
+                    name=str(args.name),
+                    institution=str(args.institution),
+                    source_dir=str(args.source_dir) if args.source_dir is not None else None,
+                    type=AccountType(str(args.account_type)),
+                    currency=str(args.currency).upper(),
+                    ownership=_parse_ownership_arg(str(args.ownership)),
+                    default_member_attribution=str(args.default_member),
+                    account_identifiers=list(args.identifiers or []),
+                )
+            except PydanticValidationError as exc:
+                raise CasparUsageError(f"Invalid new-account flags:\n{exc}") from exc
+
+        fmt_onb: Literal["zip", "md"] = "md" if args.bundle_format == "md" else "zip"
+        info = export_onboard_job(
+            ctx.data_dir,
+            ctx.statements_dir,
+            ctx.config,
+            pdf_path=pdf_p,
+            existing_account_id=existing_acct_id,
+            new_account=new_account,
+            csv_path=csv_p,
+            positions_csv_path=pos_p,
+            activity_csv_path=act_p,
+            bundle_format=fmt_onb,
+            summary_pages=int(args.summary_pages),
+            output_path=_opt_path(args.output),
+        )
+        ctx.info(f"Exported onboarding AI job {info.job_id} ({info.job_type.value}): {info.output_path}")
+        ctx.info("  PII redaction enabled (zero raw PDFs attached); single-use local map saved.")
+        exit_code = _emit_redaction_audit(info.redaction_stats, ctx.info)
+        ctx.info(
+            "  Next: paste the bundle into your AI chat, save its JSON response, then run:\n"
+            "    caspar onboard finish <result.json> --csv <same-csv> --pdf <same-pdf>"
+        )
+        return exit_code
+
+    fin = apply_onboard_job(
+        Path(str(args.result_path)),
+        ctx.data_dir,
+        ctx.statements_dir,
+        ctx.config,
+        pdf_path=pdf_p,
+        csv_path=csv_p,
+        positions_csv_path=pos_p,
+        activity_csv_path=act_p,
+        dry_run=bool(args.dry_run),
+        force=bool(args.force),
+    )
+    if not args.dry_run:
+        append_operation_log(
+            ctx.data_dir,
+            command="onboard finish",
+            argv=ctx.raw_argv,
+            inputs=fin.logged_inputs,
+            job_id=fin.job_id,
+            applied_result_file=fin.applied_result_file,
+            summary=f"Onboarded {fin.account_id}: {fin.reconciliation_summary}",
+        )
+    prefix = "[DRY RUN] " if args.dry_run else ""
+    ctx.info(f"{prefix}Onboarding verified ({fin.job_id}) for account {fin.account_id}:")
+    ctx.info(f"  Proof: {fin.reconciliation_summary}")
+    if fin.created_account:
+        ctx.info(f"  Account config: created {fin.account_id} in config/accounts.yaml")
+    for pth in fin.saved_profiles:
+        ctx.info(f"  Saved CSV profile: {pth}")
+    for warn in fin.warnings:
+        ctx.info(f"  Warning: {warn}")
+    ctx.info(
+        "  Orthogonal guarantee: ledger/caspar.db was NOT written and source files were NOT moved. "
+        "Ingest the statement normally via `caspar export-ai extract` -> `caspar import-ai` "
+        "(or `caspar ingest --pdf ...`)."
+    )
+    return 0
+
+
+def _cmd_ingest(ctx: _CliContext) -> int:
+    args = ctx.args
+    if args.pdf_path is not None:
+        if args.source_dir is not None:
+            raise CasparUsageError("Cannot combine --pdf manual paired ingest with --source-dir.")
+        if args.csv_path is not None and args.positions_csv_path is not None:
+            raise CasparUsageError("Pass either --csv OR --positions-csv alongside --pdf (not both).")
+        if args.csv_path is None and args.positions_csv_path is None and args.account_id is None:
+            raise CasparUsageError(
+                "Manual paired ingest requires --csv, --positions-csv, or --account alongside --pdf."
+            )
+        if args.closing is None:
+            raise CasparUsageError("Manual paired ingest requires --closing <amount> from the PDF.")
+        if args.period is not None:
+            p_start, p_end = _parse_period_arg(str(args.period))
+        elif args.as_of_date is not None:
+            as_of = _parse_date_arg(str(args.as_of_date), "--as-of")
+            p_start, p_end = as_of, as_of
+        else:
+            raise CasparUsageError(
+                "Manual paired ingest requires --period YYYY-MM-DD..YYYY-MM-DD or --as-of YYYY-MM-DD."
+            )
+
+        anchor = PdfSummaryAnchor(
+            period_start=p_start,
+            period_end=p_end,
+            currency=str(args.currency).upper(),
+            opening_balance=_parse_decimal_arg(str(args.opening), "--opening") if args.opening is not None else None,
+            closing_balance=_parse_decimal_arg(str(args.closing), "--closing"),
+            total_credits=(
+                _parse_decimal_arg(str(args.total_credits), "--total-credits")
+                if args.total_credits is not None
+                else None
+            ),
+            total_debits=(
+                _parse_decimal_arg(str(args.total_debits), "--total-debits") if args.total_debits is not None else None
+            ),
+        )
+        item = ingest_paired_manual(
+            pdf_path=Path(str(args.pdf_path)),
+            summary=anchor,
+            statements_dir=ctx.statements_dir,
+            config=ctx.config,
+            store=ctx.store,
+            account_id=args.account_id,
+            csv_path=_opt_path(args.csv_path),
+            positions_csv_path=_opt_path(args.positions_csv_path),
+            activity_csv_path=_opt_path(args.activity_csv_path),
+            explicit_profile_id=args.profile,
+            explicit_positions_profile_id=args.positions_profile,
+            explicit_activity_profile_id=args.activity_profile,
+            accept_mismatch=bool(args.accept_mismatch),
+            dry_run=bool(args.dry_run),
+        )
+        if not args.dry_run:
+            append_operation_log(
+                ctx.data_dir,
+                command="ingest",
+                argv=ctx.raw_argv,
+                inputs=item.logged_inputs,
+                statement_ids=[item.statement_id],
+                summary=f"Ingested paired statement {item.statement_id} ({item.account_id})",
+            )
+        _print_commit_summary(item, ctx.info, prefix="Ingested paired statement")
+        return 0
+
+    if args.path is not None and args.source_dir is not None:
+        raise CasparUsageError("Pass either positional <path> or --source-dir, not both.")
+    standalone_as_of = _parse_date_arg(str(args.as_of_date), "--as-of") if args.as_of_date is not None else None
+    summary = ingest_path(
+        _opt_path(args.path),
+        ctx.statements_dir,
+        ctx.config,
+        ctx.store,
+        source_dir=args.source_dir,
+        explicit_profile_id=args.profile,
+        explicit_account_id=args.account_id,
+        as_of_date=standalone_as_of,
+        accept_mismatch=bool(args.accept_mismatch),
+        dry_run=bool(args.dry_run),
+    )
+    if not args.dry_run and summary.committed:
+        deduped_inputs: dict[tuple[str, str, str], LoggedInputFile] = {}
+        for committed_item in summary.committed:
+            for inp in committed_item.logged_inputs:
+                deduped_inputs.setdefault((inp.role, inp.path, inp.sha256), inp)
+        append_operation_log(
+            ctx.data_dir,
+            command="ingest",
+            argv=ctx.raw_argv,
+            inputs=list(deduped_inputs.values()),
+            statement_ids=[c.statement_id for c in summary.committed],
+            summary=f"Ingested {len(summary.committed)} statement(s)",
+        )
+    for item in summary.committed:
+        _print_commit_summary(item, ctx.info, prefix="Ingested")
+    for pair in summary.pending_pairs:
+        parts = [
+            p.name
+            for p in (pair.pdf_path, pair.csv_path, pair.positions_csv_path, pair.activity_csv_path)
+            if p is not None
+        ]
+        ctx.info(
+            f"Paired CSV+PDF detected ({', '.join(parts)}) — "
+            "run `caspar export-ai extract` (or `caspar ingest --pdf ... --closing ...` for zero-AI fast path)."
+        )
+    for pdf in summary.pending_pdfs:
+        ctx.info(
+            f"Unpaired PDF detected: {pdf.name} — supply a matching CSV in the same folder under "
+            f"{ctx.statements_dir} or pass explicit --pdf + --account/--csv flags to `caspar export-ai extract`."
+        )
+    if not summary.committed and not summary.pending_pairs and not summary.pending_pdfs:
+        ctx.info("No statements found to ingest.")
+    return 0
+
+
+def _cmd_export_ai(ctx: _CliContext) -> int:
+    args = ctx.args
+    job_kind = str(args.job_type)
+    default_fmt: Literal["zip", "md"] = "md" if job_kind == "extract" else "zip"
+    fmt: Literal["zip", "md"] = (
+        "md" if args.bundle_format == "md" else ("zip" if args.bundle_format == "zip" else default_fmt)
+    )
+    out_p = _opt_path(args.output)
+    if job_kind == "extract":
+        explicit_pairs: list[ExplicitExtractPair] | None = None
+        acct_ids_list: tuple[str, ...] = tuple(str(a) for a in (args.account_ids or ()))
+        if (
+            args.pdf_path is not None
+            or args.csv_path is not None
+            or args.positions_csv_path is not None
+            or args.activity_csv_path is not None
+            or acct_ids_list
+        ):
+            if args.pdf_path is None:
+                raise CasparUsageError("Explicit extract requires --pdf alongside --csv/--positions-csv/--account.")
+            if args.csv_path is not None and args.positions_csv_path is not None:
+                raise CasparUsageError("Pass either --csv OR --positions-csv (not both).")
+            if args.csv_path is None and args.positions_csv_path is None and not acct_ids_list:
+                raise CasparUsageError("Explicit extract requires --csv, --positions-csv, or --account with --pdf.")
+            explicit_pairs = [
+                ExplicitExtractPair(
+                    pdf_path=Path(str(args.pdf_path)),
+                    csv_path=_opt_path(args.csv_path),
+                    positions_csv_path=_opt_path(args.positions_csv_path),
+                    activity_csv_path=_opt_path(args.activity_csv_path),
+                    csv_profile_id=args.profile,
+                    positions_profile_id=args.positions_profile,
+                    activity_profile_id=args.activity_profile,
+                    account_ids=acct_ids_list,
+                )
+            ]
+        info = export_extract_job(
+            ctx.data_dir,
+            ctx.statements_dir,
+            ctx.config,
+            ctx.store,
+            source_dir=args.source_dir,
+            explicit_pairs=explicit_pairs,
+            bundle_format=fmt,
+            summary_pages=int(args.summary_pages),
+            output_path=out_p,
+        )
+    elif job_kind == "categorize":
+        info = export_categorize_job(
+            ctx.data_dir, ctx.config, ctx.store, month=args.month, bundle_format=fmt, output_path=out_p
+        )
+    elif job_kind == "reconcile":
+        if not args.statement_id:
+            raise CasparUsageError("export-ai reconcile requires --statement <statement_id>")
+        info = export_reconcile_job(
+            ctx.data_dir,
+            ctx.statements_dir,
+            ctx.config,
+            ctx.store,
+            statement_id=str(args.statement_id),
+            bundle_format=fmt,
+            output_path=out_p,
+        )
+    else:
+        info = export_review_job(
+            ctx.data_dir, ctx.config, ctx.store, month=args.month, bundle_format=fmt, output_path=out_p
+        )
+
+    if info.output_path is None:
+        ctx.info(f"No items require {job_kind}; nothing exported.")
+        return 0
+    ctx.info(f"Exported AI job {info.job_id} ({info.job_type.value}): {info.output_path}")
+    ctx.info(f"  Items: {info.item_count} (PII redaction enabled; zero raw PDFs attached; single-use local map saved)")
+    return _emit_redaction_audit(info.redaction_stats, ctx.info)
+
+
+def _cmd_import_ai(ctx: _CliContext) -> int:
+    args = ctx.args
+    imp_summary = import_ai_job(
+        Path(str(args.result_path)),
+        ctx.data_dir,
+        ctx.statements_dir,
+        ctx.config,
+        ctx.store,
+        accept_mismatch=bool(args.accept_mismatch),
+        dry_run=bool(args.dry_run),
+    )
+    if not args.dry_run:
+        append_operation_log(
+            ctx.data_dir,
+            command="import-ai",
+            argv=ctx.raw_argv,
+            inputs=imp_summary.logged_inputs,
+            statement_ids=imp_summary.statement_ids,
+            job_id=imp_summary.job_id,
+            applied_result_file=imp_summary.applied_result_file,
+            summary=f"Imported {imp_summary.job_type.value} ({imp_summary.job_id})",
+        )
+    ctx.info(f"Imported AI job {imp_summary.job_id} ({imp_summary.job_type.value}):")
+    for line in imp_summary.details:
+        ctx.info(f"  {line}")
+    if imp_summary.proposed_rules_text:
+        ctx.info("  Proposed rules (review and run if desired; never auto-activated):")
+        for rline in imp_summary.proposed_rules_text:
+            ctx.info(f"    {rline}")
+    return 0
+
+
+def _cmd_override(ctx: _CliContext) -> int:
+    args = ctx.args
+    txn_id = str(args.txn_id)
+    existing = {o.txn_id: o for o in ctx.config.overrides.overrides}
+    prev = existing.get(txn_id)
+    existing[txn_id] = TransactionOverride(
+        txn_id=txn_id,
+        override_category_id=(
+            str(args.category) if args.category is not None else (prev.override_category_id if prev else None)
+        ),
+        override_member_ids=(
+            _parse_member_arg(str(args.member))
+            if args.member is not None
+            else (prev.override_member_ids if prev else None)
+        ),
+        is_one_off_exception=(
+            _parse_bool_arg(str(args.one_off))
+            if args.one_off is not None
+            else (prev.is_one_off_exception if prev else False)
+        ),
+        override_life_event_id=(
+            str(args.life_event) if args.life_event is not None else (prev.override_life_event_id if prev else None)
+        ),
+        notes=str(args.notes) if args.notes is not None else (prev.notes if prev else None),
+        updated_at=utc_now(),
+    )
+    updated_cfg = OverridesConfig(
+        overrides=[existing[k] for k in sorted(existing)],
+        statement_payment_links=list(ctx.config.overrides.statement_payment_links),
+    )
+    txns_by_id = {t.txn_id: t for t in ctx.store.get_transactions()}
+    if txn_id not in txns_by_id:
+        raise CasparError(f"Transaction {txn_id!r} not found in ledger/caspar.db")
+    _save_and_validate_config(
+        ctx, "config/overrides.yaml", updated_cfg, ctx.config.overrides, "Override validation failed"
+    )
+    append_operation_log(
+        ctx.data_dir,
+        command="override set",
+        argv=ctx.raw_argv,
+        inputs=[_config_input(ctx.data_dir, "config/overrides.yaml")],
+        summary=f"Set override for {txn_id}",
+    )
+    ctx.info(f"Saved override for {txn_id} in config/overrides.yaml")
+    return 0
+
+
+def _cmd_payment_link(ctx: _CliContext) -> int:
+    args = ctx.args
+    pl_cmd = str(args.payment_link_cmd)
+    if pl_cmd == "list":
+        rows = compute_credit_card_payments(
+            None,
+            "everyone",
+            ctx.config,
+            ctx.store.get_statements(),
+            ctx.store.get_transactions(),
+            ctx.store.get_statement_payment_links(),
+        )
+        if not rows:
+            ctx.info("No credit card statements found in ledger.")
+            return 0
+        for row in rows:
+            src_s = row.link_source.value if row.link_source is not None else "none"
+            txns_s = ",".join(row.linked_txn_ids) if row.linked_txn_ids else "-"
+            note_s = f" ({row.notes})" if row.notes else ""
+            ctx.info(
+                f"{row.statement_id} | {row.account_name} | closed={row.period_end} | "
+                f"due={row.statement_balance:.2f} | paid={row.linked_paid_amount:.2f} | "
+                f"delta={row.delta:+.2f} {row.currency} | {row.status.value} [{src_s}] | "
+                f"txns={txns_s}{note_s}"
+            )
+        return 0
+
+    stmt_id = str(args.statement_id)
+    if pl_cmd == "set":
+        txn_id_list = [str(t) for t in args.txn_ids]
+        existing_links = {lnk.statement_id: lnk for lnk in ctx.config.overrides.statement_payment_links}
+        try:
+            existing_links[stmt_id] = ManualStatementPaymentLink(
+                statement_id=stmt_id,
+                txn_ids=txn_id_list,
+                notes=str(args.notes) if args.notes is not None else None,
+                updated_at=utc_now(),
+            )
+        except PydanticValidationError as exc:
+            raise CasparUsageError(f"Invalid payment-link arguments:\n{exc}") from exc
+        updated_ov_cfg = OverridesConfig(
+            overrides=list(ctx.config.overrides.overrides),
+            statement_payment_links=[existing_links[k] for k in sorted(existing_links)],
+        )
+        _save_and_validate_config(
+            ctx, "config/overrides.yaml", updated_ov_cfg, ctx.config.overrides, "Payment link validation failed"
+        )
+        refreshed_cfg, cc_links = _refresh_cc_payment_links(ctx, updated_ov_cfg)
+        append_operation_log(
+            ctx.data_dir,
+            command="payment-link set",
+            argv=ctx.raw_argv,
+            inputs=[_config_input(ctx.data_dir, "config/overrides.yaml")],
+            statement_ids=[stmt_id],
+            summary=f"Linked {len(txn_id_list)} payment txn(s) to {stmt_id}",
+        )
+        rows = compute_credit_card_payments(
+            None, "everyone", refreshed_cfg, ctx.store.get_statements(), ctx.store.get_transactions(), cc_links
+        )
+        matched_row = next((r for r in rows if r.statement_id == stmt_id), None)
+        if matched_row is not None:
+            ctx.info(
+                f"Linked {len(txn_id_list)} payment txn(s) to {stmt_id}: "
+                f"due={matched_row.statement_balance:.2f}, paid={matched_row.linked_paid_amount:.2f}, "
+                f"delta={matched_row.delta:+.2f} {matched_row.currency} ({matched_row.status.value})"
+            )
+        else:
+            ctx.info(f"Saved manual payment link for {stmt_id} in config/overrides.yaml")
+        return 0
+
+    remaining_links = [lnk for lnk in ctx.config.overrides.statement_payment_links if lnk.statement_id != stmt_id]
+    if len(remaining_links) == len(ctx.config.overrides.statement_payment_links):
+        raise CasparError(f"No manual payment link found for statement {stmt_id!r} in config/overrides.yaml")
+    updated_ov_cfg = OverridesConfig(
+        overrides=list(ctx.config.overrides.overrides),
+        statement_payment_links=remaining_links,
+    )
+    write_yaml_atomic(ctx.data_dir / "config" / "overrides.yaml", updated_ov_cfg)
+    _refresh_cc_payment_links(ctx, updated_ov_cfg)
+    append_operation_log(
+        ctx.data_dir,
+        command="payment-link remove",
+        argv=ctx.raw_argv,
+        inputs=[_config_input(ctx.data_dir, "config/overrides.yaml")],
+        statement_ids=[stmt_id],
+        summary=f"Removed manual payment link for {stmt_id}",
+    )
+    ctx.info(f"Removed manual payment link for {stmt_id} and refreshed automatic matching.")
+    return 0
+
+
+def _cmd_rule(ctx: _CliContext) -> int:
+    args = ctx.args
+    r_cmd = str(args.rule_cmd)
+    if r_cmd == "list":
+        for r in ctx.config.rules.rules:
+            state = "active" if r.active else "paused"
+            ctx.info(
+                f"{r.rule_id} [{state}] {r.rule_type.value}: {r.pattern!r} -> "
+                f"cat={r.category_id} members={r.member_ids}"
+            )
+        return 0
+    if r_cmd == "add":
+        rule_id = f"rule-{uuid.uuid4().hex[:8]}"
+        new_rule = MemoryRule(
+            rule_id=rule_id,
+            rule_type=RuleType(str(args.rule_type)),
+            pattern=str(args.pattern),
+            category_id=str(args.category) if args.category is not None else None,
+            member_ids=_parse_member_arg(str(args.member)) if args.member is not None else None,
+            active=True,
+            source=RuleSource.USER_CREATED,
+            notes=str(args.notes) if args.notes is not None else None,
+            updated_at=utc_now(),
+        )
+        updated_rules = RulesConfig(rules=[*ctx.config.rules.rules, new_rule])
+        _save_and_validate_config(ctx, "config/rules.yaml", updated_rules, ctx.config.rules, "Rule validation failed")
+        append_operation_log(
+            ctx.data_dir,
+            command="rule add",
+            argv=ctx.raw_argv,
+            inputs=[_config_input(ctx.data_dir, "config/rules.yaml")],
+            summary=f"Added rule {rule_id}",
+        )
+        ctx.info(f"Added rule {rule_id} to config/rules.yaml")
+        return 0
+
+    target_id = str(args.rule_id)
+    active_val = _parse_bool_arg(str(args.active))
+    found = False
+    new_list: list[MemoryRule] = []
+    for r in ctx.config.rules.rules:
+        if r.rule_id == target_id:
+            found = True
+            new_list.append(r.model_copy(update={"active": active_val, "updated_at": utc_now()}))
+        else:
+            new_list.append(r)
+    if not found:
+        raise CasparError(f"Unknown rule_id: {target_id!r}")
+    write_yaml_atomic(ctx.data_dir / "config" / "rules.yaml", RulesConfig(rules=new_list))
+    append_operation_log(
+        ctx.data_dir,
+        command="rule toggle",
+        argv=ctx.raw_argv,
+        inputs=[_config_input(ctx.data_dir, "config/rules.yaml")],
+        summary=f"Set rule {target_id} active={active_val}",
+    )
+    ctx.info(f"Set rule {target_id} active={active_val}")
+    return 0
+
+
+def _merge_valuation(existing: Sequence[ValuationRecord], new_val: ValuationRecord) -> list[ValuationRecord]:
+    vals = [v for v in existing if v.as_of_date != new_val.as_of_date]
+    vals.append(new_val)
+    vals.sort(key=lambda v: v.as_of_date)
+    return vals
+
+
+def _cmd_virtual_entry(ctx: _CliContext, kind: Literal["asset", "liability"]) -> int:
+    args = ctx.args
+    entry_id = str(args.entry_id)
+    val_dec = _parse_decimal_arg(str(args.value), "--value")
+    val_date = _parse_date_arg(str(args.as_of_date), "--date")
+    src = ValuationSource.LIFE_EVENT if args.life_event else ValuationSource.MANUAL
+    new_val = ValuationRecord(
+        as_of_date=val_date,
+        value=val_dec,
+        source=src,
+        notes=str(args.notes) if args.notes is not None else None,
+    )
+    al = ctx.config.assets_liabilities
+    assets_list = list(al.assets)
+    liabs_list = list(al.liabilities)
+
+    if kind == "asset":
+        idx_found = next((i for i, a in enumerate(assets_list) if a.entry_id == entry_id), None)
+        if idx_found is not None:
+            cur_a = assets_list[idx_found]
+            assets_list[idx_found] = cur_a.model_copy(
+                update={"valuations": _merge_valuation(cur_a.valuations, new_val)}
+            )
+        else:
+            if not args.name or not args.ownership:
+                raise CasparUsageError("New virtual Asset entry requires --name and --ownership")
+            assets_list.append(
+                VirtualAssetEntry(
+                    entry_id=entry_id,
+                    name=str(args.name),
+                    category=VirtualAssetCategory(str(args.category)),
+                    currency=str(args.currency).upper(),
+                    ownership=_parse_ownership_arg(str(args.ownership)),
+                    life_event_id=str(args.life_event) if args.life_event else None,
+                    valuations=[new_val],
+                )
+            )
+    else:
+        idx_found = next((i for i, x in enumerate(liabs_list) if x.entry_id == entry_id), None)
+        if idx_found is not None:
+            cur_l = liabs_list[idx_found]
+            liabs_list[idx_found] = cur_l.model_copy(update={"valuations": _merge_valuation(cur_l.valuations, new_val)})
+        else:
+            if not args.name or not args.ownership:
+                raise CasparUsageError("New virtual Liability entry requires --name and --ownership")
+            liabs_list.append(
+                VirtualLiabilityEntry(
+                    entry_id=entry_id,
+                    name=str(args.name),
+                    category=VirtualLiabilityCategory(str(args.category)),
+                    currency=str(args.currency).upper(),
+                    ownership=_parse_ownership_arg(str(args.ownership)),
+                    life_event_id=str(args.life_event) if args.life_event else None,
+                    valuations=[new_val],
+                )
+            )
+
+    new_al = AssetsLiabilitiesConfig(assets=assets_list, liabilities=liabs_list)
+    _save_and_validate_config(ctx, "config/assets_liabilities.yaml", new_al, al, "Virtual account validation failed")
+    append_operation_log(
+        ctx.data_dir,
+        command=f"{kind} set",
+        argv=ctx.raw_argv,
+        inputs=[_config_input(ctx.data_dir, "config/assets_liabilities.yaml")],
+        summary=f"Updated virtual {kind} entry {entry_id} ({val_date}: {val_dec})",
+    )
+    ctx.info(f"Updated virtual {kind} entry {entry_id} ({val_date}: {val_dec})")
+    return 0
+
+
+def _cmd_life_event(ctx: _CliContext) -> int:
+    args = ctx.args
+    ev_id = str(args.event_id) if args.event_id else f"ev-{uuid.uuid4().hex[:8]}"
+    new_ev = LifeEvent(
+        event_id=ev_id,
+        title=str(args.title),
+        event_date=_parse_date_arg(str(args.event_date), "--date"),
+        event_type=LifeEventType(str(args.event_type)),
+        notes=str(args.notes) if args.notes else None,
+        virtual_entry_ids=list(args.virtual_entries or []),
+        account_ids=list(args.account_ids or []),
+        linked_txn_ids=list(args.linked_txns or []),
+    )
+    updated_le = LifeEventsConfig(life_events=[*ctx.config.life_events.life_events, new_ev])
+    _save_and_validate_config(
+        ctx, "config/life_events.yaml", updated_le, ctx.config.life_events, "Life event validation failed"
+    )
+    append_operation_log(
+        ctx.data_dir,
+        command="life-event add",
+        argv=ctx.raw_argv,
+        inputs=[_config_input(ctx.data_dir, "config/life_events.yaml")],
+        summary=f"Added life event {ev_id}",
+    )
+    ctx.info(f"Added life event {ev_id} to config/life_events.yaml")
+    return 0
+
+
+def _cmd_fx(ctx: _CliContext) -> int:
+    args = ctx.args
+    new_fx = FxRate(
+        from_currency=str(args.from_currency).upper(),
+        to_currency=str(args.to_currency).upper(),
+        rate_date=_parse_date_arg(str(args.rate_date), "--date"),
+        rate=_parse_decimal_arg(str(args.rate), "--rate"),
+        source=FxSource.MANUAL,
+    )
+    remaining = [
+        r
+        for r in ctx.config.fx_rates.fx_rates
+        if (r.from_currency, r.to_currency, r.rate_date) != (new_fx.from_currency, new_fx.to_currency, new_fx.rate_date)
+    ]
+    remaining.append(new_fx)
+    remaining.sort(key=lambda r: (r.from_currency, r.to_currency, r.rate_date))
+    write_yaml_atomic(ctx.data_dir / "config" / "fx_rates.yaml", FxRatesConfig(fx_rates=remaining))
+    append_operation_log(
+        ctx.data_dir,
+        command="fx set",
+        argv=ctx.raw_argv,
+        inputs=[_config_input(ctx.data_dir, "config/fx_rates.yaml")],
+        summary=f"Set FX {new_fx.from_currency}->{new_fx.to_currency} = {new_fx.rate}",
+    )
+    ctx.info(
+        f"Set FX rate: 1 {new_fx.from_currency} -> {new_fx.to_currency} = {new_fx.rate} (as of {new_fx.rate_date})"
+    )
+    return 0
+
+
 def run_cli(argv: Sequence[str] | None = None) -> int:
     """Execute Caspar CLI and return specification exit code (0, 1, 2, or 3)."""
     raw_argv = list(argv) if argv is not None else list(sys.argv[1:])
@@ -593,8 +1373,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     try:
         args = parser.parse_args(raw_argv)
     except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else 2
-        return code
+        return exc.code if isinstance(exc.code, int) else 2
 
     quiet: bool = bool(args.quiet)
 
@@ -605,49 +1384,15 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     try:
         cmd: str = str(args.command)
         if cmd == "init":
-            init_target = Path(str(args.target_dir)).expanduser().resolve()
-            init_stmt_raw: str | None = (
-                str(args.init_statements_dir)
-                if args.init_statements_dir is not None
-                else (str(args.statements_dir) if args.statements_dir is not None else None)
-            )
-            created, skipped, wrote_cfg = init_workspace(
-                init_target,
-                statements_dir=init_stmt_raw,
-                force=bool(args.force),
-                set_default=bool(args.set_default),
-            )
-            append_operation_log(
-                init_target,
-                command="init",
-                argv=raw_argv,
-                inputs=(
-                    [_config_input(init_target, "config/household.yaml")]
-                    if (init_target / "config" / "household.yaml").is_file()
-                    else ()
-                ),
-                summary=f"Initialized Caspar workspace at {init_target}",
-            )
-            _info(f"Initialized Caspar workspace at {init_target}")
-            _info(f"  Created: {len(created)} file(s), Skipped: {len(skipped)} file(s)")
-            if wrote_cfg:
-                _info("  Updated user config pointer (~/.config/caspar.yaml)")
-            return 0
-
+            return _cmd_init(args, raw_argv, _info)
         if cmd == "inspect-csv":
-            report_text = inspect_csv_file(Path(str(args.csv_path)).expanduser().resolve())
-            _info(report_text)
+            _info(inspect_csv_file(Path(str(args.csv_path)).expanduser().resolve()))
             return 0
-
         if cmd == "inspect-pdf":
             summary_pages = int(args.summary_pages)
             if summary_pages < 1:
                 raise CasparUsageError(f"--summary-pages must be >= 1, got {summary_pages}")
-            pdf_report = inspect_pdf_file(
-                Path(str(args.pdf_path)).expanduser().resolve(),
-                summary_pages=summary_pages,
-            )
-            _info(pdf_report)
+            _info(inspect_pdf_file(Path(str(args.pdf_path)).expanduser().resolve(), summary_pages=summary_pages))
             return 0
 
         data_dir = resolve_data_dir(args.data_dir)
@@ -669,436 +1414,21 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
         config = load_workspace_config(data_dir)
         statements_dir = resolve_statements_dir(data_dir, config, args.statements_dir)
+        ctx = _CliContext(
+            args=args,
+            raw_argv=raw_argv,
+            data_dir=data_dir,
+            statements_dir=statements_dir,
+            config=config,
+            store=store,
+            info=_info,
+        )
 
         if cmd == "scan":
-            scan_rep = scan_statements(
-                data_dir,
-                statements_dir,
-                config,
-                store,
-                source_dir=args.source_dir,
-            )
+            scan_rep = scan_statements(statements_dir, config, store, source_dir=args.source_dir)
             _info(format_scan_report(scan_rep, verbose=bool(args.verbose)))
             return 1 if scan_rep.has_errors else 0
-
-        if cmd == "backtest":
-            has_bt_filter = bool(args.bt_all) or any(
-                v is not None
-                for v in (args.institution, args.source_dir, args.account_id, args.period, args.statement_id)
-            )
-            if not has_bt_filter:
-                raise CasparUsageError(
-                    "backtest requires --all or at least one filter "
-                    "(--institution, --source-dir, --account, --period, --statement)."
-                )
-            bt_rep = run_backtest(
-                data_dir,
-                statements_dir,
-                config,
-                store,
-                institution=args.institution,
-                source_dir=args.source_dir,
-                account_id=args.account_id,
-                period=args.period,
-                statement_id=args.statement_id,
-            )
-            _info(format_backtest_report(bt_rep))
-            return 0 if (bt_rep.failed_count == 0 and not bt_rep.cross_statement_diffs) else 1
-
-        if cmd == "onboard":
-            onb_cmd = str(args.onboard_cmd)
-            if args.csv_path is not None and args.positions_csv_path is not None:
-                raise CasparUsageError("Pass either --csv OR --positions-csv (not both).")
-            if args.activity_csv_path is not None and args.positions_csv_path is None:
-                raise CasparUsageError("--activity-csv requires --positions-csv.")
-            if args.csv_path is None and args.positions_csv_path is None:
-                raise CasparUsageError(
-                    "onboard requires --csv <path> or --positions-csv <path> alongside --pdf <path>."
-                )
-
-            csv_p = Path(str(args.csv_path)) if args.csv_path is not None else None
-            pos_p = Path(str(args.positions_csv_path)) if args.positions_csv_path is not None else None
-            act_p = Path(str(args.activity_csv_path)) if args.activity_csv_path is not None else None
-            pdf_p = Path(str(args.pdf_path))
-
-            if onb_cmd == "start":
-                new_account: Account | None = None
-                existing_acct_id: str | None = str(args.account) if args.account is not None else None
-                new_acct_flags_used = any(
-                    v is not None
-                    for v in (
-                        args.account_id,
-                        args.name,
-                        args.institution,
-                        args.source_dir,
-                        args.account_type,
-                        args.ownership,
-                    )
-                )
-                if existing_acct_id is not None and new_acct_flags_used:
-                    raise CasparUsageError(
-                        "Cannot combine --account with new-account flags "
-                        "(--account-id, --name, --institution, --source-dir, --type, --ownership)."
-                    )
-                if existing_acct_id is None:
-                    missing = [
-                        flag
-                        for flag, val in (
-                            ("--account-id", args.account_id),
-                            ("--name", args.name),
-                            ("--institution", args.institution),
-                            ("--type", args.account_type),
-                            ("--ownership", args.ownership),
-                        )
-                        if val is None
-                    ]
-                    if missing:
-                        raise CasparUsageError(
-                            "New-account onboarding requires: "
-                            + ", ".join(missing)
-                            + " (or pass --account <existing_account_id>)."
-                        )
-                    try:
-                        new_account = Account(
-                            account_id=str(args.account_id),
-                            name=str(args.name),
-                            institution=str(args.institution),
-                            source_dir=str(args.source_dir) if args.source_dir is not None else None,
-                            type=AccountType(str(args.account_type)),
-                            currency=str(args.currency).upper(),
-                            ownership=_parse_ownership_arg(str(args.ownership)),
-                            default_member_attribution=str(args.default_member),
-                            account_identifiers=list(args.identifiers or []),
-                        )
-                    except PydanticValidationError as exc:
-                        raise CasparUsageError(f"Invalid new-account flags:\n{exc}") from exc
-
-                fmt_onb: Literal["zip", "md"] = "md" if args.bundle_format == "md" else "zip"
-                out_p = Path(str(args.output)) if args.output is not None else None
-                info = export_onboard_job(
-                    data_dir,
-                    statements_dir,
-                    config,
-                    pdf_path=pdf_p,
-                    existing_account_id=existing_acct_id,
-                    new_account=new_account,
-                    csv_path=csv_p,
-                    positions_csv_path=pos_p,
-                    activity_csv_path=act_p,
-                    bundle_format=fmt_onb,
-                    summary_pages=int(args.summary_pages),
-                    output_path=out_p,
-                )
-                _info(f"Exported onboarding AI job {info.job_id} ({info.job_type.value}): {info.output_path}")
-                _info("  PII redaction enabled (zero raw PDFs attached); single-use local map saved.")
-                exit_code = _emit_redaction_audit(info.redaction_stats, _info)
-                _info(
-                    "  Next: paste the bundle into your AI chat, save its JSON response, then run:\n"
-                    "    caspar onboard finish <result.json> --csv <same-csv> --pdf <same-pdf>"
-                )
-                return exit_code
-
-            if onb_cmd == "finish":
-                fin = apply_onboard_job(
-                    Path(str(args.result_path)),
-                    data_dir,
-                    statements_dir,
-                    config,
-                    pdf_path=pdf_p,
-                    csv_path=csv_p,
-                    positions_csv_path=pos_p,
-                    activity_csv_path=act_p,
-                    dry_run=bool(args.dry_run),
-                    force=bool(args.force),
-                )
-                if not args.dry_run:
-                    append_operation_log(
-                        data_dir,
-                        command="onboard finish",
-                        argv=raw_argv,
-                        inputs=fin.logged_inputs,
-                        job_id=fin.job_id,
-                        applied_result_file=fin.applied_result_file,
-                        summary=f"Onboarded {fin.account_id}: {fin.reconciliation_summary}",
-                    )
-                prefix = "[DRY RUN] " if args.dry_run else ""
-                _info(f"{prefix}Onboarding verified ({fin.job_id}) for account {fin.account_id}:")
-                _info(f"  Proof: {fin.reconciliation_summary}")
-                if fin.created_account:
-                    _info(f"  Account config: created {fin.account_id} in config/accounts.yaml")
-                for pth in fin.saved_profiles:
-                    _info(f"  Saved CSV profile: {pth}")
-                for warn in fin.warnings:
-                    _info(f"  Warning: {warn}")
-                _info(
-                    "  Orthogonal guarantee: ledger/caspar.db was NOT written and source files were NOT moved. "
-                    "Ingest the statement normally via `caspar export-ai extract` -> `caspar import-ai` "
-                    "(or `caspar ingest --pdf ...`)."
-                )
-                return 0
-
-        if cmd == "ingest":
-            if args.pdf_path is not None:
-                if args.source_dir is not None:
-                    raise CasparUsageError("Cannot combine --pdf manual paired ingest with --source-dir.")
-                if args.csv_path is not None and args.positions_csv_path is not None:
-                    raise CasparUsageError("Pass either --csv OR --positions-csv alongside --pdf (not both).")
-                if args.csv_path is None and args.positions_csv_path is None and args.account_id is None:
-                    raise CasparUsageError(
-                        "Manual paired ingest requires --csv, --positions-csv, or --account alongside --pdf."
-                    )
-                if args.closing is None:
-                    raise CasparUsageError("Manual paired ingest requires --closing <amount> from the PDF.")
-                if args.period is not None:
-                    p_start, p_end = _parse_period_arg(str(args.period))
-                elif args.as_of_date is not None:
-                    as_of = _parse_date_arg(str(args.as_of_date), "--as-of")
-                    p_start, p_end = as_of, as_of
-                else:
-                    raise CasparUsageError(
-                        "Manual paired ingest requires --period YYYY-MM-DD..YYYY-MM-DD or --as-of YYYY-MM-DD."
-                    )
-
-                anchor = PdfSummaryAnchor(
-                    period_start=p_start,
-                    period_end=p_end,
-                    currency=str(args.currency).upper(),
-                    opening_balance=(
-                        _parse_decimal_arg(str(args.opening), "--opening") if args.opening is not None else None
-                    ),
-                    closing_balance=_parse_decimal_arg(str(args.closing), "--closing"),
-                    total_credits=(
-                        _parse_decimal_arg(str(args.total_credits), "--total-credits")
-                        if args.total_credits is not None
-                        else None
-                    ),
-                    total_debits=(
-                        _parse_decimal_arg(str(args.total_debits), "--total-debits")
-                        if args.total_debits is not None
-                        else None
-                    ),
-                )
-                item = ingest_paired_manual(
-                    pdf_path=Path(str(args.pdf_path)),
-                    summary=anchor,
-                    statements_dir=statements_dir,
-                    config=config,
-                    store=store,
-                    account_id=args.account_id,
-                    csv_path=Path(str(args.csv_path)) if args.csv_path is not None else None,
-                    positions_csv_path=(
-                        Path(str(args.positions_csv_path)) if args.positions_csv_path is not None else None
-                    ),
-                    activity_csv_path=(
-                        Path(str(args.activity_csv_path)) if args.activity_csv_path is not None else None
-                    ),
-                    explicit_profile_id=args.profile,
-                    explicit_positions_profile_id=args.positions_profile,
-                    explicit_activity_profile_id=args.activity_profile,
-                    accept_mismatch=bool(args.accept_mismatch),
-                    dry_run=bool(args.dry_run),
-                )
-                if not args.dry_run:
-                    append_operation_log(
-                        data_dir,
-                        command="ingest",
-                        argv=raw_argv,
-                        inputs=item.logged_inputs,
-                        statement_ids=[item.statement_id],
-                        summary=f"Ingested paired statement {item.statement_id} ({item.account_id})",
-                    )
-                _info(
-                    f"Ingested paired statement {item.account_id} ({item.source_file}) -> {item.statement_id} "
-                    f"[{item.reconciliation_status.value}, delta={item.reconciliation_delta}]: "
-                    f"+{item.transactions_added} txns ({item.transactions_deduped} deduped), "
-                    f"+{item.holdings_added} holdings, {item.transfers_paired} transfer pair(s), "
-                    f"{item.rule_classified} rule-classified, {item.uncategorized} uncategorized"
-                )
-                for warn in item.warnings:
-                    _info(f"  Warning: {warn}")
-                return 0
-
-            if args.path is not None and args.source_dir is not None:
-                raise CasparUsageError("Pass either positional <path> or --source-dir, not both.")
-            target = Path(str(args.path)) if args.path is not None else None
-            standalone_as_of = _parse_date_arg(str(args.as_of_date), "--as-of") if args.as_of_date is not None else None
-            summary = ingest_path(
-                target,
-                statements_dir,
-                config,
-                store,
-                source_dir=args.source_dir,
-                explicit_profile_id=args.profile,
-                explicit_account_id=args.account_id,
-                as_of_date=standalone_as_of,
-                accept_mismatch=bool(args.accept_mismatch),
-                dry_run=bool(args.dry_run),
-            )
-            if not args.dry_run and summary.committed:
-                deduped_inputs: list[LoggedInputFile] = []
-                seen_inputs: set[tuple[str, str, str]] = set()
-                for committed_item in summary.committed:
-                    for inp in committed_item.logged_inputs:
-                        key = (inp.role, inp.path, inp.sha256)
-                        if key not in seen_inputs:
-                            seen_inputs.add(key)
-                            deduped_inputs.append(inp)
-                append_operation_log(
-                    data_dir,
-                    command="ingest",
-                    argv=raw_argv,
-                    inputs=deduped_inputs,
-                    statement_ids=[c.statement_id for c in summary.committed],
-                    summary=f"Ingested {len(summary.committed)} statement(s)",
-                )
-            for item in summary.committed:
-                _info(
-                    f"Ingested {item.account_id} ({item.source_file}) -> {item.statement_id} "
-                    f"[{item.reconciliation_status.value}, delta={item.reconciliation_delta}]: "
-                    f"+{item.transactions_added} txns ({item.transactions_deduped} deduped), "
-                    f"+{item.holdings_added} holdings, {item.transfers_paired} transfer pair(s), "
-                    f"{item.rule_classified} rule-classified, {item.uncategorized} uncategorized"
-                )
-                for warn in item.warnings:
-                    _info(f"  Warning: {warn}")
-            for pair in summary.pending_pairs:
-                parts = [pair.pdf_path.name]
-                if pair.csv_path is not None:
-                    parts.append(pair.csv_path.name)
-                if pair.positions_csv_path is not None:
-                    parts.append(pair.positions_csv_path.name)
-                if pair.activity_csv_path is not None:
-                    parts.append(pair.activity_csv_path.name)
-                _info(
-                    f"Paired CSV+PDF detected ({', '.join(parts)}) — "
-                    "run `caspar export-ai extract` (or `caspar ingest --pdf ... --closing ...` for zero-AI fast path)."
-                )
-            for pdf in summary.pending_pdfs:
-                _info(
-                    f"Unpaired PDF detected: {pdf.name} — supply a matching CSV in the same folder under "
-                    f"{statements_dir} or pass explicit --pdf + --account/--csv flags to `caspar export-ai extract`."
-                )
-            if not summary.committed and not summary.pending_pairs and not summary.pending_pdfs:
-                _info("No statements found to ingest.")
-            return 0
-
-        if cmd == "export-ai":
-            job_kind: str = str(args.job_type)
-            default_fmt: Literal["zip", "md"] = "md" if job_kind == "extract" else "zip"
-            fmt: Literal["zip", "md"] = (
-                "md" if args.bundle_format == "md" else ("zip" if args.bundle_format == "zip" else default_fmt)
-            )
-            out_p = Path(str(args.output)) if args.output is not None else None
-            if job_kind == "extract":
-                explicit_pairs: list[ExplicitExtractPair] | None = None
-                acct_ids_list: tuple[str, ...] = tuple(str(a) for a in (args.account_ids or ()))
-                if (
-                    args.pdf_path is not None
-                    or args.csv_path is not None
-                    or args.positions_csv_path is not None
-                    or args.activity_csv_path is not None
-                    or acct_ids_list
-                ):
-                    if args.pdf_path is None:
-                        raise CasparUsageError(
-                            "Explicit extract requires --pdf alongside --csv/--positions-csv/--account."
-                        )
-                    if args.csv_path is not None and args.positions_csv_path is not None:
-                        raise CasparUsageError("Pass either --csv OR --positions-csv (not both).")
-                    if args.csv_path is None and args.positions_csv_path is None and not acct_ids_list:
-                        raise CasparUsageError(
-                            "Explicit extract requires --csv, --positions-csv, or --account with --pdf."
-                        )
-                    explicit_pairs = [
-                        ExplicitExtractPair(
-                            pdf_path=Path(str(args.pdf_path)),
-                            csv_path=Path(str(args.csv_path)) if args.csv_path is not None else None,
-                            positions_csv_path=(
-                                Path(str(args.positions_csv_path)) if args.positions_csv_path is not None else None
-                            ),
-                            activity_csv_path=(
-                                Path(str(args.activity_csv_path)) if args.activity_csv_path is not None else None
-                            ),
-                            csv_profile_id=args.profile,
-                            positions_profile_id=args.positions_profile,
-                            activity_profile_id=args.activity_profile,
-                            account_ids=acct_ids_list,
-                        )
-                    ]
-                info = export_extract_job(
-                    data_dir,
-                    statements_dir,
-                    config,
-                    store,
-                    source_dir=args.source_dir,
-                    explicit_pairs=explicit_pairs,
-                    bundle_format=fmt,
-                    summary_pages=int(args.summary_pages),
-                    output_path=out_p,
-                )
-            elif job_kind == "categorize":
-                info = export_categorize_job(
-                    data_dir, config, store, month=args.month, bundle_format=fmt, output_path=out_p
-                )
-            elif job_kind == "reconcile":
-                if not args.statement_id:
-                    raise CasparUsageError("export-ai reconcile requires --statement <statement_id>")
-                info = export_reconcile_job(
-                    data_dir,
-                    statements_dir,
-                    config,
-                    store,
-                    statement_id=str(args.statement_id),
-                    bundle_format=fmt,
-                    output_path=out_p,
-                )
-            else:
-                info = export_review_job(
-                    data_dir, config, store, month=args.month, bundle_format=fmt, output_path=out_p
-                )
-
-            if info.output_path is None:
-                _info(f"No items require {job_kind}; nothing exported.")
-                return 0
-            _info(f"Exported AI job {info.job_id} ({info.job_type.value}): {info.output_path}")
-            _info(
-                f"  Items: {info.item_count} "
-                "(PII redaction enabled; zero raw PDFs attached; single-use local map saved)"
-            )
-            return _emit_redaction_audit(info.redaction_stats, _info)
-
-        if cmd == "import-ai":
-            imp_summary = import_ai_job(
-                Path(str(args.result_path)),
-                data_dir,
-                statements_dir,
-                config,
-                store,
-                accept_mismatch=bool(args.accept_mismatch),
-                dry_run=bool(args.dry_run),
-            )
-            if not args.dry_run:
-                append_operation_log(
-                    data_dir,
-                    command="import-ai",
-                    argv=raw_argv,
-                    inputs=imp_summary.logged_inputs,
-                    statement_ids=imp_summary.statement_ids,
-                    job_id=imp_summary.job_id,
-                    applied_result_file=imp_summary.applied_result_file,
-                    summary=f"Imported {imp_summary.job_type.value} ({imp_summary.job_id})",
-                )
-            _info(f"Imported AI job {imp_summary.job_id} ({imp_summary.job_type.value}):")
-            for line in imp_summary.details:
-                _info(f"  {line}")
-            if imp_summary.proposed_rules_text:
-                _info("  Proposed rules (review and run if desired; never auto-activated):")
-                for rline in imp_summary.proposed_rules_text:
-                    _info(f"    {rline}")
-            return 0
-
         if cmd == "report":
-            out_p = Path(str(args.output)) if args.output is not None else None
             _, text_summary = generate_report(
                 data_dir,
                 config,
@@ -1106,390 +1436,29 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 month=args.month,
                 member_scope=str(args.member),
                 include_one_offs=bool(args.include_one_offs),
-                output_path=out_p,
+                output_path=_opt_path(args.output),
             )
             _info(text_summary)
             return 0
 
-        if cmd == "override":
-            txn_id = str(args.txn_id)
-            existing = {o.txn_id: o for o in config.overrides.overrides}
-            prev = existing.get(txn_id)
-            new_ov = TransactionOverride(
-                txn_id=txn_id,
-                override_category_id=(
-                    str(args.category) if args.category is not None else (prev.override_category_id if prev else None)
-                ),
-                override_member_ids=(
-                    _parse_member_arg(str(args.member))
-                    if args.member is not None
-                    else (prev.override_member_ids if prev else None)
-                ),
-                is_one_off_exception=(
-                    _parse_bool_arg(str(args.one_off))
-                    if args.one_off is not None
-                    else (prev.is_one_off_exception if prev else False)
-                ),
-                override_life_event_id=(
-                    str(args.life_event)
-                    if args.life_event is not None
-                    else (prev.override_life_event_id if prev else None)
-                ),
-                notes=str(args.notes) if args.notes is not None else (prev.notes if prev else None),
-                updated_at=utc_now(),
-            )
-            existing[txn_id] = new_ov
-            updated_cfg = OverridesConfig(
-                overrides=[existing[k] for k in sorted(existing.keys())],
-                statement_payment_links=list(config.overrides.statement_payment_links),
-            )
-            # Validate cross-store before writing
-            txns_by_id = {t.txn_id: t for t in store.get_transactions()}
-            if txn_id not in txns_by_id:
-                raise CasparError(f"Transaction {txn_id!r} not found in ledger/caspar.db")
-            write_yaml_atomic(data_dir / "config" / "overrides.yaml", updated_cfg)
-            issues = validate_workspace(data_dir, cli_statements_dir=args.statements_dir)
-            if issues:
-                write_yaml_atomic(data_dir / "config" / "overrides.yaml", config.overrides)
-                raise CasparError("Override validation failed:\n" + "\n".join(issues))
-            append_operation_log(
-                data_dir,
-                command="override set",
-                argv=raw_argv,
-                inputs=[_config_input(data_dir, "config/overrides.yaml")],
-                summary=f"Set override for {txn_id}",
-            )
-            _info(f"Saved override for {txn_id} in config/overrides.yaml")
-            return 0
-
-        if cmd == "payment-link":
-            pl_cmd = str(args.payment_link_cmd)
-            if pl_cmd == "list":
-                rows = compute_credit_card_payments(
-                    None,
-                    "everyone",
-                    config,
-                    store.get_statements(),
-                    store.get_transactions(),
-                    store.get_statement_payment_links(),
-                )
-                if not rows:
-                    _info("No credit card statements found in ledger.")
-                    return 0
-                for row in rows:
-                    src_s = row.link_source.value if row.link_source is not None else "none"
-                    txns_s = ",".join(row.linked_txn_ids) if row.linked_txn_ids else "-"
-                    note_s = f" ({row.notes})" if row.notes else ""
-                    _info(
-                        f"{row.statement_id} | {row.account_name} | closed={row.period_end} | "
-                        f"due={row.statement_balance:.2f} | paid={row.linked_paid_amount:.2f} | "
-                        f"delta={row.delta:+.2f} {row.currency} | {row.status.value} [{src_s}] | "
-                        f"txns={txns_s}{note_s}"
-                    )
-                return 0
-
-            if pl_cmd == "set":
-                stmt_id = str(args.statement_id)
-                txn_id_list = [str(t) for t in args.txn_ids]
-                existing_links = {lnk.statement_id: lnk for lnk in config.overrides.statement_payment_links}
-                try:
-                    new_link = ManualStatementPaymentLink(
-                        statement_id=stmt_id,
-                        txn_ids=txn_id_list,
-                        notes=str(args.notes) if args.notes is not None else None,
-                        updated_at=utc_now(),
-                    )
-                except PydanticValidationError as exc:
-                    raise CasparUsageError(f"Invalid payment-link arguments:\n{exc}") from exc
-                existing_links[stmt_id] = new_link
-                updated_ov_cfg = OverridesConfig(
-                    overrides=list(config.overrides.overrides),
-                    statement_payment_links=[existing_links[k] for k in sorted(existing_links.keys())],
-                )
-                write_yaml_atomic(data_dir / "config" / "overrides.yaml", updated_ov_cfg)
-                issues = validate_workspace(data_dir, cli_statements_dir=args.statements_dir)
-                if issues:
-                    write_yaml_atomic(data_dir / "config" / "overrides.yaml", config.overrides)
-                    raise CasparError("Payment link validation failed:\n" + "\n".join(issues))
-
-                refreshed_cfg = config.model_copy(update={"overrides": updated_ov_cfg})
-                now = utc_now()
-                cc_links, cc_transfer_txns = reconcile_credit_card_payments(
-                    store.get_statements(),
-                    store.get_transactions(),
-                    refreshed_cfg,
-                    now,
-                )
-                with store.transaction() as conn:
-                    for tid in cc_transfer_txns:
-                        store.mark_transaction_internal_transfer(conn, tid)
-                    store.replace_statement_payment_links(conn, cc_links)
-
-                append_operation_log(
-                    data_dir,
-                    command="payment-link set",
-                    argv=raw_argv,
-                    inputs=[_config_input(data_dir, "config/overrides.yaml")],
-                    statement_ids=[stmt_id],
-                    summary=f"Linked {len(txn_id_list)} payment txn(s) to {stmt_id}",
-                )
-
-                rows = compute_credit_card_payments(
-                    None,
-                    "everyone",
-                    refreshed_cfg,
-                    store.get_statements(),
-                    store.get_transactions(),
-                    cc_links,
-                )
-                matched_row = next((r for r in rows if r.statement_id == stmt_id), None)
-                if matched_row is not None:
-                    _info(
-                        f"Linked {len(txn_id_list)} payment txn(s) to {stmt_id}: "
-                        f"due={matched_row.statement_balance:.2f}, paid={matched_row.linked_paid_amount:.2f}, "
-                        f"delta={matched_row.delta:+.2f} {matched_row.currency} ({matched_row.status.value})"
-                    )
-                else:
-                    _info(f"Saved manual payment link for {stmt_id} in config/overrides.yaml")
-                return 0
-
-            if pl_cmd == "remove":
-                stmt_id = str(args.statement_id)
-                remaining_links = [
-                    lnk for lnk in config.overrides.statement_payment_links if lnk.statement_id != stmt_id
-                ]
-                if len(remaining_links) == len(config.overrides.statement_payment_links):
-                    raise CasparError(
-                        f"No manual payment link found for statement {stmt_id!r} in config/overrides.yaml"
-                    )
-                updated_ov_cfg = OverridesConfig(
-                    overrides=list(config.overrides.overrides),
-                    statement_payment_links=remaining_links,
-                )
-                write_yaml_atomic(data_dir / "config" / "overrides.yaml", updated_ov_cfg)
-                refreshed_cfg = config.model_copy(update={"overrides": updated_ov_cfg})
-                now = utc_now()
-                cc_links, cc_transfer_txns = reconcile_credit_card_payments(
-                    store.get_statements(),
-                    store.get_transactions(),
-                    refreshed_cfg,
-                    now,
-                )
-                with store.transaction() as conn:
-                    for tid in cc_transfer_txns:
-                        store.mark_transaction_internal_transfer(conn, tid)
-                    store.replace_statement_payment_links(conn, cc_links)
-                append_operation_log(
-                    data_dir,
-                    command="payment-link remove",
-                    argv=raw_argv,
-                    inputs=[_config_input(data_dir, "config/overrides.yaml")],
-                    statement_ids=[stmt_id],
-                    summary=f"Removed manual payment link for {stmt_id}",
-                )
-                _info(f"Removed manual payment link for {stmt_id} and refreshed automatic matching.")
-                return 0
-
-        if cmd == "rule":
-            r_cmd = str(args.rule_cmd)
-            if r_cmd == "list":
-                for r in config.rules.rules:
-                    state = "active" if r.active else "paused"
-                    _info(
-                        f"{r.rule_id} [{state}] {r.rule_type.value}: {r.pattern!r} -> "
-                        f"cat={r.category_id} members={r.member_ids}"
-                    )
-                return 0
-            if r_cmd == "add":
-                rule_id = f"rule-{uuid.uuid4().hex[:8]}"
-                new_rule = MemoryRule(
-                    rule_id=rule_id,
-                    rule_type=RuleType(str(args.rule_type)),
-                    pattern=str(args.pattern),
-                    category_id=str(args.category) if args.category is not None else None,
-                    member_ids=(_parse_member_arg(str(args.member)) if args.member is not None else None),
-                    active=True,
-                    source=RuleSource.USER_CREATED,
-                    notes=str(args.notes) if args.notes is not None else None,
-                    updated_at=utc_now(),
-                )
-                updated_rules = RulesConfig(rules=[*config.rules.rules, new_rule])
-                write_yaml_atomic(data_dir / "config" / "rules.yaml", updated_rules)
-                issues = validate_workspace(data_dir, cli_statements_dir=args.statements_dir)
-                if issues:
-                    write_yaml_atomic(data_dir / "config" / "rules.yaml", config.rules)
-                    raise CasparError("Rule validation failed:\n" + "\n".join(issues))
-                append_operation_log(
-                    data_dir,
-                    command="rule add",
-                    argv=raw_argv,
-                    inputs=[_config_input(data_dir, "config/rules.yaml")],
-                    summary=f"Added rule {rule_id}",
-                )
-                _info(f"Added rule {rule_id} to config/rules.yaml")
-                return 0
-            if r_cmd == "toggle":
-                target_id = str(args.rule_id)
-                active_val = _parse_bool_arg(str(args.active))
-                found = False
-                new_list: list[MemoryRule] = []
-                for r in config.rules.rules:
-                    if r.rule_id == target_id:
-                        found = True
-                        new_list.append(r.model_copy(update={"active": active_val, "updated_at": utc_now()}))
-                    else:
-                        new_list.append(r)
-                if not found:
-                    raise CasparError(f"Unknown rule_id: {target_id!r}")
-                write_yaml_atomic(data_dir / "config" / "rules.yaml", RulesConfig(rules=new_list))
-                append_operation_log(
-                    data_dir,
-                    command="rule toggle",
-                    argv=raw_argv,
-                    inputs=[_config_input(data_dir, "config/rules.yaml")],
-                    summary=f"Set rule {target_id} active={active_val}",
-                )
-                _info(f"Set rule {target_id} active={active_val}")
-                return 0
-
-        if cmd in ("asset", "liability"):
-            entry_id = str(args.entry_id)
-            val_dec = _parse_decimal_arg(str(args.value), "--value")
-            val_date = _parse_date_arg(str(args.as_of_date), "--date")
-            src = ValuationSource.LIFE_EVENT if args.life_event else ValuationSource.MANUAL
-            new_val = ValuationRecord(
-                as_of_date=val_date,
-                value=val_dec,
-                source=src,
-                notes=str(args.notes) if args.notes is not None else None,
-            )
-            al = config.assets_liabilities
-            if cmd == "asset":
-                assets_list = list(al.assets)
-                idx_found = next((i for i, a in enumerate(assets_list) if a.entry_id == entry_id), None)
-                if idx_found is not None:
-                    cur_entry = assets_list[idx_found]
-                    vals = [v for v in cur_entry.valuations if v.as_of_date != val_date]
-                    vals.append(new_val)
-                    vals.sort(key=lambda v: v.as_of_date)
-                    assets_list[idx_found] = cur_entry.model_copy(update={"valuations": vals})
-                else:
-                    if not args.name or not args.ownership:
-                        raise CasparUsageError("New virtual Asset entry requires --name and --ownership")
-                    assets_list.append(
-                        VirtualAssetEntry(
-                            entry_id=entry_id,
-                            name=str(args.name),
-                            category=VirtualAssetCategory(str(args.category)),
-                            currency=str(args.currency).upper(),
-                            ownership=_parse_ownership_arg(str(args.ownership)),
-                            life_event_id=str(args.life_event) if args.life_event else None,
-                            valuations=[new_val],
-                        )
-                    )
-                new_al = AssetsLiabilitiesConfig(assets=assets_list, liabilities=list(al.liabilities))
-            else:
-                liabs_list = list(al.liabilities)
-                idx_found = next((i for i, x in enumerate(liabs_list) if x.entry_id == entry_id), None)
-                if idx_found is not None:
-                    cur_l = liabs_list[idx_found]
-                    vals = [v for v in cur_l.valuations if v.as_of_date != val_date]
-                    vals.append(new_val)
-                    vals.sort(key=lambda v: v.as_of_date)
-                    liabs_list[idx_found] = cur_l.model_copy(update={"valuations": vals})
-                else:
-                    if not args.name or not args.ownership:
-                        raise CasparUsageError("New virtual Liability entry requires --name and --ownership")
-                    liabs_list.append(
-                        VirtualLiabilityEntry(
-                            entry_id=entry_id,
-                            name=str(args.name),
-                            category=VirtualLiabilityCategory(str(args.category)),
-                            currency=str(args.currency).upper(),
-                            ownership=_parse_ownership_arg(str(args.ownership)),
-                            life_event_id=str(args.life_event) if args.life_event else None,
-                            valuations=[new_val],
-                        )
-                    )
-                new_al = AssetsLiabilitiesConfig(assets=list(al.assets), liabilities=liabs_list)
-
-            write_yaml_atomic(data_dir / "config" / "assets_liabilities.yaml", new_al)
-            issues = validate_workspace(data_dir, cli_statements_dir=args.statements_dir)
-            if issues:
-                write_yaml_atomic(data_dir / "config" / "assets_liabilities.yaml", al)
-                raise CasparError("Virtual account validation failed:\n" + "\n".join(issues))
-            append_operation_log(
-                data_dir,
-                command=f"{cmd} set",
-                argv=raw_argv,
-                inputs=[_config_input(data_dir, "config/assets_liabilities.yaml")],
-                summary=f"Updated virtual {cmd} entry {entry_id} ({val_date}: {val_dec})",
-            )
-            _info(f"Updated virtual {cmd} entry {entry_id} ({val_date}: {val_dec})")
-            return 0
-
-        if cmd == "life-event":
-            ev_id = str(args.event_id) if args.event_id else f"ev-{uuid.uuid4().hex[:8]}"
-            new_ev = LifeEvent(
-                event_id=ev_id,
-                title=str(args.title),
-                event_date=_parse_date_arg(str(args.event_date), "--date"),
-                event_type=LifeEventType(str(args.event_type)),
-                notes=str(args.notes) if args.notes else None,
-                virtual_entry_ids=list(args.virtual_entries or []),
-                account_ids=list(args.account_ids or []),
-                linked_txn_ids=list(args.linked_txns or []),
-            )
-            updated_le = LifeEventsConfig(life_events=[*config.life_events.life_events, new_ev])
-            write_yaml_atomic(data_dir / "config" / "life_events.yaml", updated_le)
-            issues = validate_workspace(data_dir, cli_statements_dir=args.statements_dir)
-            if issues:
-                write_yaml_atomic(data_dir / "config" / "life_events.yaml", config.life_events)
-                raise CasparError("Life event validation failed:\n" + "\n".join(issues))
-            append_operation_log(
-                data_dir,
-                command="life-event add",
-                argv=raw_argv,
-                inputs=[_config_input(data_dir, "config/life_events.yaml")],
-                summary=f"Added life event {ev_id}",
-            )
-            _info(f"Added life event {ev_id} to config/life_events.yaml")
-            return 0
-
-        if cmd == "fx":
-            new_fx = FxRate(
-                from_currency=str(args.from_currency).upper(),
-                to_currency=str(args.to_currency).upper(),
-                rate_date=_parse_date_arg(str(args.rate_date), "--date"),
-                rate=_parse_decimal_arg(str(args.rate), "--rate"),
-                source=FxSource.MANUAL,
-            )
-            remaining = [
-                r
-                for r in config.fx_rates.fx_rates
-                if not (
-                    r.from_currency == new_fx.from_currency
-                    and r.to_currency == new_fx.to_currency
-                    and r.rate_date == new_fx.rate_date
-                )
-            ]
-            remaining.append(new_fx)
-            remaining.sort(key=lambda r: (r.from_currency, r.to_currency, r.rate_date))
-            write_yaml_atomic(data_dir / "config" / "fx_rates.yaml", FxRatesConfig(fx_rates=remaining))
-            append_operation_log(
-                data_dir,
-                command="fx set",
-                argv=raw_argv,
-                inputs=[_config_input(data_dir, "config/fx_rates.yaml")],
-                summary=f"Set FX {new_fx.from_currency}->{new_fx.to_currency} = {new_fx.rate}",
-            )
-            _info(
-                f"Set FX rate: 1 {new_fx.from_currency} -> {new_fx.to_currency} = {new_fx.rate} "
-                f"(as of {new_fx.rate_date})"
-            )
-            return 0
-
-        raise CasparUsageError(f"Unknown command: {cmd!r}")
+        handlers: dict[str, Callable[[_CliContext], int]] = {
+            "backtest": _cmd_backtest,
+            "onboard": _cmd_onboard,
+            "ingest": _cmd_ingest,
+            "export-ai": _cmd_export_ai,
+            "import-ai": _cmd_import_ai,
+            "override": _cmd_override,
+            "payment-link": _cmd_payment_link,
+            "rule": _cmd_rule,
+            "asset": lambda c: _cmd_virtual_entry(c, "asset"),
+            "liability": lambda c: _cmd_virtual_entry(c, "liability"),
+            "life-event": _cmd_life_event,
+            "fx": _cmd_fx,
+        }
+        handler = handlers.get(cmd)
+        if handler is None:
+            raise CasparUsageError(f"Unknown command: {cmd!r}")
+        return handler(ctx)
     except CasparUsageError as exc:
         print(f"Usage error: {exc}", file=sys.stderr)
         return 2

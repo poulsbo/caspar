@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Final, assert_type
 
 from pydantic import ValidationError as PydanticValidationError
 
-from caspar.models import CasparError, LoggedInputFile, OperationLogEntry, utc_now
+from caspar.models import CasparError, LoggedInputFile, OperationLogEntry, utc_now, write_text_atomic
 from caspar.reconcile import compute_file_sha256
 
 if TYPE_CHECKING:
@@ -34,51 +34,44 @@ def resolve_git_commit() -> str | None:
     """Read current Git HEAD short SHA from the repository if running from a checkout."""
     for parent in Path(__file__).resolve().parents:
         git_entry = parent / ".git"
-        if git_entry.is_file():
-            try:
-                line = git_entry.read_text(encoding="utf-8").strip()
-            except OSError:
-                return None
-            if not line.startswith("gitdir:"):
-                return None
-            git_dir = Path(line.split(":", 1)[1].strip())
-            if not git_dir.is_absolute():
-                git_dir = (parent / git_dir).resolve()
-        elif git_entry.is_dir():
-            git_dir = git_entry
-        else:
+        if not git_entry.exists():
             continue
-
-        head_file = git_dir / "HEAD"
-        if not head_file.is_file():
-            return None
         try:
+            if git_entry.is_file():
+                line = git_entry.read_text(encoding="utf-8").strip()
+                if not line.startswith("gitdir:"):
+                    return None
+                git_dir = Path(line.split(":", 1)[1].strip())
+                if not git_dir.is_absolute():
+                    git_dir = (parent / git_dir).resolve()
+            elif git_entry.is_dir():
+                git_dir = git_entry
+            else:
+                continue
+
+            head_file = git_dir / "HEAD"
+            if not head_file.is_file():
+                return None
             head_text = head_file.read_text(encoding="utf-8").strip()
-        except OSError:
-            return None
-        if head_text.startswith("ref:"):
+            if not head_text.startswith("ref:"):
+                return head_text[:12] if head_text else None
             ref_rel = head_text.split(":", 1)[1].strip()
             ref_file = git_dir / ref_rel
             if ref_file.is_file():
-                try:
-                    sha = ref_file.read_text(encoding="utf-8").strip()
-                    return sha[:12] if sha else None
-                except OSError:
-                    return None
+                sha = ref_file.read_text(encoding="utf-8").strip()
+                return sha[:12] if sha else None
             packed_refs = git_dir / "packed-refs"
             if packed_refs.is_file():
-                try:
-                    for raw_line in packed_refs.read_text(encoding="utf-8").splitlines():
-                        stripped = raw_line.strip()
-                        if not stripped or stripped.startswith("#") or stripped.startswith("^"):
-                            continue
-                        parts = stripped.split(" ", 1)
-                        if len(parts) == 2 and parts[1] == ref_rel:
-                            return parts[0][:12]
-                except OSError:
-                    return None
+                for raw_line in packed_refs.read_text(encoding="utf-8").splitlines():
+                    stripped = raw_line.strip()
+                    if not stripped or stripped[0] in ("#", "^"):
+                        continue
+                    parts = stripped.split(" ", 1)
+                    if len(parts) == 2 and parts[1] == ref_rel:
+                        return parts[0][:12]
+        except OSError:
             return None
-        return head_text[:12] if head_text else None
+        return None
     return None
 
 
@@ -90,13 +83,9 @@ def save_applied_ai_result(
     """Atomically archive an applied AI result JSON under ai_jobs/applied/<job_id>.json."""
     rel_path = f"ai_jobs/applied/{job_id}.json"
     dest = data_dir / "ai_jobs" / "applied" / f"{job_id}.json"
-    dest.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(raw_obj, indent=2, sort_keys=True) + "\n"
-    sha256 = compute_file_sha256(text.encode("utf-8"))
-    tmp_path = dest.with_suffix(".json.tmp")
-    tmp_path.write_text(text, encoding="utf-8")
-    tmp_path.replace(dest)
-    return rel_path, sha256
+    write_text_atomic(dest, text)
+    return rel_path, compute_file_sha256(text.encode("utf-8"))
 
 
 def append_operation_log(
@@ -126,14 +115,11 @@ def append_operation_log(
         summary=summary,
     )
     log_path = data_dir / OPS_LOG_FILENAME
-    log_path.parent.mkdir(parents=True, exist_ok=True)
     existing_text = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
     if existing_text and not existing_text.endswith("\n"):
         existing_text += "\n"
     line = json.dumps(entry.model_dump(mode="json"), sort_keys=True) + "\n"
-    tmp_path = log_path.with_suffix(".jsonl.tmp")
-    tmp_path.write_text(existing_text + line, encoding="utf-8")
-    tmp_path.replace(log_path)
+    write_text_atomic(log_path, existing_text + line)
     return entry
 
 

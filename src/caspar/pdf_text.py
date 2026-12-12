@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Final
 
 import pdfplumber
 
-from caspar.models import CasparError
+from caspar.models import CasparError, format_decimal
 from caspar.reconcile import compute_file_sha256
 
 if TYPE_CHECKING:
@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
 MIN_DIGITAL_TEXT_CHARS: Final[int] = 20
 
+_MONEY_STRIP_TABLE: Final[dict[int, int | None]] = str.maketrans("\u2212", "-", "$€£,() \t")
 _MONEY_TOKEN_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:\([ \t]*)?(?:[+\-\u2212][ \t]*)?(?:[\$€£][ \t]*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,6})?(?:[ \t]*\))?-?"
 )
@@ -102,28 +103,14 @@ class PdfTextExtraction:
 
 def _normalize_decimal_key(value: Decimal) -> str:
     """Return canonical unsigned string form for verbatim numeric grounding."""
-    mag = abs(value)
-    if mag == Decimal("0"):
-        return "0"
-    return format(mag.normalize(), "f")
+    return format_decimal(abs(value))
 
 
 def _extract_grounding_numbers(text: str) -> tuple[str, ...]:
     """Index all numeric magnitudes appearing verbatim in extracted PDF text."""
     keys: set[str] = set()
     for match in _MONEY_TOKEN_RE.finditer(text):
-        raw = match.group(0).strip()
-        cleaned = (
-            raw.replace("$", "")
-            .replace("€", "")
-            .replace("£", "")
-            .replace(",", "")
-            .replace("(", "")
-            .replace(")", "")
-            .replace("\u2212", "-")
-            .replace(" ", "")
-            .replace("\t", "")
-        )
+        cleaned = match.group(0).strip().translate(_MONEY_STRIP_TABLE)
         if cleaned.endswith("-"):
             cleaned = "-" + cleaned[:-1]
         if not cleaned or cleaned in ("-", "+"):
@@ -150,56 +137,41 @@ def _extract_grounding_dates(text: str) -> tuple[str, ...]:
     """Index all calendar dates appearing verbatim in extracted PDF text as ISO YYYY-MM-DD."""
     found: set[str] = set()
 
-    for match in _ISO_DATE_RE.finditer(text):
-        parsed = _safe_date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    def _add(year: int, month: int, day: int) -> None:
+        parsed = _safe_date(year, month, day)
         if parsed is not None:
             found.add(parsed.isoformat())
+
+    for match in _ISO_DATE_RE.finditer(text):
+        _add(int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
     for match in _SLASH_DATE_RE.finditer(text):
         p1, p2, y_raw = int(match.group(1)), int(match.group(2)), int(match.group(3))
         year = 2000 + y_raw if y_raw < 100 else y_raw
         # Support US MM/DD/YYYY and DD/MM/YYYY if unambiguous/valid
-        d_us = _safe_date(year, p1, p2)
-        if d_us is not None:
-            found.add(d_us.isoformat())
-        d_eu = _safe_date(year, p2, p1)
-        if d_eu is not None:
-            found.add(d_eu.isoformat())
+        _add(year, p1, p2)
+        _add(year, p2, p1)
 
     for match in _TEXT_MDY_RE.finditer(text):
         mon = _MONTH_MAP.get(match.group(1).lower())
         if mon is not None:
-            parsed = _safe_date(int(match.group(3)), mon, int(match.group(2)))
-            if parsed is not None:
-                found.add(parsed.isoformat())
+            _add(int(match.group(3)), mon, int(match.group(2)))
 
     for match in _TEXT_DMY_RE.finditer(text):
         mon = _MONTH_MAP.get(match.group(2).lower())
         if mon is not None:
-            parsed = _safe_date(int(match.group(3)), mon, int(match.group(1)))
-            if parsed is not None:
-                found.add(parsed.isoformat())
+            _add(int(match.group(3)), mon, int(match.group(1)))
 
     # Also catch hyphenated MM-DD-YYYY
     for match in _HYPHEN_MDY_RE.finditer(text):
-        try:
-            d = datetime.strptime(match.group(0), "%m-%d-%Y").date()
-            found.add(d.isoformat())
-        except ValueError:
-            pass
+        _add(int(match.group(3)), int(match.group(1)), int(match.group(2)))
 
     return tuple(sorted(found))
 
 
 def _has_calendar_date(text: str) -> bool:
     """Return True if text contains a recognized calendar date."""
-    return bool(
-        _ISO_DATE_RE.search(text)
-        or _SLASH_DATE_RE.search(text)
-        or _TEXT_MDY_RE.search(text)
-        or _TEXT_DMY_RE.search(text)
-        or _HYPHEN_MDY_RE.search(text)
-    )
+    return any(rx.search(text) for rx in (_ISO_DATE_RE, _SLASH_DATE_RE, _TEXT_MDY_RE, _TEXT_DMY_RE, _HYPHEN_MDY_RE))
 
 
 def _is_financial_summary_segment(segment: str) -> bool:
@@ -222,6 +194,13 @@ def _filter_summary_text(page_text: str) -> tuple[str, int, int]:
     return "\n".join(kept_lines), len(kept_lines), total_lines
 
 
+def _encrypted_pdf_error(pdf_path: Path) -> CasparError:
+    return CasparError(
+        f"PDF {pdf_path.name!r} is password-protected/encrypted. "
+        f"Decrypt locally first (never upload locked PDFs): qpdf --decrypt {pdf_path.name} unlocked.pdf"
+    )
+
+
 def extract_digital_pdf_text(
     pdf_path: Path,
     *,
@@ -234,10 +213,7 @@ def extract_digital_pdf_text(
         raise CasparError(f"summary_pages must be >= 1, got {summary_pages}")
 
     if b"/Encrypt" in pdf_path.read_bytes():
-        raise CasparError(
-            f"PDF {pdf_path.name!r} is password-protected/encrypted. "
-            f"Decrypt locally first (never upload locked PDFs): qpdf --decrypt {pdf_path.name} unlocked.pdf"
-        )
+        raise _encrypted_pdf_error(pdf_path)
 
     page_texts: list[str] = []
     try:
@@ -257,10 +233,7 @@ def extract_digital_pdf_text(
         msg = str(exc).lower()
         exc_name = type(exc).__name__.lower()
         if "password" in msg or "encrypt" in msg or "password" in exc_name:
-            raise CasparError(
-                f"PDF {pdf_path.name!r} is password-protected/encrypted. "
-                f"Decrypt locally first (never upload locked PDFs): qpdf --decrypt {pdf_path.name} unlocked.pdf"
-            ) from exc
+            raise _encrypted_pdf_error(pdf_path) from exc
         raise CasparError(f"Failed to read digital PDF {pdf_path.name!r}: {exc}") from exc
 
     if not page_texts:

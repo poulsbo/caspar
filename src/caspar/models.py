@@ -7,9 +7,12 @@ import re
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from enum import StrEnum
-from typing import Annotated, Final, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Final, Literal, Self
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 USD: Final[str] = "USD"
 MIN_FX_RATE: Final[Decimal] = Decimal("0.000001")
@@ -38,6 +41,19 @@ class CasparUsageError(CasparError):
 def utc_now() -> datetime:
     """Return current UTC timestamp truncated to seconds."""
     return datetime.now(tz=UTC).replace(microsecond=0)
+
+
+def format_decimal(value: Decimal) -> str:
+    """Format a finite Decimal losslessly without scientific notation or negative zero."""
+    return format(value.normalize(), "f") if value != Decimal("0") else "0"
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """Atomically write UTF-8 text via a sibling temporary file and replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(text, encoding="utf-8")
+    tmp_path.replace(path)
 
 
 def _parse_exact_decimal(value: object) -> Decimal:
@@ -329,10 +345,9 @@ class ValuationRecord(StrictModel):
     notes: str | None = None
 
 
-class VirtualAssetEntry(StrictModel):
+class _VirtualEntryBase(StrictModel):
     entry_id: SlugId
     name: str = Field(min_length=1)
-    category: VirtualAssetCategory = VirtualAssetCategory.OTHER
     currency: ValidCurrency = USD
     ownership: dict[SlugId, ExactDecimal]
     active: bool = True
@@ -343,6 +358,10 @@ class VirtualAssetEntry(StrictModel):
     @classmethod
     def _check_ownership(cls, value: dict[str, Decimal]) -> dict[str, Decimal]:
         return _validate_ownership_map(value)
+
+
+class VirtualAssetEntry(_VirtualEntryBase):
+    category: VirtualAssetCategory = VirtualAssetCategory.OTHER
 
     @field_validator("valuations")
     @classmethod
@@ -353,20 +372,8 @@ class VirtualAssetEntry(StrictModel):
         return value
 
 
-class VirtualLiabilityEntry(StrictModel):
-    entry_id: SlugId
-    name: str = Field(min_length=1)
+class VirtualLiabilityEntry(_VirtualEntryBase):
     category: VirtualLiabilityCategory = VirtualLiabilityCategory.OTHER
-    currency: ValidCurrency = USD
-    ownership: dict[SlugId, ExactDecimal]
-    active: bool = True
-    life_event_id: str | None = None
-    valuations: list[ValuationRecord] = Field(min_length=1)
-
-    @field_validator("ownership")
-    @classmethod
-    def _check_ownership(cls, value: dict[str, Decimal]) -> dict[str, Decimal]:
-        return _validate_ownership_map(value)
 
     @field_validator("valuations")
     @classmethod
@@ -524,27 +531,17 @@ class PrivacyConfig(StrictModel):
         return cleaned
 
 
-def _check_regex_list(patterns: list[str], field_name: str) -> None:
-    for pat in patterns:
-        try:
-            re.compile(pat)
-        except re.error as exc:
-            raise ValueError(f"Invalid regex in {field_name}: {pat!r} ({exc})") from exc
+def _check_regex(pattern: str, field_name: str) -> None:
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        raise ValueError(f"Invalid regex in {field_name}: {pattern!r} ({exc})") from exc
 
 
-def _check_optional_regex(pattern: str | None, field_name: str) -> None:
-    if pattern is not None:
-        try:
-            re.compile(pattern)
-        except re.error as exc:
-            raise ValueError(f"Invalid regex in {field_name}: {pattern!r} ({exc})") from exc
-
-
-class CsvProfile(StrictModel):
+class _CsvProfileBase(StrictModel):
     profile_id: SlugId
     kind: CsvProfileKind = CsvProfileKind.TRANSACTIONS
     source_dir: SlugId | None = None
-    account_id: SlugId | None = None
     account_column: str | None = None
     filename_patterns: list[str] = Field(min_length=1)
     delimiter: str = ","
@@ -581,19 +578,29 @@ class CsvProfile(StrictModel):
     asset_class_column: str | None = None
     cash_row_patterns: list[str] = Field(default_factory=list)
 
+
+class CsvProfile(_CsvProfileBase):
+    account_id: SlugId | None = None
+
     @model_validator(mode="after")
     def _validate_profile(self) -> Self:
-        has_acct_id = self.account_id is not None
-        has_acct_col = self.account_column is not None
-        if has_acct_id == has_acct_col:
+        if (self.account_id is not None) == (self.account_column is not None):
             raise ValueError("CSV profile must specify either account_id OR account_column (not both)")
 
-        _check_optional_regex(self.header_row_pattern, "header_row_pattern")
-        _check_optional_regex(self.stop_row_pattern, "stop_row_pattern")
-        _check_optional_regex(self.date_extract_regex, "date_extract_regex")
-        _check_regex_list(self.ignore_row_patterns, "ignore_row_patterns")
-        _check_regex_list(self.transfer_row_patterns, "transfer_row_patterns")
-        _check_regex_list(self.cash_row_patterns, "cash_row_patterns")
+        for field_name, opt_pat in (
+            ("header_row_pattern", self.header_row_pattern),
+            ("stop_row_pattern", self.stop_row_pattern),
+            ("date_extract_regex", self.date_extract_regex),
+        ):
+            if opt_pat is not None:
+                _check_regex(opt_pat, field_name)
+        for field_name, pat_list in (
+            ("ignore_row_patterns", self.ignore_row_patterns),
+            ("transfer_row_patterns", self.transfer_row_patterns),
+            ("cash_row_patterns", self.cash_row_patterns),
+        ):
+            for pat in pat_list:
+                _check_regex(pat, field_name)
 
         if self.kind == CsvProfileKind.TRANSACTIONS:
             if not self.date_column or not self.description_column:
@@ -602,16 +609,15 @@ class CsvProfile(StrictModel):
             has_split = self.debit_column is not None and self.credit_column is not None
             if has_single == has_split:
                 raise ValueError("CSV profile must specify either amount_column OR both debit_column and credit_column")
-        else:
-            if (
-                (not self.symbol_column and not self.name_column)
-                or not self.quantity_column
-                or not self.market_value_column
-            ):
-                raise ValueError(
-                    "Holdings CSV profile must specify symbol_column or name_column, "
-                    "plus quantity_column and market_value_column"
-                )
+        elif (
+            (not self.symbol_column and not self.name_column)
+            or not self.quantity_column
+            or not self.market_value_column
+        ):
+            raise ValueError(
+                "Holdings CSV profile must specify symbol_column or name_column, "
+                "plus quantity_column and market_value_column"
+            )
         return self
 
 
@@ -775,46 +781,10 @@ class PdfSummaryAnchor(StrictModel):
         return self
 
 
-class OnboardCsvProfileProposal(StrictModel):
+class OnboardCsvProfileProposal(_CsvProfileBase):
     """AI-proposed declarative CSV profile linked to a sampled CSV alias in onboard_account."""
 
     csv_alias: str = Field(min_length=1)
-    profile_id: SlugId
-    kind: CsvProfileKind = CsvProfileKind.TRANSACTIONS
-    source_dir: SlugId | None = None
-    account_column: str | None = None
-    filename_patterns: list[str] = Field(min_length=1)
-    delimiter: str = ","
-    skip_rows: int = Field(default=0, ge=0)
-    has_header: bool = True
-    header_row_pattern: str | None = None
-    stop_at_blank_row: bool = False
-    stop_row_pattern: str | None = None
-    table_section: int | None = Field(default=None, ge=1)
-    ignore_row_patterns: list[str] = Field(default_factory=list)
-    date_column: str | None = None
-    date_format: str = "%Y-%m-%d"
-    date_extract_regex: str | None = None
-    slice_to_period: bool = True
-    description_column: str | None = None
-    amount_column: str | None = None
-    negate_amount: bool = False
-    debit_column: str | None = None
-    credit_column: str | None = None
-    category_hint_column: str | None = None
-    card_member_column: str | None = None
-    running_balance_column: str | None = None
-    currency_column: str | None = None
-    opening_balance_column: str | None = None
-    closing_balance_column: str | None = None
-    transfer_row_patterns: list[str] = Field(default_factory=list)
-    symbol_column: str | None = None
-    name_column: str | None = None
-    quantity_column: str | None = None
-    unit_price_column: str | None = None
-    market_value_column: str | None = None
-    asset_class_column: str | None = None
-    cash_row_patterns: list[str] = Field(default_factory=list)
 
 
 class OnboardAccountResult(StrictModel):
@@ -827,22 +797,9 @@ class OnboardAccountResult(StrictModel):
     pdf_summary: PdfSummaryAnchor
 
 
-class ExtractedStatementItem(StrictModel):
+class ExtractedStatementItem(PdfSummaryAnchor):
     pair_id: str = Field(min_length=1)
     account_token: str = Field(min_length=1)
-    period_start: date
-    period_end: date
-    currency: ValidCurrency
-    opening_balance: ExactDecimal | None = None
-    closing_balance: ExactDecimal | None = None
-    total_credits: ExactDecimal | None = None
-    total_debits: ExactDecimal | None = None
-
-    @model_validator(mode="after")
-    def _check_dates(self) -> Self:
-        if self.period_start > self.period_end:
-            raise ValueError("period_start must be <= period_end")
-        return self
 
 
 class ExtractStatementResult(StrictModel):

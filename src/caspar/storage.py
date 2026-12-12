@@ -26,10 +26,11 @@ from caspar.models import (
     StatementRecord,
     StoredMonthlyReview,
     TransactionRecord,
+    format_decimal,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Iterable, Iterator, Sequence
     from pathlib import Path
 
 SCHEMA_VERSION: Final[int] = 1
@@ -145,24 +146,18 @@ CREATE INDEX IF NOT EXISTS idx_stmt_pay_links_txn ON statement_payment_links(txn
 """
 
 
-def _dec_to_text(value: Decimal) -> str:
-    return format(value.normalize(), "f") if value != Decimal("0") else "0"
-
-
 def _opt_dec_to_text(value: Decimal | None) -> str | None:
-    return None if value is None else _dec_to_text(value)
+    return None if value is None else format_decimal(value)
 
 
 def _members_to_text(value: Literal["shared"] | list[str] | None) -> str | None:
-    if value is None:
-        return None
-    if value == "shared":
-        return "shared"
+    if value is None or value == "shared":
+        return value
     return "|".join(value)
 
 
 def _text_to_members(value: str | None) -> Literal["shared"] | list[str] | None:
-    if value is None or value == "":
+    if not value:
         return None
     if value == "shared":
         return "shared"
@@ -202,12 +197,8 @@ def _req_bool(row: sqlite3.Row, col: str) -> bool:
 
 
 def _row_to_statement(row: sqlite3.Row) -> StatementRecord:
-    raw_comp_json = _opt_str(row, "companion_files_json") or "[]"
-    raw_comp: object = json.loads(raw_comp_json)
-    companions: list[CompanionFile] = []
-    if isinstance(raw_comp, list):
-        for item in raw_comp:
-            companions.append(CompanionFile.model_validate(item))
+    raw_comp: object = json.loads(_opt_str(row, "companion_files_json") or "[]")
+    companions = [CompanionFile.model_validate(item) for item in raw_comp] if isinstance(raw_comp, list) else []
     return StatementRecord(
         statement_id=_req_str(row, "statement_id"),
         account_id=_req_str(row, "account_id"),
@@ -318,24 +309,26 @@ class LedgerStore:
 
         self._schema_checked = True
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
         if not self._db_path.exists():
             raise CasparError(f"Ledger database not found: {self._db_path}")
         conn = self._connect_for_init()
-        if not self._schema_checked:
-            try:
-                ver_row = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
-            except sqlite3.OperationalError:
-                ver_row = None
-            if ver_row is None:
-                conn.close()
-                raise CasparError(f"Missing schema_version in {self._db_path} (expected {SCHEMA_VERSION})")
-            found = int(_req_str(ver_row, "value"))
-            if found != SCHEMA_VERSION:
-                conn.close()
-                raise CasparError(f"Unsupported caspar.db schema version {found} (expected {SCHEMA_VERSION})")
-            self._schema_checked = True
-        return conn
+        try:
+            if not self._schema_checked:
+                try:
+                    ver_row = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()
+                except sqlite3.OperationalError:
+                    ver_row = None
+                if ver_row is None:
+                    raise CasparError(f"Missing schema_version in {self._db_path} (expected {SCHEMA_VERSION})")
+                found = int(_req_str(ver_row, "value"))
+                if found != SCHEMA_VERSION:
+                    raise CasparError(f"Unsupported caspar.db schema version {found} (expected {SCHEMA_VERSION})")
+                self._schema_checked = True
+            yield conn
+        finally:
+            conn.close()
 
     def _connect_for_init(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._db_path, isolation_level=None)
@@ -384,14 +377,13 @@ class LedgerStore:
         account_id: str,
         period_end: date | None = None,
     ) -> bool:
-        conn = self._connect()
-        try:
+        with self._connection() as conn:
             if period_end is None:
-                row = conn.execute(
+                direct = conn.execute(
                     "SELECT 1 FROM statements WHERE account_id = ? AND file_sha256 = ?",
                     (account_id, file_sha256),
                 ).fetchone()
-                if row is not None:
+                if direct is not None:
                     return True
                 comp_rows = conn.execute(
                     "SELECT companion_files_json FROM statements WHERE account_id = ?",
@@ -399,11 +391,11 @@ class LedgerStore:
                 ).fetchall()
             else:
                 period_iso = period_end.isoformat()
-                row = conn.execute(
+                direct = conn.execute(
                     "SELECT 1 FROM statements WHERE account_id = ? AND file_sha256 = ? AND period_end = ?",
                     (account_id, file_sha256, period_iso),
                 ).fetchone()
-                if row is not None:
+                if direct is not None:
                     return True
                 comp_rows = conn.execute(
                     "SELECT companion_files_json FROM statements WHERE account_id = ? AND period_end = ?",
@@ -413,24 +405,15 @@ class LedgerStore:
                 raw_json = _opt_str(comp_row, "companion_files_json") or "[]"
                 if file_sha256 in raw_json:
                     parsed_list: object = json.loads(raw_json)
-                    if isinstance(parsed_list, list):
-                        for item in parsed_list:
-                            if isinstance(item, dict) and item.get("sha256") == file_sha256:
-                                return True
+                    if isinstance(parsed_list, list) and any(
+                        isinstance(item, dict) and item.get("sha256") == file_sha256 for item in parsed_list
+                    ):
+                        return True
             return False
-        finally:
-            conn.close()
 
     def is_ai_job_committed(self, job_id: str) -> bool:
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT 1 FROM committed_ai_jobs WHERE job_id = ?",
-                (job_id,),
-            ).fetchone()
-            return row is not None
-        finally:
-            conn.close()
+        with self._connection() as conn:
+            return conn.execute("SELECT 1 FROM committed_ai_jobs WHERE job_id = ?", (job_id,)).fetchone() is not None
 
     def record_committed_ai_job(
         self,
@@ -445,95 +428,65 @@ class LedgerStore:
         )
 
     def get_statements(self) -> list[StatementRecord]:
-        conn = self._connect()
-        try:
+        with self._connection() as conn:
             rows = conn.execute("SELECT * FROM statements ORDER BY period_end ASC, statement_id ASC").fetchall()
             return [_row_to_statement(row) for row in rows]
-        finally:
-            conn.close()
 
     def get_statement(self, statement_id: str) -> StatementRecord | None:
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT * FROM statements WHERE statement_id = ?",
-                (statement_id,),
-            ).fetchone()
+        with self._connection() as conn:
+            row = conn.execute("SELECT * FROM statements WHERE statement_id = ?", (statement_id,)).fetchone()
             return None if row is None else _row_to_statement(row)
-        finally:
-            conn.close()
 
     def get_balances(self) -> list[BalanceSnapshot]:
-        conn = self._connect()
-        try:
+        with self._connection() as conn:
             rows = conn.execute("SELECT * FROM balances ORDER BY as_of_date ASC, snapshot_id ASC").fetchall()
             return [_row_to_balance(row) for row in rows]
-        finally:
-            conn.close()
 
     def get_holdings(self) -> list[HoldingSnapshot]:
-        conn = self._connect()
-        try:
+        with self._connection() as conn:
             rows = conn.execute("SELECT * FROM holdings ORDER BY as_of_date ASC, symbol ASC, holding_id ASC").fetchall()
             return [_row_to_holding(row) for row in rows]
-        finally:
-            conn.close()
 
     def get_holdings_for_statement(self, statement_id: str) -> list[HoldingSnapshot]:
-        conn = self._connect()
-        try:
+        with self._connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM holdings WHERE statement_id = ? ORDER BY symbol ASC, holding_id ASC",
                 (statement_id,),
             ).fetchall()
             return [_row_to_holding(row) for row in rows]
-        finally:
-            conn.close()
 
     def get_transactions(self) -> list[TransactionRecord]:
-        conn = self._connect()
-        try:
+        with self._connection() as conn:
             rows = conn.execute("SELECT * FROM transactions ORDER BY posted_date ASC, txn_id ASC").fetchall()
             return [_row_to_txn(row) for row in rows]
-        finally:
-            conn.close()
 
     def get_transactions_for_statement(self, statement_id: str) -> list[TransactionRecord]:
-        conn = self._connect()
-        try:
+        with self._connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM transactions WHERE statement_id = ? ORDER BY posted_date ASC, txn_id ASC",
                 (statement_id,),
             ).fetchall()
             return [_row_to_txn(row) for row in rows]
-        finally:
-            conn.close()
 
     def get_existing_fingerprints(self, account_id: str) -> set[str]:
-        conn = self._connect()
-        try:
+        with self._connection() as conn:
             rows = conn.execute(
                 "SELECT dedup_fingerprint FROM transactions WHERE account_id = ?",
                 (account_id,),
             ).fetchall()
             return {_req_str(row, "dedup_fingerprint") for row in rows}
-        finally:
-            conn.close()
 
     def get_monthly_review(self, month: str) -> StoredMonthlyReview | None:
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT * FROM monthly_reviews WHERE month = ?",
-                (month,),
-            ).fetchone()
+        with self._connection() as conn:
+            row = conn.execute("SELECT * FROM monthly_reviews WHERE month = ?", (month,)).fetchone()
             if row is None:
                 return None
             raw_anomalies: object = json.loads(_req_str(row, "anomalies_json"))
-            anomalies: list[ReviewAnomalyItem] = []
-            if isinstance(raw_anomalies, list):
-                for item in raw_anomalies:
-                    anomalies.append(ReviewAnomalyItem.model_validate(item))
+            anomalies = (
+                [ReviewAnomalyItem.model_validate(item) for item in raw_anomalies]
+                if isinstance(raw_anomalies, list)
+                else []
+            )
             result = StoredMonthlyReview(
                 month=_req_str(row, "month"),
                 job_id=_req_str(row, "job_id"),
@@ -542,8 +495,6 @@ class LedgerStore:
                 imported_at=datetime.fromisoformat(_req_str(row, "imported_at")),
             )
             return assert_type(result, StoredMonthlyReview)
-        finally:
-            conn.close()
 
     def upsert_monthly_review(
         self,
@@ -569,6 +520,20 @@ class LedgerStore:
                 review.imported_at.isoformat(),
             ),
         )
+
+    def _insert_children(
+        self,
+        conn: sqlite3.Connection,
+        balances: Sequence[BalanceSnapshot],
+        holdings: Sequence[HoldingSnapshot],
+        transactions: Sequence[TransactionRecord],
+    ) -> None:
+        for bal in balances:
+            self.insert_balance(conn, bal)
+        for hold in holdings:
+            self.insert_holding(conn, hold)
+        for txn in transactions:
+            self.insert_transaction(conn, txn)
 
     def insert_statement_bundle(
         self,
@@ -606,17 +571,12 @@ class LedgerStore:
                 _opt_dec_to_text(statement.total_credits),
                 _opt_dec_to_text(statement.total_debits),
                 statement.reconciliation_status.value,
-                _dec_to_text(statement.reconciliation_delta),
+                format_decimal(statement.reconciliation_delta),
                 statement.provenance,
                 statement.ingested_at.isoformat(),
             ),
         )
-        for bal in balances:
-            self.insert_balance(conn, bal)
-        for hold in holdings:
-            self.insert_holding(conn, hold)
-        for txn in transactions:
-            self.insert_transaction(conn, txn)
+        self._insert_children(conn, balances, holdings, transactions)
 
     def replace_statement_bundle(
         self,
@@ -647,17 +607,12 @@ class LedgerStore:
                 _opt_dec_to_text(statement.total_credits),
                 _opt_dec_to_text(statement.total_debits),
                 statement.reconciliation_status.value,
-                _dec_to_text(statement.reconciliation_delta),
+                format_decimal(statement.reconciliation_delta),
                 statement.provenance,
                 statement.statement_id,
             ),
         )
-        for bal in balances:
-            self.insert_balance(conn, bal)
-        for hold in holdings:
-            self.insert_holding(conn, hold)
-        for txn in transactions:
-            self.insert_transaction(conn, txn)
+        self._insert_children(conn, balances, holdings, transactions)
 
     def insert_balance(self, conn: sqlite3.Connection, bal: BalanceSnapshot) -> None:
         conn.execute(
@@ -671,7 +626,7 @@ class LedgerStore:
                 bal.account_id,
                 bal.statement_id,
                 bal.as_of_date.isoformat(),
-                _dec_to_text(bal.balance),
+                format_decimal(bal.balance),
                 bal.currency,
                 bal.source.value,
                 bal.notes,
@@ -694,10 +649,10 @@ class LedgerStore:
                 hold.symbol.upper(),
                 hold.name,
                 hold.asset_class.value,
-                _dec_to_text(hold.quantity),
-                _dec_to_text(hold.unit_price),
+                format_decimal(hold.quantity),
+                format_decimal(hold.unit_price),
                 hold.price_source.value,
-                _dec_to_text(hold.market_value),
+                format_decimal(hold.market_value),
                 hold.currency,
             ),
         )
@@ -719,7 +674,7 @@ class LedgerStore:
                 txn.statement_id,
                 txn.posted_date.isoformat(),
                 txn.dedup_fingerprint,
-                _dec_to_text(txn.amount),
+                format_decimal(txn.amount),
                 txn.currency,
                 _opt_dec_to_text(txn.settled_usd_amount),
                 txn.raw_description,
@@ -738,34 +693,17 @@ class LedgerStore:
             ),
         )
 
-    def update_transaction_transfer(
-        self,
-        conn: sqlite3.Connection,
-        txn_id: str,
-        transfer_pair_id: str,
-    ) -> None:
+    def update_transaction_transfer(self, conn: sqlite3.Connection, txn_id: str, transfer_pair_id: str) -> None:
         conn.execute(
-            """
-            UPDATE transactions
-            SET is_internal_transfer = 1, transfer_pair_id = ?
-            WHERE txn_id = ?
-            """,
+            "UPDATE transactions SET is_internal_transfer = 1, transfer_pair_id = ? WHERE txn_id = ?",
             (transfer_pair_id, txn_id),
         )
 
-    def mark_transaction_internal_transfer(
-        self,
-        conn: sqlite3.Connection,
-        txn_id: str,
-    ) -> None:
-        conn.execute(
-            "UPDATE transactions SET is_internal_transfer = 1 WHERE txn_id = ?",
-            (txn_id,),
-        )
+    def mark_transaction_internal_transfer(self, conn: sqlite3.Connection, txn_id: str) -> None:
+        conn.execute("UPDATE transactions SET is_internal_transfer = 1 WHERE txn_id = ?", (txn_id,))
 
     def get_statement_payment_links(self) -> list[StatementPaymentLinkRecord]:
-        conn = self._connect()
-        try:
+        with self._connection() as conn:
             rows = conn.execute(
                 """
                 SELECT statement_id, txn_id, source, notes, linked_at
@@ -783,8 +721,6 @@ class LedgerStore:
                 )
                 for r in rows
             ]
-        finally:
-            conn.close()
 
     def replace_statement_payment_links(
         self,
@@ -792,20 +728,28 @@ class LedgerStore:
         links: Sequence[StatementPaymentLinkRecord],
     ) -> None:
         conn.execute("DELETE FROM statement_payment_links")
-        for link in links:
-            conn.execute(
-                """
-                INSERT INTO statement_payment_links (statement_id, txn_id, source, notes, linked_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (
-                    link.statement_id,
-                    link.txn_id,
-                    link.source.value,
-                    link.notes,
-                    link.linked_at.isoformat(),
-                ),
-            )
+        conn.executemany(
+            """
+            INSERT INTO statement_payment_links (statement_id, txn_id, source, notes, linked_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [(lnk.statement_id, lnk.txn_id, lnk.source.value, lnk.notes, lnk.linked_at.isoformat()) for lnk in links],
+        )
+
+    def persist_transfer_and_payment_links(
+        self,
+        conn: sqlite3.Connection,
+        cc_links: Sequence[StatementPaymentLinkRecord],
+        cc_transfer_txns: Iterable[str],
+        transfer_pairs: Sequence[tuple[str, str]] = (),
+    ) -> None:
+        """Persist bidirectional transfer links, payment-linked transfer flags, and CC payment links."""
+        for txn_a, txn_b in transfer_pairs:
+            self.update_transaction_transfer(conn, txn_a, txn_b)
+            self.update_transaction_transfer(conn, txn_b, txn_a)
+        for tid in cc_transfer_txns:
+            self.mark_transaction_internal_transfer(conn, tid)
+        self.replace_statement_payment_links(conn, cc_links)
 
     def update_transaction_ai(
         self,
@@ -825,7 +769,7 @@ class LedgerStore:
             (
                 ai_category_id,
                 _members_to_text(ai_member_ids),
-                _dec_to_text(ai_confidence),
+                format_decimal(ai_confidence),
                 ai_job_id,
                 txn_id,
             ),
@@ -834,191 +778,162 @@ class LedgerStore:
     def export_csv(self, out_dir: Path) -> list[Path]:
         """Export all ledger tables from SQLite into deterministically sorted RFC 4180 CSVs."""
         out_dir.mkdir(parents=True, exist_ok=True)
+        exports: tuple[tuple[str, Sequence[str], Sequence[Sequence[str]]], ...] = (
+            (
+                "statements.csv",
+                (
+                    "statement_id",
+                    "account_id",
+                    "source_file",
+                    "source_format",
+                    "file_sha256",
+                    "period_start",
+                    "period_end",
+                    "currency",
+                    "opening_balance",
+                    "closing_balance",
+                    "reconciliation_status",
+                    "reconciliation_delta",
+                    "provenance",
+                    "ingested_at",
+                ),
+                [
+                    (
+                        s.statement_id,
+                        s.account_id,
+                        s.source_file,
+                        s.source_format.value,
+                        s.file_sha256,
+                        s.period_start.isoformat(),
+                        s.period_end.isoformat(),
+                        s.currency,
+                        _opt_dec_to_text(s.opening_balance) or "",
+                        _opt_dec_to_text(s.closing_balance) or "",
+                        s.reconciliation_status.value,
+                        format_decimal(s.reconciliation_delta),
+                        s.provenance,
+                        s.ingested_at.isoformat(),
+                    )
+                    for s in self.get_statements()
+                ],
+            ),
+            (
+                "balances.csv",
+                ("snapshot_id", "account_id", "statement_id", "as_of_date", "balance", "currency", "source", "notes"),
+                [
+                    (
+                        b.snapshot_id,
+                        b.account_id,
+                        b.statement_id or "",
+                        b.as_of_date.isoformat(),
+                        format_decimal(b.balance),
+                        b.currency,
+                        b.source.value,
+                        b.notes or "",
+                    )
+                    for b in self.get_balances()
+                ],
+            ),
+            (
+                "holdings.csv",
+                (
+                    "holding_id",
+                    "account_id",
+                    "statement_id",
+                    "as_of_date",
+                    "symbol",
+                    "name",
+                    "asset_class",
+                    "quantity",
+                    "unit_price",
+                    "price_source",
+                    "market_value",
+                    "currency",
+                ),
+                [
+                    (
+                        h.holding_id,
+                        h.account_id,
+                        h.statement_id or "",
+                        h.as_of_date.isoformat(),
+                        h.symbol,
+                        h.name,
+                        h.asset_class.value,
+                        format_decimal(h.quantity),
+                        format_decimal(h.unit_price),
+                        h.price_source.value,
+                        format_decimal(h.market_value),
+                        h.currency,
+                    )
+                    for h in self.get_holdings()
+                ],
+            ),
+            (
+                "transactions.csv",
+                (
+                    "txn_id",
+                    "account_id",
+                    "statement_id",
+                    "posted_date",
+                    "dedup_fingerprint",
+                    "amount",
+                    "currency",
+                    "settled_usd_amount",
+                    "raw_description",
+                    "normalized_merchant",
+                    "card_member_hint",
+                    "is_internal_transfer",
+                    "transfer_pair_id",
+                    "life_event_id",
+                    "rule_id",
+                    "auto_category_id",
+                    "auto_member_ids",
+                    "ai_category_id",
+                    "ai_member_ids",
+                    "ai_confidence",
+                    "ai_job_id",
+                ),
+                [
+                    (
+                        t.txn_id,
+                        t.account_id,
+                        t.statement_id,
+                        t.posted_date.isoformat(),
+                        t.dedup_fingerprint,
+                        format_decimal(t.amount),
+                        t.currency,
+                        _opt_dec_to_text(t.settled_usd_amount) or "",
+                        t.raw_description,
+                        t.normalized_merchant,
+                        t.card_member_hint or "",
+                        "true" if t.is_internal_transfer else "false",
+                        t.transfer_pair_id or "",
+                        t.life_event_id or "",
+                        t.rule_id or "",
+                        t.auto_category_id or "",
+                        _members_to_text(t.auto_member_ids) or "",
+                        t.ai_category_id or "",
+                        _members_to_text(t.ai_member_ids) or "",
+                        _opt_dec_to_text(t.ai_confidence) or "",
+                        t.ai_job_id or "",
+                    )
+                    for t in self.get_transactions()
+                ],
+            ),
+            (
+                "statement_payment_links.csv",
+                ("statement_id", "txn_id", "source", "notes", "linked_at"),
+                [
+                    (lnk.statement_id, lnk.txn_id, lnk.source.value, lnk.notes or "", lnk.linked_at.isoformat())
+                    for lnk in self.get_statement_payment_links()
+                ],
+            ),
+        )
         written: list[Path] = []
-
-        statements = self.get_statements()
-        stmt_path = out_dir / "statements.csv"
-        _write_csv(
-            stmt_path,
-            [
-                "statement_id",
-                "account_id",
-                "source_file",
-                "source_format",
-                "file_sha256",
-                "period_start",
-                "period_end",
-                "currency",
-                "opening_balance",
-                "closing_balance",
-                "reconciliation_status",
-                "reconciliation_delta",
-                "provenance",
-                "ingested_at",
-            ],
-            [
-                [
-                    s.statement_id,
-                    s.account_id,
-                    s.source_file,
-                    s.source_format.value,
-                    s.file_sha256,
-                    s.period_start.isoformat(),
-                    s.period_end.isoformat(),
-                    s.currency,
-                    _opt_dec_to_text(s.opening_balance) or "",
-                    _opt_dec_to_text(s.closing_balance) or "",
-                    s.reconciliation_status.value,
-                    _dec_to_text(s.reconciliation_delta),
-                    s.provenance,
-                    s.ingested_at.isoformat(),
-                ]
-                for s in statements
-            ],
-        )
-        written.append(stmt_path)
-
-        balances = self.get_balances()
-        bal_path = out_dir / "balances.csv"
-        _write_csv(
-            bal_path,
-            [
-                "snapshot_id",
-                "account_id",
-                "statement_id",
-                "as_of_date",
-                "balance",
-                "currency",
-                "source",
-                "notes",
-            ],
-            [
-                [
-                    b.snapshot_id,
-                    b.account_id,
-                    b.statement_id or "",
-                    b.as_of_date.isoformat(),
-                    _dec_to_text(b.balance),
-                    b.currency,
-                    b.source.value,
-                    b.notes or "",
-                ]
-                for b in balances
-            ],
-        )
-        written.append(bal_path)
-
-        holdings = self.get_holdings()
-        hold_path = out_dir / "holdings.csv"
-        _write_csv(
-            hold_path,
-            [
-                "holding_id",
-                "account_id",
-                "statement_id",
-                "as_of_date",
-                "symbol",
-                "name",
-                "asset_class",
-                "quantity",
-                "unit_price",
-                "price_source",
-                "market_value",
-                "currency",
-            ],
-            [
-                [
-                    h.holding_id,
-                    h.account_id,
-                    h.statement_id or "",
-                    h.as_of_date.isoformat(),
-                    h.symbol,
-                    h.name,
-                    h.asset_class.value,
-                    _dec_to_text(h.quantity),
-                    _dec_to_text(h.unit_price),
-                    h.price_source.value,
-                    _dec_to_text(h.market_value),
-                    h.currency,
-                ]
-                for h in holdings
-            ],
-        )
-        written.append(hold_path)
-
-        txns = self.get_transactions()
-        txn_path = out_dir / "transactions.csv"
-        _write_csv(
-            txn_path,
-            [
-                "txn_id",
-                "account_id",
-                "statement_id",
-                "posted_date",
-                "dedup_fingerprint",
-                "amount",
-                "currency",
-                "settled_usd_amount",
-                "raw_description",
-                "normalized_merchant",
-                "card_member_hint",
-                "is_internal_transfer",
-                "transfer_pair_id",
-                "life_event_id",
-                "rule_id",
-                "auto_category_id",
-                "auto_member_ids",
-                "ai_category_id",
-                "ai_member_ids",
-                "ai_confidence",
-                "ai_job_id",
-            ],
-            [
-                [
-                    t.txn_id,
-                    t.account_id,
-                    t.statement_id,
-                    t.posted_date.isoformat(),
-                    t.dedup_fingerprint,
-                    _dec_to_text(t.amount),
-                    t.currency,
-                    _opt_dec_to_text(t.settled_usd_amount) or "",
-                    t.raw_description,
-                    t.normalized_merchant,
-                    t.card_member_hint or "",
-                    "true" if t.is_internal_transfer else "false",
-                    t.transfer_pair_id or "",
-                    t.life_event_id or "",
-                    t.rule_id or "",
-                    t.auto_category_id or "",
-                    _members_to_text(t.auto_member_ids) or "",
-                    t.ai_category_id or "",
-                    _members_to_text(t.ai_member_ids) or "",
-                    _opt_dec_to_text(t.ai_confidence) or "",
-                    t.ai_job_id or "",
-                ]
-                for t in txns
-            ],
-        )
-        written.append(txn_path)
-
-        pay_links = self.get_statement_payment_links()
-        pay_path = out_dir / "statement_payment_links.csv"
-        _write_csv(
-            pay_path,
-            ["statement_id", "txn_id", "source", "notes", "linked_at"],
-            [
-                [
-                    link.statement_id,
-                    link.txn_id,
-                    link.source.value,
-                    link.notes or "",
-                    link.linked_at.isoformat(),
-                ]
-                for link in pay_links
-            ],
-        )
-        written.append(pay_path)
+        for filename, headers, rows in exports:
+            dest = out_dir / filename
+            _write_csv(dest, headers, rows)
+            written.append(dest)
         return written
 
 
@@ -1027,6 +942,5 @@ def _write_csv(path: Path, headers: Sequence[str], rows: Sequence[Sequence[str]]
     with tmp_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(headers)
-        for row in rows:
-            writer.writerow(row)
+        writer.writerows(rows)
     tmp_path.replace(path)

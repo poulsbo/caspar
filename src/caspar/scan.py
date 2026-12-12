@@ -14,6 +14,7 @@ from caspar.parsers import (
     parse_csv_statements,
 )
 from caspar.reconcile import compute_file_sha256
+from caspar.workspace import check_statement_files_integrity, resolve_source_dir_root
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -117,7 +118,6 @@ def _slice_covered(parsed: ParsedStatement, committed_stmts: Sequence[StatementR
 
 
 def scan_statements(
-    data_dir: Path,
     statements_dir: Path,
     config: WorkspaceConfig,
     store: LedgerStore,
@@ -125,23 +125,9 @@ def scan_statements(
     source_dir: str | None = None,
 ) -> ScanReport:
     """Scan statements_dir (or one source_dir) read-only and triage every statement file."""
-    del data_dir  # ledger is already bound via store; signature stays aligned with other ops
     stmt_root = statements_dir.expanduser().resolve()
-    if not stmt_root.is_dir():
-        raise CasparError(f"Statements directory does not exist: {stmt_root}")
-
-    if source_dir is not None:
-        scan_root = (stmt_root / source_dir).resolve()
-        if not scan_root.is_relative_to(stmt_root) or scan_root.parent != stmt_root or source_dir.startswith("."):
-            raise CasparError(
-                f"Invalid --source-dir {source_dir!r}: must be a top-level subdirectory inside {stmt_root}"
-            )
-        if not scan_root.is_dir():
-            raise CasparError(f"Source directory does not exist: {scan_root}")
-        scanned_scope = f"{stmt_root}/{source_dir}"
-    else:
-        scan_root = stmt_root
-        scanned_scope = str(stmt_root)
+    scan_root = resolve_source_dir_root(statements_dir, source_dir)
+    scanned_scope = f"{stmt_root}/{source_dir}" if source_dir is not None else str(stmt_root)
 
     acct_map = {a.account_id: a for a in config.accounts.accounts}
     accts_by_dir: dict[str, list[Account]] = {}
@@ -158,38 +144,8 @@ def scan_statements(
             stmt_dir = stmt_acct.resolved_source_dir() if stmt_acct is not None else stmt.source_file.split("/", 1)[0]
             if stmt_dir != source_dir:
                 continue
-
-        files_to_verify = [(stmt.source_file, stmt.file_sha256)] + [
-            (comp.path, comp.sha256) for comp in stmt.companion_files
-        ]
-        for rel_p, expected_sha in files_to_verify:
-            resolved_p = (stmt_root / rel_p).resolve()
-            if not resolved_p.is_relative_to(stmt_root):
-                integrity_issues.append(
-                    IntegrityIssue(
-                        statement_id=stmt.statement_id,
-                        path=rel_p,
-                        reason="path escapes statements_dir",
-                    )
-                )
-            elif not resolved_p.is_file():
-                integrity_issues.append(
-                    IntegrityIssue(
-                        statement_id=stmt.statement_id,
-                        path=rel_p,
-                        reason="missing file",
-                    )
-                )
-            else:
-                actual_sha = compute_file_sha256(resolved_p.read_bytes())
-                if actual_sha != expected_sha:
-                    integrity_issues.append(
-                        IntegrityIssue(
-                            statement_id=stmt.statement_id,
-                            path=rel_p,
-                            reason=f"SHA-256 mismatch (expected {expected_sha[:12]}..., got {actual_sha[:12]}...)",
-                        )
-                    )
+        for _kind, rel_p, reason in check_statement_files_integrity(stmt_root, stmt):
+            integrity_issues.append(IntegrityIssue(statement_id=stmt.statement_id, path=rel_p, reason=reason))
 
     # 2. Discover directory tree
     disc = discover_statement_files(scan_root, stmt_root)
@@ -234,37 +190,48 @@ def scan_statements(
             f"uncommitted configured account(s) in same source_dir: {missing_s}"
         )
 
+    def _record_already_ingested(
+        sdir: str,
+        rel_path: str,
+        matched: Sequence[StatementRecord],
+        *,
+        companion_paths: tuple[str, ...] = (),
+        fallback_accounts: set[str] | None = None,
+    ) -> None:
+        covered_accts = {s.account_id for s in matched} or (fallback_accounts or set())
+        already_ingested.append(
+            AlreadyIngestedItem(
+                source_dir=sdir,
+                path=rel_path,
+                companion_paths=companion_paths,
+                statement_ids=tuple(sorted({s.statement_id for s in matched})),
+                account_ids=tuple(sorted(covered_accts)),
+                partial_coverage_note=_partial_coverage_note(sdir, covered_accts),
+            )
+        )
+
     # 3. Classify stem-matched CSV+PDF pairs
     for pair in disc.pairs:
         if pair.source_dir not in accts_by_dir:
             continue
         dir_acct_ids = {a.account_id for a in accts_by_dir[pair.source_dir]}
         pdf_rel = pair.pdf_path.relative_to(stmt_root).as_posix()
-        paired_csv_rels: list[str] = []
-        for cp in (pair.csv_path, pair.positions_csv_path, pair.activity_csv_path):
-            if cp is not None:
-                paired_csv_rels.append(cp.relative_to(stmt_root).as_posix())
+        paired_csv_rels = tuple(
+            cp.relative_to(stmt_root).as_posix()
+            for cp in (pair.csv_path, pair.positions_csv_path, pair.activity_csv_path)
+            if cp is not None
+        )
 
         pdf_sha = compute_file_sha256(pair.pdf_path.read_bytes())
         matched_stmts = [s for s in stmts_by_file_sha.get(pdf_sha, ()) if s.account_id in dir_acct_ids]
         if matched_stmts:
-            covered_accts = {s.account_id for s in matched_stmts}
-            already_ingested.append(
-                AlreadyIngestedItem(
-                    source_dir=pair.source_dir,
-                    path=pdf_rel,
-                    companion_paths=tuple(paired_csv_rels),
-                    statement_ids=tuple(sorted({s.statement_id for s in matched_stmts})),
-                    account_ids=tuple(sorted(covered_accts)),
-                    partial_coverage_note=_partial_coverage_note(pair.source_dir, covered_accts),
-                )
-            )
+            _record_already_ingested(pair.source_dir, pdf_rel, matched_stmts, companion_paths=paired_csv_rels)
         else:
             pending_extractions.append(
                 PendingExtractionItem(
                     source_dir=pair.source_dir,
                     pdf_path=pdf_rel,
-                    paired_csv_paths=tuple(paired_csv_rels),
+                    paired_csv_paths=paired_csv_rels,
                 )
             )
 
@@ -277,17 +244,7 @@ def scan_statements(
         pdf_sha = compute_file_sha256(pdf_p.read_bytes())
         matched_stmts = [s for s in stmts_by_file_sha.get(pdf_sha, ()) if s.account_id in dir_acct_ids]
         if matched_stmts:
-            covered_accts = {s.account_id for s in matched_stmts}
-            already_ingested.append(
-                AlreadyIngestedItem(
-                    source_dir=sdir,
-                    path=pdf_rel,
-                    companion_paths=(),
-                    statement_ids=tuple(sorted({s.statement_id for s in matched_stmts})),
-                    account_ids=tuple(sorted(covered_accts)),
-                    partial_coverage_note=_partial_coverage_note(sdir, covered_accts),
-                )
-            )
+            _record_already_ingested(sdir, pdf_rel, matched_stmts)
         else:
             same_folder_csvs = [
                 cp.relative_to(stmt_root).as_posix()
@@ -336,17 +293,7 @@ def scan_statements(
                 )
                 continue
             if committed_for_csv:
-                covered_accts = {s.account_id for s in committed_for_csv}
-                already_ingested.append(
-                    AlreadyIngestedItem(
-                        source_dir=sdir,
-                        path=csv_rel,
-                        companion_paths=(),
-                        statement_ids=tuple(sorted({s.statement_id for s in committed_for_csv})),
-                        account_ids=tuple(sorted(covered_accts)),
-                        partial_coverage_note=_partial_coverage_note(sdir, covered_accts),
-                    )
-                )
+                _record_already_ingested(sdir, csv_rel, committed_for_csv)
                 continue
             try:
                 parsed_dual = parse_csv_statements(csv_p, dual_pos, config, source_rel_path=csv_rel)
@@ -395,17 +342,7 @@ def scan_statements(
             parsed_list = parse_csv_statements(csv_p, prof, config, source_rel_path=csv_rel)
         except CasparError as exc:
             if committed_for_csv and "contained zero parseable transactions" in str(exc):
-                covered_accts = {s.account_id for s in committed_for_csv}
-                already_ingested.append(
-                    AlreadyIngestedItem(
-                        source_dir=sdir,
-                        path=csv_rel,
-                        companion_paths=(),
-                        statement_ids=tuple(sorted({s.statement_id for s in committed_for_csv})),
-                        account_ids=tuple(sorted(covered_accts)),
-                        partial_coverage_note=_partial_coverage_note(sdir, covered_accts),
-                    )
-                )
+                _record_already_ingested(sdir, csv_rel, committed_for_csv)
             else:
                 unmatched_csvs.append((sdir, csv_rel))
             continue
@@ -413,16 +350,11 @@ def scan_statements(
         uncommitted_slices = [p for p in parsed_list if not _slice_covered(p, committed_stmts)]
         if not uncommitted_slices:
             matching_for_slices = [s for s in committed_for_csv if s.account_id in {p.account_id for p in parsed_list}]
-            covered_accts = {s.account_id for s in matching_for_slices} or {p.account_id for p in parsed_list}
-            already_ingested.append(
-                AlreadyIngestedItem(
-                    source_dir=sdir,
-                    path=csv_rel,
-                    companion_paths=(),
-                    statement_ids=tuple(sorted({s.statement_id for s in matching_for_slices})),
-                    account_ids=tuple(sorted(covered_accts)),
-                    partial_coverage_note=_partial_coverage_note(sdir, covered_accts),
-                )
+            _record_already_ingested(
+                sdir,
+                csv_rel,
+                matching_for_slices,
+                fallback_accounts={p.account_id for p in parsed_list},
             )
         else:
             ready_standalone.append(

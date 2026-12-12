@@ -26,7 +26,9 @@ from caspar.models import (
     StatementPaymentStatus,
     StoredMonthlyReview,
     WorkspaceConfig,
+    format_decimal,
     utc_now,
+    write_text_atomic,
 )
 
 if TYPE_CHECKING:
@@ -238,9 +240,8 @@ def render_markdown_report(
         lines.append("| Symbol | Name | Asset Class | Total Shares | USD Market Value | % of Portfolio | Accounts |")
         lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | :--- |")
         for h in holdings.rows:
-            qty_s = f"{h.quantity.normalize():f}" if h.quantity != Decimal("0") else "0"
             lines.append(
-                f"| `{h.symbol}` | {h.name} | `{h.asset_class}` | {qty_s} | "
+                f"| `{h.symbol}` | {h.name} | `{h.asset_class}` | {format_decimal(h.quantity)} | "
                 f"{_fmt_money(h.usd_value)} | {h.portfolio_pct:.1f}% | {', '.join(h.accounts)} |"
             )
     else:
@@ -506,10 +507,7 @@ def generate_report(
     else:
         suffix = "" if member_scope == "everyone" else f"_{member_scope}"
         dest = data_dir / "reports" / f"report_{target_month}{suffix}.md"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
-    tmp.write_text(markdown, encoding="utf-8")
-    tmp.replace(dest)
+    write_text_atomic(dest, markdown)
 
     above_count = sum(1 for c in cf.categories if c.status == BehaviorStatus.ABOVE_BAND)
     unverified_count = sum(1 for s in statements if s.reconciliation_status != ReconciliationStatus.VERIFIED)
