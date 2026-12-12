@@ -150,6 +150,10 @@ def _opt_dec_to_text(value: Decimal | None) -> str | None:
     return None if value is None else format_decimal(value)
 
 
+def _companions_to_json(companions: Sequence[CompanionFile]) -> str:
+    return json.dumps([c.model_dump(mode="json") for c in companions], sort_keys=True)
+
+
 def _members_to_text(value: Literal["shared"] | list[str] | None) -> str | None:
     if value is None or value == "shared":
         return value
@@ -543,10 +547,7 @@ class LedgerStore:
         holdings: Sequence[HoldingSnapshot],
         transactions: Sequence[TransactionRecord],
     ) -> None:
-        companions_json = json.dumps(
-            [c.model_dump(mode="json") for c in statement.companion_files],
-            sort_keys=True,
-        )
+        companions_json = _companions_to_json(statement.companion_files)
         conn.execute(
             """
             INSERT INTO statements (
@@ -787,11 +788,14 @@ class LedgerStore:
                     "source_file",
                     "source_format",
                     "file_sha256",
+                    "companion_files_json",
                     "period_start",
                     "period_end",
                     "currency",
                     "opening_balance",
                     "closing_balance",
+                    "total_credits",
+                    "total_debits",
                     "reconciliation_status",
                     "reconciliation_delta",
                     "provenance",
@@ -804,11 +808,14 @@ class LedgerStore:
                         s.source_file,
                         s.source_format.value,
                         s.file_sha256,
+                        _companions_to_json(s.companion_files),
                         s.period_start.isoformat(),
                         s.period_end.isoformat(),
                         s.currency,
                         _opt_dec_to_text(s.opening_balance) or "",
                         _opt_dec_to_text(s.closing_balance) or "",
+                        _opt_dec_to_text(s.total_credits) or "",
+                        _opt_dec_to_text(s.total_debits) or "",
                         s.reconciliation_status.value,
                         format_decimal(s.reconciliation_delta),
                         s.provenance,

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
+import sqlite3
 import zipfile
 from datetime import date
 from decimal import Decimal
@@ -4449,3 +4451,256 @@ def test_inspect_pdf_local_helper_without_workspace(
     capsys.readouterr()
     assert run_cli(["inspect-pdf", str(scan_pdf)]) == 1
     assert "ocrmypdf" in capsys.readouterr().err
+
+
+def test_validate_fx_lossless_export_summary_pages_and_holdings_coverage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify FX validate coverage, lossless statements.csv, uniform --summary-pages, and scan/ingest holdings."""
+    data_dir = _setup_household_clean_fx(tmp_path, monkeypatch)
+    stmts_root = data_dir / "statements"
+    chase_dir = stmts_root / "chase_bank" / "2026"
+    vg_dir = stmts_root / "vanguard" / "2026"
+    chase_dir.mkdir(parents=True, exist_ok=True)
+    vg_dir.mkdir(parents=True, exist_ok=True)
+
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "vanguard_positions.yaml",
+        CsvProfile(
+            profile_id="vanguard_positions",
+            account_id="vanguard_taxable",
+            kind=CsvProfileKind.HOLDINGS,
+            filename_patterns=["vanguard_pos*.csv"],
+            symbol_column="Symbol",
+            name_column="Name",
+            quantity_column="Shares",
+            unit_price_column="Price",
+            market_value_column="Value",
+            currency_column="Currency",
+        ),
+    )
+    write_yaml_atomic(
+        data_dir / "config" / "csv_profiles" / "sapphire_fx.yaml",
+        CsvProfile(
+            profile_id="sapphire_fx",
+            account_id="sapphire_card",
+            filename_patterns=["sapphire_fx_*.csv"],
+            date_column="Date",
+            date_format="%Y-%m-%d",
+            description_column="Description",
+            amount_column="Amount",
+            currency_column="Currency",
+        ),
+    )
+
+    # Set a virtual CHF asset (adding temporary CHF FX rate so asset set validates, then clearing fx_rates)
+    assert run_cli(["fx", "set", "--from", "CHF", "--to", "USD", "--date", "2026-01-01", "--rate", "1.12"]) == 0
+    assert (
+        run_cli(
+            [
+                "asset",
+                "set",
+                "swiss_watch",
+                "--name",
+                "Collector Watch",
+                "--category",
+                "other",
+                "--currency",
+                "CHF",
+                "--value",
+                "5000",
+                "--date",
+                "2026-10-15",
+                "--ownership",
+                "alex=1.0",
+            ]
+        )
+        == 0
+    )
+
+    # Ingest standalone Vanguard positions CSV with GBP holding on historical date 2026-10-15
+    vg_pos_csv = vg_dir / "vanguard_pos.csv"
+    vg_pos_csv.write_text(
+        "Symbol,Name,Shares,Price,Value,Currency\nVWRL,Vanguard FTSE All-World,10,100.00,1000.00,GBP\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["ingest", str(vg_pos_csv), "--as-of", "2026-10-15"]) == 0
+
+    # Ingest paired Chase checking CSV + PDF with explicit total_credits & total_debits
+    chase_csv = chase_dir / "chase_checking_2026-10.csv"
+    chase_csv.write_text(
+        "Date,Description,Amount,Opening,Closing\n"
+        "2026-10-05,PAYROLL,300.00,1000.00,1250.00\n"
+        "2026-10-12,GROCERY,-50.00,1000.00,1250.00\n",
+        encoding="utf-8",
+    )
+    chase_pdf = chase_dir / "chase_checking_2026-10.pdf"
+    chase_pdf_bytes = _build_minimal_pdf(
+        [
+            "Statement Period 2026-10-01 to 2026-10-31",
+            "Beginning Balance $1,000.00 Ending Balance $1,250.00",
+            "Total Credits $300.00 Total Debits $50.00",
+        ]
+    )
+    chase_pdf.write_bytes(chase_pdf_bytes)
+    chase_pdf_sha = hashlib.sha256(chase_pdf_bytes).hexdigest()
+    assert (
+        run_cli(
+            [
+                "ingest",
+                "--csv",
+                str(chase_csv),
+                "--pdf",
+                str(chase_pdf),
+                "--period",
+                "2026-10-01..2026-10-31",
+                "--opening",
+                "1000.00",
+                "--closing",
+                "1250.00",
+                "--total-credits",
+                "300.00",
+                "--total-debits",
+                "50.00",
+            ]
+        )
+        == 0
+    )
+
+    # Ingest foreign-currency card transactions: CAD (no settled USD) and JPY (explicit settled USD)
+    assert run_cli(["fx", "set", "--from", "CAD", "--to", "USD", "--date", "2026-01-01", "--rate", "0.73"]) == 0
+    assert run_cli(["fx", "set", "--from", "JPY", "--to", "USD", "--date", "2026-01-01", "--rate", "0.0067"]) == 0
+    sapphire_csv = chase_dir / "sapphire_fx_2026-10.csv"
+    sapphire_csv.write_text(
+        "Date,Description,Amount,Currency\n2026-10-10,TORONTO CAFE,-20.00,CAD\n2026-10-12,TOKYO RAMEN,-7500,JPY\n",
+        encoding="utf-8",
+    )
+    assert run_cli(["ingest", str(sapphire_csv)]) == 0
+    with sqlite3.connect(data_dir / "ledger" / "caspar.db") as conn:
+        conn.execute("UPDATE transactions SET settled_usd_amount = '-50' WHERE currency = 'JPY'")
+        conn.commit()
+
+    # 1. Complete FX coverage in caspar validate: reports ALL missing currencies across config & ledger
+    write_yaml_atomic(data_dir / "config" / "fx_rates.yaml", FxRatesConfig(fx_rates=[]))
+    capsys.readouterr()
+    assert run_cli(["validate"]) == 1
+    fx_err = capsys.readouterr().err
+    for missing_cur in ("CAD", "CHF", "EUR", "GBP"):
+        assert f"missing USD FX rate pair for currency '{missing_cur}'" in fx_err
+    assert "JPY" not in fx_err
+
+    # Date-aware FX check: rate dated after transaction fails with earliest needed date; adding earlier rate passes
+    write_yaml_atomic(
+        data_dir / "config" / "fx_rates.yaml",
+        FxRatesConfig(
+            fx_rates=[
+                FxRate(from_currency="EUR", to_currency="USD", rate_date=date(2026, 1, 1), rate=Decimal("1.10")),
+                FxRate(from_currency="CHF", to_currency="USD", rate_date=date(2026, 1, 1), rate=Decimal("1.12")),
+                FxRate(from_currency="GBP", to_currency="USD", rate_date=date(2026, 1, 1), rate=Decimal("1.27")),
+                FxRate(from_currency="CAD", to_currency="USD", rate_date=date(2026, 10, 20), rate=Decimal("0.73")),
+            ]
+        ),
+    )
+    capsys.readouterr()
+    assert run_cli(["validate"]) == 1
+    cad_err = capsys.readouterr().err
+    assert "missing USD FX rate for currency 'CAD' on or before 2026-10-10" in cad_err
+    assert "'EUR'" not in cad_err
+    assert "'CHF'" not in cad_err
+    assert "'GBP'" not in cad_err
+
+    assert run_cli(["fx", "set", "--from", "CAD", "--to", "USD", "--date", "2026-10-01", "--rate", "0.73"]) == 0
+    assert run_cli(["validate"]) == 0
+
+    # 2. Lossless statements.csv in caspar export-csv (includes companion_files_json, total_credits, total_debits)
+    csv_out = tmp_path / "exported_csv"
+    assert run_cli(["export-csv", str(csv_out)]) == 0
+    with (csv_out / "statements.csv").open(encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        assert reader.fieldnames == [
+            "statement_id",
+            "account_id",
+            "source_file",
+            "source_format",
+            "file_sha256",
+            "companion_files_json",
+            "period_start",
+            "period_end",
+            "currency",
+            "opening_balance",
+            "closing_balance",
+            "total_credits",
+            "total_debits",
+            "reconciliation_status",
+            "reconciliation_delta",
+            "provenance",
+            "ingested_at",
+        ]
+        stmt_rows = list(reader)
+    paired_row = next(r for r in stmt_rows if r["account_id"] == "chase_checking")
+    assert paired_row["total_credits"] == "300"
+    assert paired_row["total_debits"] == "50"
+    assert json.loads(paired_row["companion_files_json"]) == [
+        {"path": "chase_bank/2026/chase_checking_2026-10.pdf", "sha256": chase_pdf_sha}
+    ]
+
+    # 3. Uniform --summary-pages >= 1 CLI validation (exit 2 across inspect-pdf, onboard start, export-ai extract)
+    for bad_pages in ("0", "-1"):
+        assert run_cli(["inspect-pdf", str(chase_pdf), "--summary-pages", bad_pages]) == 2
+        assert (
+            run_cli(
+                [
+                    "onboard",
+                    "start",
+                    "--account",
+                    "chase_checking",
+                    "--csv",
+                    str(chase_csv),
+                    "--pdf",
+                    str(chase_pdf),
+                    "--summary-pages",
+                    bad_pages,
+                ]
+            )
+            == 2
+        )
+        assert (
+            run_cli(
+                [
+                    "export-ai",
+                    "extract",
+                    "--csv",
+                    str(chase_csv),
+                    "--pdf",
+                    str(chase_pdf),
+                    "--summary-pages",
+                    bad_pages,
+                ]
+            )
+            == 2
+        )
+
+    # 4. Aligned scan vs. directory ingest holdings coverage semantics
+    store = LedgerStore(data_dir / "ledger" / "caspar.db")
+    stmt_count_before = len(store.get_statements())
+    capsys.readouterr()
+    assert run_cli(["--verbose", "scan", "--source-dir", "vanguard"]) == 0
+    vg_scan = capsys.readouterr().out
+    assert "[5] Already Ingested" in vg_scan
+    assert "vanguard/2026/vanguard_pos.csv" in vg_scan
+    assert "[4] Ready for Deterministic Ingest" not in vg_scan
+
+    # Directory ingest without --as-of skips already-committed standalone holdings CSV (no bogus date.today() commit)
+    assert run_cli(["ingest", "--source-dir", "vanguard"]) == 0
+    assert len(store.get_statements()) == stmt_count_before
+
+    # Directory ingest with same explicit --as-of skips; with a new explicit --as-of commits; explicit file rejects dup
+    assert run_cli(["ingest", "--source-dir", "vanguard", "--as-of", "2026-10-15"]) == 0
+    assert len(store.get_statements()) == stmt_count_before
+
+    assert run_cli(["ingest", "--source-dir", "vanguard", "--as-of", "2026-11-15"]) == 0
+    assert len(store.get_statements()) == stmt_count_before + 1
+
+    assert run_cli(["ingest", str(vg_pos_csv), "--as-of", "2026-10-15"]) == 1

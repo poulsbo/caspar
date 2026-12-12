@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from caspar.models import Account, CasparError, SourceFormat, StatementRecord, WorkspaceConfig
+from caspar.ingest import is_csv_slice_covered
+from caspar.models import Account, CasparError, StatementRecord, WorkspaceConfig
 from caspar.parsers import (
     discover_statement_files,
     find_unconfigured_accounts_in_csv,
@@ -20,7 +21,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
 
-    from caspar.models import ParsedStatement
     from caspar.storage import LedgerStore
 
 
@@ -95,26 +95,6 @@ class ScanReport:
     @property
     def has_errors(self) -> bool:
         return bool(self.integrity_issues or self.misplaced_root_files)
-
-
-def _slice_covered(parsed: ParsedStatement, committed_stmts: Sequence[StatementRecord]) -> bool:
-    for stmt in committed_stmts:
-        if stmt.account_id != parsed.account_id:
-            continue
-        shas = {stmt.file_sha256, *(c.sha256 for c in stmt.companion_files)}
-        if parsed.file_sha256 not in shas:
-            continue
-        if stmt.period_end == parsed.period_end:
-            return True
-        if parsed.holdings:
-            return True
-        if (
-            stmt.source_format == SourceFormat.CSV_PDF_PAIR
-            and stmt.period_start <= parsed.period_start
-            and parsed.period_end <= stmt.period_end
-        ):
-            return True
-    return False
 
 
 def scan_statements(
@@ -347,7 +327,7 @@ def scan_statements(
                 unmatched_csvs.append((sdir, csv_rel))
             continue
 
-        uncommitted_slices = [p for p in parsed_list if not _slice_covered(p, committed_stmts)]
+        uncommitted_slices = [p for p in parsed_list if not is_csv_slice_covered(p, committed_stmts)]
         if not uncommitted_slices:
             matching_for_slices = [s for s in committed_for_csv if s.account_id in {p.account_id for p in parsed_list}]
             _record_already_ingested(

@@ -27,11 +27,3 @@
 
 6. **PDF-Only Full Statement Extraction & Long-PDF Page Chunking:**
    - Full transaction-table and holdings-table extraction from redacted digital PDF text layers (with indexed page chunking for >8–10 page statements to avoid LLM output truncation, still gated by verbatim text-layer grounding and exact reconciliation) for PDF-only institutions or history older than bank CSV download windows.
-
-## Correctness & Consistency Quirks
-
-7. **Resolve Validation, Export, and CLI Edge-Case Quirks:**
-   - **Complete FX coverage checks in `caspar validate`:** Today, workspace validation stops after reporting the first missing non-USD FX currency and only inspects `balances`, `assets`, and `liabilities` (omitting non-USD `holdings` and `transactions` lacking `settled_usd_amount`). Report all missing FX currencies across every config and ledger table.
-   - **Lossless `statements.csv` in `caspar export-csv`:** Today, `statements.csv` omits `total_credits`, `total_debits`, and `companion_files_json`. Include all persisted statement columns so plain-text CSV backups are lossless.
-   - **Uniform `--summary-pages` CLI validation:** Today, `caspar inspect-pdf` rejects `--summary-pages < 1` as a usage error (exit `2`), whereas `caspar onboard start` and `caspar export-ai extract` defer the check to PDF extraction (exit `1`). Validate `--summary-pages >= 1` uniformly at the CLI boundary with exit `2`.
-   - **Align `scan` vs. `ingest` holdings coverage semantics:** Today, `caspar scan` treats any committed statement sharing a holdings CSV SHA-256 as covered, whereas `caspar ingest` only skips it for `CSV_PDF_PAIR` statements when `--as-of` is omitted; confirm intended contract in [`SPEC.md`](SPEC.md) and align both paths.

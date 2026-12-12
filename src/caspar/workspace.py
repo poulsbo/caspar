@@ -39,6 +39,8 @@ from caspar.reconcile import compute_file_sha256
 from caspar.storage import LedgerStore
 
 if TYPE_CHECKING:
+    from datetime import date
+
     from caspar.models import StatementRecord
 
 DEFAULT_CATEGORIES: Final[tuple[Category, ...]] = (
@@ -611,26 +613,46 @@ def _validate_ledger_refs(
                     f"of the same transfer ({tid!r} and {txn_opt.transfer_pair_id!r})"
                 )
 
-    non_usd_currencies = list(
-        dict.fromkeys(
-            cur
-            for cur in (
-                *(b.currency for b in balances),
-                *(
-                    e.currency
-                    for e in (*config.assets_liabilities.assets, *config.assets_liabilities.liabilities)
-                    if e.valuations
-                ),
-            )
-            if cur != USD
-        )
-    )
-    for cur_code in non_usd_currencies:
-        has_pair = any(
-            (r.from_currency == cur_code and r.to_currency == USD)
-            or (r.from_currency == USD and r.to_currency == cur_code)
+    required_fx: dict[str, date | None] = {}
+
+    def _require_fx(cur: str, req_date: date | None) -> None:
+        if cur == USD:
+            return
+        if cur not in required_fx:
+            required_fx[cur] = req_date
+        else:
+            existing = required_fx[cur]
+            if req_date is not None and (existing is None or req_date < existing):
+                required_fx[cur] = req_date
+
+    for acct in config.accounts.accounts:
+        _require_fx(acct.currency, None)
+    for entry in (*config.assets_liabilities.assets, *config.assets_liabilities.liabilities):
+        for val in entry.valuations:
+            _require_fx(entry.currency, val.as_of_date)
+    for stmt in statements:
+        _require_fx(stmt.currency, stmt.period_end)
+    for bal in balances:
+        _require_fx(bal.currency, bal.as_of_date)
+    for hold in holdings:
+        _require_fx(hold.currency, hold.as_of_date)
+    for txn in transactions:
+        if txn.settled_usd_amount is None:
+            _require_fx(txn.currency, txn.posted_date)
+
+    for cur_code in sorted(required_fx):
+        matching_dates = [
+            r.rate_date
             for r in config.fx_rates.fx_rates
-        )
-        if not has_pair:
+            if (r.from_currency == cur_code and r.to_currency == USD)
+            or (r.from_currency == USD and r.to_currency == cur_code)
+        ]
+        if not matching_dates:
             errors.append(f"config/fx_rates.yaml: missing USD FX rate pair for currency {cur_code!r}")
-            break
+        else:
+            earliest_needed = required_fx[cur_code]
+            if earliest_needed is not None and min(matching_dates) > earliest_needed:
+                errors.append(
+                    f"config/fx_rates.yaml: missing USD FX rate for currency {cur_code!r} "
+                    f"on or before {earliest_needed.isoformat()}"
+                )

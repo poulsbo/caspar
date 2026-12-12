@@ -562,12 +562,13 @@ def _ensure_account_source_dir(account: Account, file_source_dir: str, label: st
         )
 
 
-def _slice_already_committed(
+def is_csv_slice_covered(
     parsed: ParsedStatement,
     committed_stmts: Sequence[StatementRecord],
     *,
     has_explicit_as_of: bool = False,
 ) -> bool:
+    """Return True when a parsed standalone CSV slice is already covered by a committed statement."""
     for stmt in committed_stmts:
         if stmt.account_id != parsed.account_id:
             continue
@@ -576,15 +577,15 @@ def _slice_already_committed(
             continue
         if stmt.period_end == parsed.period_end:
             return True
-        if stmt.source_format == SourceFormat.CSV_PDF_PAIR:
-            if (
-                not parsed.holdings
-                and stmt.period_start <= parsed.period_start
-                and parsed.period_end <= stmt.period_end
-            ):
-                return True
-            if parsed.holdings and not has_explicit_as_of:
-                return True
+        if parsed.holdings and not has_explicit_as_of:
+            return True
+        if (
+            not parsed.holdings
+            and stmt.source_format == SourceFormat.CSV_PDF_PAIR
+            and stmt.period_start <= parsed.period_start
+            and parsed.period_end <= stmt.period_end
+        ):
+            return True
     return False
 
 
@@ -861,13 +862,17 @@ def ingest_path(
             rel_path = file_path.resolve().relative_to(stmt_root).as_posix()
             csv_sha = compute_file_sha256(file_path.read_bytes())
             dir_acct_ids = {a.account_id for a in accts_by_dir.get(file_source_dir, ())}
+            already_committed_in_dir = any(
+                s.account_id in dir_acct_ids and csv_sha in {s.file_sha256, *(c.sha256 for c in s.companion_files)}
+                for s in committed_stmts
+            )
             already_paired_in_dir = any(
                 s.source_format == SourceFormat.CSV_PDF_PAIR
                 and s.account_id in dir_acct_ids
                 and csv_sha in {s.file_sha256, *(c.sha256 for c in s.companion_files)}
                 for s in committed_stmts
             )
-            if explicit_profile_id is None and already_paired_in_dir:
+            if explicit_profile_id is None and already_committed_in_dir and as_of_date is None:
                 dual_match = match_dual_table_profiles(
                     file_path,
                     config.csv_profiles,
@@ -875,7 +880,7 @@ def ingest_path(
                     file_source_dir=file_source_dir,
                     accounts=config.accounts.accounts,
                 )
-                if dual_match is not None and as_of_date is None:
+                if dual_match is not None:
                     continue
 
             profile = match_csv_profile(
@@ -896,7 +901,7 @@ def ingest_path(
             new_slices = [
                 p
                 for p in parsed_list
-                if not _slice_already_committed(p, committed_stmts, has_explicit_as_of=(as_of_date is not None))
+                if not is_csv_slice_covered(p, committed_stmts, has_explicit_as_of=(as_of_date is not None))
             ]
             if not new_slices:
                 continue

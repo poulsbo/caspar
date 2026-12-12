@@ -150,6 +150,16 @@ def _parse_bool_arg(raw: str) -> bool:
     raise CasparUsageError(f"Expected 'true' or 'false', got {raw!r}")
 
 
+def _parse_positive_int_arg(raw: str) -> int:
+    try:
+        val = int(raw.strip())
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"must be an integer >= 1, got {raw!r}") from exc
+    if val < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {val}")
+    return val
+
+
 def _opt_path(raw: object) -> Path | None:
     return Path(str(raw)) if raw is not None else None
 
@@ -265,7 +275,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_insp_pdf.add_argument("pdf_path", help="Path to PDF file to inspect")
     p_insp_pdf.add_argument(
         "--summary-pages",
-        type=int,
+        type=_parse_positive_int_arg,
         default=2,
         help="Number of leading PDF pages to inspect through the financial-summary allowlist (default: 2)",
     )
@@ -325,7 +335,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_onb_start.add_argument(
         "--summary-pages",
-        type=int,
+        type=_parse_positive_int_arg,
         default=2,
         help="Number of leading PDF pages to extract summary text from (default: 2)",
     )
@@ -416,7 +426,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--activity-profile", default=None, help="Explicit activity CSV profile ID for extract")
     p_exp.add_argument(
         "--summary-pages",
-        type=int,
+        type=_parse_positive_int_arg,
         default=2,
         help="Number of leading PDF pages to extract summary text from (default: 2)",
     )
@@ -1389,10 +1399,12 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             _info(inspect_csv_file(Path(str(args.csv_path)).expanduser().resolve()))
             return 0
         if cmd == "inspect-pdf":
-            summary_pages = int(args.summary_pages)
-            if summary_pages < 1:
-                raise CasparUsageError(f"--summary-pages must be >= 1, got {summary_pages}")
-            _info(inspect_pdf_file(Path(str(args.pdf_path)).expanduser().resolve(), summary_pages=summary_pages))
+            _info(
+                inspect_pdf_file(
+                    Path(str(args.pdf_path)).expanduser().resolve(),
+                    summary_pages=int(args.summary_pages),
+                )
+            )
             return 0
 
         data_dir = resolve_data_dir(args.data_dir)
