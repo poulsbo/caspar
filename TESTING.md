@@ -4,14 +4,18 @@ Caspar keeps its test suite intentionally minimal and **purely behavioral**. Tes
 
 ## Running Tests & Static Gates
 
+Matches [`AGENTS.md`](AGENTS.md) §5:
+
 ```bash
-uv run pytest -v                        # Behavioral CLI test suite
-uv run mypy                             # Strict static type check (+ pydantic.mypy)
-uv run ruff check src/ tests/           # Lint & typing-style rules
 uv run ruff format --check src/ tests/  # Formatting check
+uv run ruff check src/ tests/           # Lint & typing-style rules
+uv run mypy src tests                   # Strict static type check (+ pydantic.mypy)
+uv run pytest -v                        # Behavioral CLI test suite
 ```
 
 ## Behavioral Test Inventory ([`tests/test_cli_flows.py`](tests/test_cli_flows.py))
+
+> **Spec Alignment Note:** The inventory below reflects the 19 tests currently implemented in `tests/test_cli_flows.py` (which still exercise `caspar validate` and exit `1` for domain errors). [`SPEC.md`](SPEC.md) §4.1, §4.2, and §8 (`caspar doctor`, fine-grained exit codes `3`/`10`–`16`, and structured `telemetry.jsonl`) are specified ahead of code and will update/expand these tests once implemented.
 
 | Test | Core Flows & Invariants Verified |
 | :--- | :--- |

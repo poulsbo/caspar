@@ -13,20 +13,17 @@ Use this skill whenever operating Caspar's household finance workflow: triaging 
 
 ## Core Operational Principles
 
-1. **Enforce the Local vs. Redacted-Outbox Boundary:**
-   - **Local Execution (Operator Terminal — or Verified On-Device Tier D Environment):** Run all CLI commands that touch `<data-dir>` or `<statements_dir>` (`doctor`, `scan`, `onboard start`/`finish`, `ingest`, `export-ai`, `import-ai`, `backtest`, `report`, `export-csv`, `inspect-csv`, `rule`, `override`, `payment-link`, `asset`, `liability`, `life-event`, `fx`) locally. Perform any raw CSV, PDF, `config/*.yaml`, or `$XDG_STATE_HOME/caspar/telemetry.jsonl` inspection strictly locally.
-   - **Cloud AI Job Solving (`agy` with `Enable Telemetry = OFF`):** Cloud `agy` sessions act strictly as a **stateless solver at the redacted-outbox boundary**. They read **only** `ai_jobs/outbox/<job_id>.md` (or `.zip` contents) and produce strictly token-compliant JSON for `ai_jobs/inbox/<job_id>.json`. Cloud `agy` sessions MUST NOT read `statements_dir/`, `config/*.yaml`, `ledger/caspar.db`, `ops_log.jsonl`, `$XDG_STATE_HOME/caspar/telemetry.jsonl`, `reports/`, or `ai_jobs/.redaction_maps/`, and MUST NOT run live-workspace CLI commands whose `stdout`/`stderr` emit unredacted household data.
-   - Confirm `Enable Telemetry = OFF` before handing any `ai_jobs/outbox/` bundle to `agy`.
-   - *(Note: In a strictly on-device Tier D environment with zero outbound network transmission, raw workspace inspection remains inside the local trust boundary; all `--dry-run`, confirmation, and `ai_jobs/` JSON contracts still apply identically.)*
-2. **Enforce `<statements_dir>/<source_dir>/<YYYY>/` Placement:**
-   - Resolve workspace (`--data-dir` / `CASPAR_DATA_DIR` / `~/.config/caspar.yaml`) and `statements_dir` (`--statements-dir` / `CASPAR_STATEMENTS_DIR` / `~/.config/caspar.yaml` / `config/household.yaml`).
-   - All CSV and PDF files belong under `<statements_dir>/<source_dir>/<YYYY>/` using the institution's original filenames (for example `chase/2026/`, `fidelity/2026/`, `fidelity_visa/2026/`).
-   - Independent statement streams under the same parent brand MUST live in separate `<source_dir>/` directories via explicit `source_dir` on accounts and CSV profiles (e.g., `institution: "Fidelity"` with `source_dir: fidelity` for consolidated brokerage/CMA/IRA vs. `institution: "Fidelity"` with `source_dir: fidelity_visa` for the standalone Rewards Visa card).
-   - Never ingest files outside `statements_dir`, at the bare root of `statements_dir`, or from a mismatched `<source_dir>/`. Caspar leaves statement files permanently in place and never moves or renames them.
-3. **Preview With `--dry-run`, Interpret Exit Codes, and Confirm Before Real Mutations:**
-   - Before executing ANY state-mutating command (`onboard finish`, `ingest`, `import-ai`), run it with `--dry-run`, review the exact statements, accounts, period dates, balances, reconciliation status/deltas, categories, or YAML changes, and obtain explicit confirmation.
-   - Check Caspar's global exit codes (`SPEC.md` §4.1): **`0`** = clean success; **`3`** = succeeded with borderline warnings (review finding codes before proceeding); **`2`** = usage/config error; **`10`** = workspace/integrity/SHA-256/placement error; **`11`** = duplicate statement or already-applied `job_id`; **`12`** = CSV profile/parse or encrypted/scanned PDF error; **`13`** = PDF grounding or AI schema/token error; **`14`** = reconciliation mismatch (rolled back); **`15`** = missing/invalid FX rate; **`16`** = backtest diff.
-   - Only real (non-dry-run) mutating runs append to `ops_log.jsonl` (and archive applied AI JSON responses to `ai_jobs/applied/<job_id>.json`). `--dry-run`, `doctor`, `scan`, `backtest`, `report`, `export-csv`, and `export-ai` NEVER mutate `<data-dir>` or `ops_log.jsonl`; every invocation appends structured forensic telemetry to the external rotated log at `$XDG_STATE_HOME/caspar/telemetry.jsonl` (inspect locally by `run_id`, `job_id`, `statement_id`, or `input_set_hash` when diagnosing failures or warnings).
+1. **Enforce the Local vs. Redacted-Outbox Boundary ([`PRIVACY.md`](../../../PRIVACY.md) §5–§6):**
+   - **Local Execution (Operator Terminal — or Verified On-Device Tier D Environment):** Run all CLI commands touching `<data-dir>` or `<statements_dir>` locally, and perform any raw CSV, PDF, `config/*.yaml`, or `$XDG_STATE_HOME/caspar/telemetry.jsonl` inspection strictly locally.
+   - **Cloud AI Job Solving (`agy` with `Enable Telemetry = OFF`):** Treat cloud `agy` strictly as a stateless solver at the redacted-outbox boundary: read **only** `ai_jobs/outbox/<job_id>.md` (or `.zip` contents) and emit strictly token-compliant JSON for `ai_jobs/inbox/<job_id>.json`. Never read live household files or run live-workspace CLI commands from cloud `agy`; verify `Enable Telemetry = OFF` before every handoff.
+   - *(Note: In a strictly on-device Tier D environment with zero outbound network transmission, raw workspace inspection stays inside the local trust boundary; all `--dry-run`, confirmation, and `ai_jobs/` JSON contracts still apply identically.)*
+2. **Enforce `<statements_dir>/<source_dir>/<YYYY>/` Placement (`SPEC.md` §3.1–§3.2):**
+   - Resolve workspace (`--data-dir`) and `statements_dir` (`--statements-dir`) using the precedence in `SPEC.md` §3.1.
+   - Keep all CSV and PDF files in place under `<statements_dir>/<source_dir>/<YYYY>/` with original institution filenames (e.g., `chase/2026/`, `fidelity/2026/`, `fidelity_visa/2026/`), separating independent streams under the same parent brand via explicit `source_dir`. Never ingest files outside `statements_dir`, at its bare root, or from a mismatched `<source_dir>/`; Caspar never moves or renames source files.
+3. **Preview With `--dry-run`, Check Exit Codes, and Confirm Before Real Mutations:**
+   - Before executing ANY state-mutating command (`onboard finish`, `ingest`, `import-ai`), run it with `--dry-run`, review the exact accounts, periods, balances, reconciliation status/deltas, categories, or YAML changes, and obtain explicit confirmation.
+   - Check global exit codes (`SPEC.md` §4.1): **`0`** = clean success; **`3`** = succeeded with borderline warnings (review finding codes before proceeding); **`2`** = usage/config error; **`10`–`16`** = domain failures (workspace/integrity `10`, duplicate `11`, parse/profile/PDF `12`, grounding/AI contract `13`, reconciliation mismatch `14`, FX `15`, backtest diff `16`).
+   - Only real (non-dry-run) mutating runs append to `ops_log.jsonl` and archive applied AI JSON to `ai_jobs/applied/<job_id>.json`. Every invocation writes structured forensic telemetry to `$XDG_STATE_HOME/caspar/telemetry.jsonl` (`SPEC.md` §8) without mutating `<data-dir>`—inspect locally by `run_id`, `job_id`, `statement_id`, or `input_set_hash` when diagnosing failures or warnings.
 4. **Preserve Human Ownership:** Never hand-edit `config/overrides.yaml` to replace human overrides; use `override set` and `payment-link set` when requested.
 
 ---
@@ -72,7 +69,8 @@ When `scan` identifies a new institution or a new account inside an existing `<s
      [--source-dir <source_dir>] --type <type> --currency USD \
      --ownership <member=weight> --default-member <shared|member_id> \
      --identifier "<acct_or_last4>" \
-     [--csv <transactions_or_single.csv>] [--positions-csv <positions.csv>] --pdf <statement.pdf>
+     [--csv <transactions_or_single.csv>] \
+     [--positions-csv <positions.csv> [--activity-csv <activity.csv>]] --pdf <statement.pdf>
 
    # Or attach new CSV profiles to an existing account
    uv run caspar onboard start --account <existing_account_id> --csv <csv> --pdf <pdf>
@@ -83,9 +81,11 @@ When `scan` identifies a new institution or a new account inside an existing `<s
    - Keep proposed `filename_patterns` generic and scoped by `source_dir`—never embed real account numbers or card suffixes in profile regexes.
 5. **Dry-run, confirm, and apply locally:**
    ```bash
-   uv run caspar onboard finish ai_jobs/inbox/<job_id>.json --csv <csv> --pdf <pdf> --dry-run
+   uv run caspar onboard finish ai_jobs/inbox/<job_id>.json \
+     (--csv <csv> | --positions-csv <pos_csv> [--activity-csv <act_csv>]) --pdf <pdf> --dry-run
    # After confirmation:
-   uv run caspar onboard finish ai_jobs/inbox/<job_id>.json --csv <csv> --pdf <pdf>
+   uv run caspar onboard finish ai_jobs/inbox/<job_id>.json \
+     (--csv <csv> | --positions-csv <pos_csv> [--activity-csv <act_csv>]) --pdf <pdf>
    ```
    - If `--dry-run` fails (exits `10`–`14`), inspect the local diagnostics and `$XDG_STATE_HOME/caspar/telemetry.jsonl` locally; do **not** paste raw CSV rows, raw PDF pages, or raw telemetry log lines into cloud `agy`—pass only redacted diagnostic facts so the solver can revise `ai_jobs/inbox/<job_id>.json`.
    - `onboard finish` writes `config/accounts.yaml` and `config/csv_profiles/*.yaml` ONLY (orthogonal to `ledger/caspar.db`). Proceed to Step 3 to ingest the statement.
@@ -138,17 +138,17 @@ uv run caspar ingest --csv <csv> --pdf <pdf> \
 
 ### 4. Categorization, Reconciliation & Monthly Review
 
-All three workflows follow the same **local export → local pre-send check → `agy` (`Enable Telemetry = OFF`) solve on `outbox/` only → local `--dry-run` → confirm → local `import-ai`** boundary:
+All three workflows follow the same **local export (`--format md` for direct local audit; omit for default `.zip`) → local pre-send check → `agy` (`Enable Telemetry = OFF`) solve on `outbox/` only → local `--dry-run` → confirm → local `import-ai`** boundary:
 
 - **Uncategorized transactions (`categorize`):**
   1. **Keep sensitive descriptions local first:** Before running `export-ai categorize`, classify sensitive or identifying transactions (medical/legal providers, personal P2P payees, employer payroll strings) locally via `uv run caspar override set ...` or `uv run caspar rule add ...`. Because `export-ai categorize` exports **only** transactions with no override, no active rule match, and not marked as internal transfers, those descriptions never enter `outbox/`.
-  2. Export locally (`uv run caspar export-ai categorize [--month YYYY-MM]`), check `ai_jobs/outbox/<job_id>.md`, solve in `agy` (`Enable Telemetry = OFF`) to `ai_jobs/inbox/<job_id>.json`, then run `import-ai --dry-run` and `import-ai` locally.
+  2. Export locally (`uv run caspar export-ai categorize [--month YYYY-MM] --format md`), check `ai_jobs/outbox/<job_id>.md`, solve in `agy` (`Enable Telemetry = OFF`) to `ai_jobs/inbox/<job_id>.json`, then run `import-ai --dry-run` and `import-ai` locally.
   3. **Shrink future exposure:** After import, graduate recurring `proposed_rules[]` into `config/rules.yaml` with `uv run caspar rule add ...` so subsequent months export progressively fewer descriptions.
 - **Reconciliation mismatch (`reconcile`):**
-  - Run `uv run caspar export-ai reconcile --statement <statement_id>` locally → inspect `ai_jobs/outbox/<job_id>.md` → solve patch JSON in `agy` (`Enable Telemetry = OFF`) to `ai_jobs/inbox/<job_id>.json` → local `import-ai --dry-run` → confirm → `import-ai`.
+  - Run `uv run caspar export-ai reconcile --statement <statement_id> --format md` locally → inspect `ai_jobs/outbox/<job_id>.md` → solve patch JSON in `agy` (`Enable Telemetry = OFF`) to `ai_jobs/inbox/<job_id>.json` → local `import-ai --dry-run` → confirm → `import-ai`.
 - **Qualitative monthly review (`review`):**
   - Keep `config/life_events.yaml` titles and `config/assets_liabilities.yaml` names generic (no street addresses or VINs).
-  - Run `uv run caspar export-ai review --month YYYY-MM` locally → inspect `ai_jobs/outbox/<job_id>.md` → solve narrative JSON in `agy` (`Enable Telemetry = OFF`) to `ai_jobs/inbox/<job_id>.json` → local `import-ai --dry-run` → confirm → `import-ai`.
+  - Run `uv run caspar export-ai review --month YYYY-MM --format md` locally → inspect `ai_jobs/outbox/<job_id>.md` → solve narrative JSON in `agy` (`Enable Telemetry = OFF`) to `ai_jobs/inbox/<job_id>.json` → local `import-ai --dry-run` → confirm → `import-ai`.
 
 ---
 

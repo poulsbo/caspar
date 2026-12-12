@@ -31,9 +31,9 @@ flowchart LR
 
 ## Privacy & AI Workflow
 
-- **Local-First Household Workspace:** All CLI commands, raw statements, `config/*.yaml` files, `ledger/caspar.db`, `ai_jobs/.redaction_maps/`, `reports/*.md`, and the external forensic telemetry log (`$XDG_STATE_HOME/caspar/telemetry.jsonl`) stay strictly on the local machine.
-- **Redacted-Outbox Boundary with `agy` (`Enable Telemetry = OFF`):** Optional AI batch jobs (`onboard start`, `export-ai`) emit PII-redacted `ai_jobs/outbox/` bundles using mandatory two-pass tokenization and local PDF allowlist filtering (zero raw PDFs). Solve `outbox/` bundles using `agy` with `Enable Telemetry = OFF`—requiring **no** external LLM API keys or Google Cloud Billing—and place the tokenized JSON response in `ai_jobs/inbox/`. Every imported result is verified locally against its JSON schema, verbatim PDF text-layer grounding, and exact `Decimal` arithmetic before any write.
-- **Policy & Runbook:** See [`PRIVACY.md`](PRIVACY.md) for the PII threat model, accepted `agy` telemetry-off trade-offs, and Antigravity `Deny` rules, and [`.agents/skills/caspar-ops/SKILL.md`](.agents/skills/caspar-ops/SKILL.md) for the step-by-step PII-minimizing operational workflow.
+- **Local-First Household Workspace:** All CLI commands, raw statements, configs, the SQLite ledger, local redaction maps, reports, and the external forensic telemetry log stay strictly on the local machine.
+- **Redacted-Outbox Boundary (`agy` with `Enable Telemetry = OFF`):** Optional AI batch jobs emit PII-redacted `ai_jobs/outbox/` bundles (`SPEC.md` §5.1) with zero raw PDFs and zero required LLM API keys or Cloud Billing. Solve `outbox/` bundles in `agy` (`Enable Telemetry = OFF`), place tokenized JSON in `ai_jobs/inbox/`, and verify locally via schema, verbatim PDF grounding, and exact `Decimal` arithmetic before any write.
+- **Policy, Runbook & Local Models:** See [`PRIVACY.md`](PRIVACY.md) for the PII threat model, accepted Tier B trade-offs, and Antigravity `Deny` rules; [`.agents/skills/caspar-ops/SKILL.md`](.agents/skills/caspar-ops/SKILL.md) for the step-by-step operational workflow; and [`LOCAL_AGENT.md`](LOCAL_AGENT.md) for optional on-device Ollama benchmarks and evaluation plans.
 
 ---
 
